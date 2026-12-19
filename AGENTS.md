@@ -7,15 +7,16 @@ losing the active cluster and namespace.
 
 ## Project status and direction
 
-The M1 prototype uses synthetic discovery and resource rows. Check the current tree and manifests
+The app opens on a context selector. Demo contexts use synthetic discovery and
+rows; contexts from `$KUBECONFIG` use kube-rs. Check the current tree and manifests
 before assuming a feature, dependency, or build command exists. The workflows
 below describe intended behavior. Implement only the slice requested.
 
 - Prefer Rust and native UI. Keep ordinary workflows local to the desktop and
   Kubernetes API, without requiring a hosted backend or in-cluster agent.
-- Use GPUI and GPUI Kit in the app crate. Evaluate kube-rs and Tokio for
-  cluster access, Tree-sitter for YAML highlighting, and libghostty for terminal
-  support. These are candidates. Verify APIs, licenses, and build requirements
+- Use GPUI and GPUI Kit in the app crate. Use kube-rs and Tokio for
+  cluster access. Evaluate Tree-sitter for YAML highlighting and libghostty
+  for terminal support. Verify APIs, licenses, and build requirements
   against the actual versions before committing to them.
 - macOS is the first test platform. Keep platform bindings outside the
   application core. Prototype terminal rendering, input, and resize together
@@ -67,6 +68,14 @@ values, and terminal contents out of logs, snapshots, and commits.
 On macOS, install full Xcode and select its developer directory. From the
 workspace root, run `env -u KUBECONFIG cargo run -p kybernetra-app` for the
 offline demo. Use an English input source for `:cm`.
+
+To browse a real cluster, point `KUBECONFIG` at a dedicated file for a
+designated test cluster, for example
+`KUBECONFIG="$TMPDIR/test.kubeconfig" cargo run -p kybernetra-app`. The app
+reads only `$KUBECONFIG`, never `~/.kube/config`. It lists the contexts
+without connecting and labels `current-context` without selecting it. It
+connects only to the context you choose. `cmd-k` returns to the selector and
+`cmd-r` retries the current one.
 
 Run these checks from the workspace root as applicable.
 
