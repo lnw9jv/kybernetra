@@ -1,0 +1,188 @@
+//! Cluster access behind two small traits, so the UI never depends on how a
+//! cluster is reached. `mock` is scripted and offline; `kube` reaches a real
+//! cluster through kube-rs.
+
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use kybernetra::catalog::Resource;
+use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
+use kybernetra::session::{Failure, Skipped, WatchUpdate};
+use kybernetra::topology::{
+    Facts, Input, Issue, IssueKind, ObjectRef, PodFacts, Relation, Snapshot, TopologyError,
+    mounted_config_maps,
+};
+
+pub mod kube;
+pub mod mock;
+mod router;
+
+pub use router::Router;
+
+fn validate_source(source: &ObjectRef) -> Result<(), TopologyError> {
+    if source.name.is_empty() {
+        return Err(TopologyError::MissingName);
+    }
+    if source.uid.is_empty() {
+        return Err(TopologyError::MissingUid);
+    }
+    Ok(())
+}
+
+fn input(relation: Relation, mut candidates: Vec<Facts>, mut issues: Vec<Issue>) -> Input {
+    candidates.retain(|candidate| {
+        if candidate.object.name.is_empty() {
+            issues.push(issue(None, IssueKind::MissingName));
+            return false;
+        }
+        if candidate.object.uid.is_empty() {
+            issues.push(issue(
+                Some(candidate.object.name.clone()),
+                IssueKind::MissingUid,
+            ));
+            return false;
+        }
+        true
+    });
+    Input {
+        relation,
+        candidates,
+        issues,
+    }
+}
+
+fn issue(target: Option<String>, kind: IssueKind) -> Issue {
+    Issue { target, kind }
+}
+
+fn mount_targets(pod: &PodFacts) -> (Vec<String>, Vec<Issue>) {
+    let mut issues = Vec::new();
+    let names = mounted_config_maps(pod)
+        .into_keys()
+        .filter(|name| {
+            // The API server does not validate references, and kube puts the name
+            // into the URL unencoded: only GET what a ConfigMap can be called.
+            let kind = match name.as_str() {
+                "" => IssueKind::MissingName,
+                name if is_subdomain(name) => return true,
+                _ => IssueKind::InvalidName,
+            };
+            issues.push(issue(None, kind));
+            false
+        })
+        .collect();
+    (names, issues)
+}
+
+/// What to report for a mounted ConfigMap that is not there.
+fn missing_config_map(pod: &PodFacts, name: String) -> Issue {
+    let kind = if pod.optional_config_maps.contains(&name) {
+        IssueKind::MissingOptional
+    } else {
+        IssueKind::MissingTarget
+    };
+    issue(Some(name), kind)
+}
+
+fn is_subdomain(name: &str) -> bool {
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            label.starts_with(alnum)
+                && label.ends_with(alnum)
+                && label.chars().all(|c| alnum(c) || c == '-')
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Source {
+    Demo,
+    Kubeconfig,
+}
+
+/// Which context an entry is. Display labels can collide; this cannot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ContextId {
+    pub source: Source,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextEntry {
+    pub name: String,
+    pub cluster: String,
+    pub namespace: String,
+    pub source: Source,
+    /// The kubeconfig's `current-context`. Labelled only, never preselected.
+    pub current: bool,
+}
+
+impl ContextEntry {
+    pub fn id(&self) -> ContextId {
+        ContextId {
+            source: self.source,
+            name: self.name.clone(),
+        }
+    }
+
+    /// Display text only. Never use it to look an entry up.
+    pub fn label(&self) -> String {
+        match self.source {
+            Source::Demo => format!("{} (demo)", self.name),
+            Source::Kubeconfig => format!("{} (kubeconfig)", self.name),
+        }
+    }
+}
+
+/// What discovery found, and what it had to leave out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Discovery {
+    pub resources: Vec<Resource>,
+    pub skipped: Skipped,
+}
+
+pub trait Backend: Send + Sync + 'static {
+    /// The context's namespace as read on this connect. `None` keeps the one
+    /// the entry was listed with.
+    fn namespace(&self) -> Option<String> {
+        None
+    }
+
+    /// The cluster's kinds, and the groups that had to be left out.
+    fn discover(&self) -> BoxFuture<'static, Result<Discovery, Failure>>;
+
+    /// The first item is the current rows. Dropping the stream closes the watch.
+    fn watch(
+        &self,
+        resource: &Resource,
+        namespace: Option<&str>,
+    ) -> BoxStream<'static, WatchUpdate>;
+
+    /// One level of links around `source`. `catalog` is the session's current
+    /// discovery result: the only source of target kinds. A target kind it
+    /// lacks is reported as an issue and never requested.
+    fn topology(
+        &self,
+        source: ObjectRef,
+        catalog: Arc<[Resource]>,
+    ) -> BoxFuture<'static, Result<Snapshot, TopologyError>>;
+
+    /// The containers of `pod`, after checking that it is still that Pod.
+    fn containers(&self, pod: ObjectRef) -> BoxFuture<'static, Result<Vec<Container>, LogEnd>>;
+
+    /// One container's log: lines, then why they stopped. Dropping the stream
+    /// closes it. Lines are never of a Pod other than `request.pod`.
+    fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent>;
+
+    /// Open watches and logs plus pending `discover`, `topology` and
+    /// `containers` futures.
+    fn active_requests(&self) -> usize;
+}
+
+pub trait Connector: Send + Sync + 'static {
+    fn connect(
+        &self,
+        entry: &ContextEntry,
+    ) -> BoxFuture<'static, Result<Arc<dyn Backend>, Failure>>;
+}

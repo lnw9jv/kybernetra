@@ -1,0 +1,28 @@
+[package]
+name = "kybernetra-cluster"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.100"
+
+[dependencies]
+kybernetra = { path = ".." }
+futures = "0.3"
+# Demo delay timer only.
+async-io = "2"
+kube = { version = "5.2.0", default-features = false, features = ["client", "rustls-tls", "ring", "runtime", "http-proxy"] }
+k8s-openapi = { version = "0.29.0", features = ["latest"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+tempfile = "3"
+
+[dev-dependencies]
+tower-test = "0.4.0"
+http = "1"
+serde_json = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["io-util", "net", "test-util"] }

@@ -49,7 +49,19 @@ Treat command mode and live completion as one feature.
 - **Topology** — Make related objects navigable. Use owner references and
   UIDs for ownership, selectors for matches, and explicit references for
   dependencies such as a Pod mounting a ConfigMap. Label the relationship
-  and distinguish missing permissions from an empty result.
+  and distinguish missing permissions from an empty result. Relationships
+  are a snapshot read when opened, not a live view. A Service or ConfigMap
+  panel shows only where you came from: its own relationships (a Service's
+  selected Pods) are not read yet. Keys:
+  - Table: Up/Down highlight; Enter or a click opens a Deployment,
+    ReplicaSet, Pod, Service or ConfigMap.
+  - Details: Up/Down highlight a link; Enter or a click follows it; Escape
+    goes Back (an open picker closes first); `r` refreshes.
+  - Tab and Shift-Tab move between the table and the details panel.
+    Only the side that has the keys shows an accented highlight. `cmd-q` quits.
+  - Logs: `l` in a Pod's details. `f` follow or hold, `p` previous run, `c`
+    container, `r` reopen, arrows/Page Up/Page Down/End scroll, Escape closes.
+    The log view replaces the table and panel, and `:` does nothing in it.
 - **YAML** — Keep the original object and editable draft separate. Validate
   syntax, preview the diff, and use a server-side dry run before applying.
   Show the target context, namespace, kind, and name for confirmation.
@@ -74,8 +86,12 @@ designated test cluster, for example
 `KUBECONFIG="$TMPDIR/test.kubeconfig" cargo run -p kybernetra-app`. The app
 reads only `$KUBECONFIG`, never `~/.kube/config`. It lists the contexts
 without connecting and labels `current-context` without selecting it. It
-connects only to the context you choose. `cmd-k` returns to the selector and
-`cmd-r` retries the current one.
+connects only to the context you choose. Credential plugins are found on
+the `PATH` the app inherits, so start it from a shell until it has a bundle. `cmd-k` returns to the selector and
+`cmd-r` reconnects the current one, reading the kubeconfig again: renewed
+credentials and a changed namespace are used, but a context that now points at
+another server or CA, as a recreated local cluster does, or changes its proxy
+or TLS settings, needs an app restart.
 
 Run these checks from the workspace root as applicable.
 
@@ -84,6 +100,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+Run the tests in a debug build. With `--release`, UI tests that need element
+bounds are ignored, because GPUI records them only in debug builds. Mark a new
+one that calls `debug_bounds`, directly or through a helper, the same way.
+
+Tests that build a client use `HTTPS_PROXY`/`https_proxy` as the app does. With
+a SOCKS proxy set they fail, so run
+`env -u HTTPS_PROXY -u https_proxy cargo test --workspace`.
 
 Add regression tests for changed behavior. For navigation, cover alias matching,
 ambiguous custom resources, cancellation, focus handling, and stale results

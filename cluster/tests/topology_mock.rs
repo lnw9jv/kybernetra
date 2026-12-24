@@ -1,0 +1,416 @@
+use std::sync::Arc;
+
+use futures::executor::block_on;
+use futures::{FutureExt, StreamExt};
+use kybernetra::catalog::Resource;
+use kybernetra::session::{Failure, WatchUpdate};
+use kybernetra::topology::{
+    Branch, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError, resolve,
+};
+use kybernetra_cluster::mock::{MockCluster, demo};
+use kybernetra_cluster::{Backend, Connector};
+
+struct Fixture {
+    cluster: MockCluster,
+    backend: Arc<dyn Backend>,
+    catalog: Vec<Resource>,
+}
+
+fn staging() -> Fixture {
+    fixture(0)
+}
+
+fn fixture(context: usize) -> Fixture {
+    let (contexts, connector) = demo();
+    let cluster = connector.cluster(&contexts[context]).unwrap();
+    // Discovery of `mock-slow` takes 3 s; this test does not need the wait.
+    cluster.delay(std::time::Duration::from_millis(1));
+    let backend = block_on(connector.connect(&contexts[context])).unwrap();
+    let catalog = block_on(backend.discover()).unwrap().resources;
+    Fixture {
+        cluster,
+        backend,
+        catalog,
+    }
+}
+
+impl Fixture {
+    fn resource(&self, kind: Kind) -> Resource {
+        kind.find(&self.catalog)
+            .expect("kind in demo catalog")
+            .clone()
+    }
+
+    /// The table row's identity, as the UI would hold it.
+    fn row(&self, kind: Kind, name: &str) -> ObjectRef {
+        let resource = self.resource(kind);
+        let mut stream = self.backend.watch(&resource, Some("payments"));
+        let Some(WatchUpdate::Snapshot(rows)) = block_on(stream.next()) else {
+            panic!("no snapshot")
+        };
+        let row = rows.into_iter().find(|r| r.name == name).expect("row");
+        ObjectRef {
+            resource,
+            namespace: "payments".into(),
+            name: row.name,
+            uid: row.uid,
+        }
+    }
+
+    fn topology_with(
+        &self,
+        source: ObjectRef,
+        catalog: &[Resource],
+    ) -> Result<Snapshot, TopologyError> {
+        block_on(self.backend.topology(source, catalog.into()))
+    }
+
+    fn branches(&self, source: ObjectRef) -> Vec<Branch> {
+        resolve(&self.topology_with(source, &self.catalog).expect("snapshot"))
+    }
+}
+
+fn link_names(branch: &Branch) -> Vec<(&str, &str)> {
+    branch
+        .links
+        .iter()
+        .map(|l| (l.target.name.as_str(), l.target.uid.as_str()))
+        .collect()
+}
+
+fn issue(target: Option<&str>, kind: IssueKind) -> Issue {
+    Issue {
+        target: target.map(Into::into),
+        kind,
+    }
+}
+
+#[test]
+fn checkout_links_reuse_table_uids() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let rs = f.row(Kind::ReplicaSet, "checkout-7d9f");
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let cm = f.row(Kind::ConfigMap, "checkout-config");
+    let svc = f.row(Kind::Service, "checkout");
+
+    let branches = f.branches(deployment);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::Owns);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("checkout-7d9f", rs.uid.as_str())]
+    );
+    assert!(branches[0].issues.is_empty());
+
+    let branches = f.branches(rs);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("checkout-7d9f-abcde", pod.uid.as_str())]
+    );
+
+    let branches = f.branches(pod);
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0].relation, Relation::Mounts);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("checkout-config", cm.uid.as_str())]
+    );
+    assert!(matches!(branches[0].links[0].evidence, Evidence::Mounts(_)));
+    assert_eq!(branches[1].relation, Relation::SelectedBy);
+    assert_eq!(link_names(&branches[1]), [("checkout", svc.uid.as_str())]);
+    assert!(branches[1].issues.is_empty());
+}
+
+#[test]
+fn unrelated_ledger_workload_stays_separate() {
+    let f = staging();
+    let branches = f.branches(f.row(Kind::Deployment, "ledger"));
+    assert_eq!(link_names(&branches[0]).len(), 1);
+    assert_eq!(branches[0].links[0].target.name, "ledger-5c4b");
+    let pod = f.branches(f.row(Kind::Pod, "ledger-5c4b-fghij"));
+    assert_eq!(pod[0].links[0].target.name, "ledger-config");
+    assert_eq!(pod[1].links[0].target.name, "ledger");
+}
+
+#[test]
+fn leaf_kinds_have_no_branches() {
+    let f = staging();
+    assert!(
+        f.branches(f.row(Kind::ConfigMap, "checkout-config"))
+            .is_empty()
+    );
+    assert!(f.branches(f.row(Kind::Service, "checkout")).is_empty());
+}
+
+#[test]
+fn catalog_without_services_keeps_mounts() {
+    let f = staging();
+    let no_services: Vec<_> = f
+        .catalog
+        .iter()
+        .filter(|r| r.plural != "services")
+        .cloned()
+        .collect();
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let branches = resolve(&f.topology_with(pod, &no_services).unwrap());
+    assert_eq!(link_names(&branches[0]).len(), 1);
+    assert!(branches[1].links.is_empty());
+    assert_eq!(
+        branches[1].issues,
+        [issue(None, IssueKind::UnavailableKind)]
+    );
+    assert_eq!(f.cluster.topology_reads(Kind::Service), 0);
+}
+
+#[test]
+fn catalog_without_replicasets_reports_unavailable_without_reading() {
+    let f = staging();
+    let no_rs: Vec<_> = f
+        .catalog
+        .iter()
+        .filter(|r| r.plural != "replicasets")
+        .cloned()
+        .collect();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let branches = resolve(&f.topology_with(deployment, &no_rs).unwrap());
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [issue(None, IssueKind::UnavailableKind)]
+    );
+    assert_eq!(f.cluster.topology_reads(Kind::ReplicaSet), 0);
+}
+
+#[test]
+fn denied_services_leave_the_configmap_link_usable() {
+    let f = staging();
+    f.cluster.forbid("", "services");
+    let branches = f.branches(f.row(Kind::Pod, "checkout-7d9f-abcde"));
+    assert_eq!(link_names(&branches[0]).len(), 1);
+    assert!(branches[0].issues.is_empty());
+    assert!(branches[1].links.is_empty());
+    assert_eq!(branches[1].issues, [issue(None, IssueKind::Forbidden)]);
+}
+
+#[test]
+fn deleted_configmap_is_missing_but_the_service_link_survives() {
+    let f = staging();
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    f.cluster.set_facts(Kind::ConfigMap, vec![]);
+    let branches = f.branches(pod);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [issue(Some("checkout-config"), IssueKind::MissingTarget)]
+    );
+    assert_eq!(link_names(&branches[1]).len(), 1);
+}
+
+#[test]
+fn replaced_or_deleted_source_is_reported_not_linked() {
+    let f = staging();
+    let mut stale = f.row(Kind::Deployment, "checkout");
+    stale.uid = "old-uid".into();
+    assert_eq!(
+        f.topology_with(stale, &f.catalog),
+        Err(TopologyError::Replaced)
+    );
+
+    let mut gone = f.row(Kind::Deployment, "checkout");
+    gone.name = "deleted".into();
+    assert_eq!(
+        f.topology_with(gone, &f.catalog),
+        Err(TopologyError::Missing)
+    );
+}
+
+#[test]
+fn unsupported_source_fails_before_any_read() {
+    let f = staging();
+    let widget = f
+        .catalog
+        .iter()
+        .find(|r| r.group == "a.example")
+        .unwrap()
+        .clone();
+    let source = ObjectRef {
+        resource: widget,
+        namespace: "payments".into(),
+        name: "widget-alpha".into(),
+        uid: "u".into(),
+    };
+    assert_eq!(
+        f.topology_with(source, &f.catalog),
+        Err(TopologyError::Unsupported)
+    );
+    for kind in [
+        Kind::Deployment,
+        Kind::ReplicaSet,
+        Kind::Pod,
+        Kind::Service,
+        Kind::ConfigMap,
+    ] {
+        assert_eq!(f.cluster.topology_reads(kind), 0);
+    }
+}
+
+#[test]
+fn forbidden_source_kind_is_a_failure() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    f.cluster.forbid("apps", "deployments");
+    assert!(matches!(
+        f.topology_with(deployment, &f.catalog),
+        Err(TopologyError::Failure(Failure::Forbidden(_)))
+    ));
+}
+
+#[test]
+fn held_topology_counts_as_active_and_is_dropped_without_reading() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let gate = f.cluster.hold_topology();
+    let mut fut = f.backend.topology(deployment, f.catalog.clone().into());
+    assert!(
+        (&mut fut).now_or_never().is_none(),
+        "held request must stay pending"
+    );
+    assert_eq!(f.backend.active_requests(), 1);
+    drop(fut);
+    assert_eq!(f.backend.active_requests(), 0);
+    assert_eq!(f.cluster.topology_reads(Kind::Deployment), 0);
+    drop(gate);
+}
+
+#[test]
+fn released_topology_completes_and_stops_counting_as_active() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let gate = f.cluster.hold_topology();
+    let mut fut = f.backend.topology(deployment, f.catalog.clone().into());
+    assert!(
+        (&mut fut).now_or_never().is_none(),
+        "held request stays pending"
+    );
+    assert_eq!(f.backend.active_requests(), 1);
+
+    gate.release();
+    let snapshot = block_on(fut).expect("snapshot after release");
+    assert_eq!(snapshot.source.object.name, "checkout");
+    assert_eq!(f.backend.active_requests(), 0);
+    assert_eq!(f.cluster.topology_reads(Kind::ReplicaSet), 1);
+}
+
+#[test]
+fn the_slow_demo_context_is_one_connected_workload() {
+    let f = fixture(1);
+    let deployment = f.row(Kind::Deployment, "slow-checkout");
+    let rs = f.row(Kind::ReplicaSet, "slow-checkout-6b8d");
+    let pod = f.row(Kind::Pod, "slow-checkout-6b8d-xk2lm");
+    let cm = f.row(Kind::ConfigMap, "slow-checkout-config");
+    let svc = f.row(Kind::Service, "slow-checkout");
+
+    let branches = f.branches(deployment);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("slow-checkout-6b8d", rs.uid.as_str())]
+    );
+
+    let branches = f.branches(rs);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("slow-checkout-6b8d-xk2lm", pod.uid.as_str())]
+    );
+
+    let branches = f.branches(pod);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("slow-checkout-config", cm.uid.as_str())]
+    );
+    assert_eq!(
+        link_names(&branches[1]),
+        [("slow-checkout", svc.uid.as_str())]
+    );
+    assert!(branches.iter().all(|b| b.issues.is_empty()), "{branches:?}");
+}
+
+#[test]
+fn invalid_source_identity_is_rejected_before_mock_reads() {
+    let f = staging();
+    let mut source = f.row(Kind::Deployment, "checkout");
+    source.uid.clear();
+    assert_eq!(
+        f.topology_with(source.clone(), &f.catalog),
+        Err(TopologyError::MissingUid)
+    );
+    source.name.clear();
+    assert_eq!(
+        f.topology_with(source, &f.catalog),
+        Err(TopologyError::MissingName)
+    );
+    assert_eq!(f.cluster.topology_reads(Kind::Deployment), 0);
+}
+
+#[test]
+fn empty_mount_name_keeps_valid_mock_links() {
+    let f = staging();
+    let source = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let mut facts = f.topology_with(source.clone(), &f.catalog).unwrap().source;
+    let pod = facts.pod.as_mut().unwrap();
+    pod.config_maps_by_volume
+        .get_mut(&pod.mounts[0].volume)
+        .unwrap()
+        .push(String::new());
+    f.cluster.set_facts(Kind::Pod, vec![facts]);
+    let branches = f.branches(source);
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::MissingName)]);
+    assert_eq!(branches[0].links[0].target.name, "checkout-config");
+}
+
+#[test]
+fn mock_source_without_a_stored_uid_is_unverified() {
+    let f = staging();
+    let source = f.row(Kind::Deployment, "checkout");
+    let mut facts = f.topology_with(source.clone(), &f.catalog).unwrap().source;
+    facts.object.uid.clear();
+    f.cluster.set_facts(Kind::Deployment, vec![facts]);
+    assert_eq!(
+        f.topology_with(source, &f.catalog),
+        Err(TopologyError::MissingUid)
+    );
+}
+
+#[test]
+fn mock_mount_reports_only_the_requested_missing_uid() {
+    let f = staging();
+    let source = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let cm = f.row(Kind::ConfigMap, "checkout-config");
+    let mut facts = f.topology_with(cm, &f.catalog).unwrap().source;
+    facts.object.uid.clear();
+    let mut unrelated = facts.clone();
+    unrelated.object.name = "unused".into();
+    f.cluster.set_facts(Kind::ConfigMap, vec![facts, unrelated]);
+    let branches = f.branches(source);
+    assert_eq!(
+        branches[0].issues,
+        [issue(Some("checkout-config"), IssueKind::MissingUid)]
+    );
+    assert!(branches[0].links.is_empty());
+}
+
+#[test]
+fn a_missing_optional_configmap_is_reported_as_optional() {
+    let f = staging();
+    let source = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let mut facts = f.topology_with(source.clone(), &f.catalog).unwrap().source;
+    let pod = facts.pod.as_mut().unwrap();
+    pod.optional_config_maps.insert("checkout-config".into());
+    f.cluster.set_facts(Kind::Pod, vec![facts]);
+    f.cluster.set_facts(Kind::ConfigMap, vec![]);
+    let branches = f.branches(source);
+    assert_eq!(
+        branches[0].issues,
+        [issue(Some("checkout-config"), IssueKind::MissingOptional)]
+    );
+}

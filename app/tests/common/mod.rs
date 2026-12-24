@@ -1,0 +1,70 @@
+#![allow(dead_code)] // each test crate uses a different subset
+
+use std::sync::Arc;
+
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowOptions};
+use kybernetra_app::shell::Shell;
+use kybernetra_cluster::mock;
+use kybernetra_cluster::{Connector, ContextEntry};
+
+/// Opens the shell the way `main.rs` does, without choosing a context.
+pub async fn open_with(
+    cx: &mut TestAppContext,
+    contexts: Vec<ContextEntry>,
+    connector: Arc<dyn Connector>,
+) -> (Entity<Shell>, VisualTestContext) {
+    open_with_notice(cx, contexts, connector, None).await
+}
+
+/// [`open_with`] for a shell that carries a notice above its contexts.
+pub async fn open_with_notice(
+    cx: &mut TestAppContext,
+    contexts: Vec<ContextEntry>,
+    connector: Arc<dyn Connector>,
+    notice: Option<&str>,
+) -> (Entity<Shell>, VisualTestContext) {
+    let notice = notice.map(str::to_owned);
+    let task = cx.update(|cx| {
+        kybernetra_app::init(cx);
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                let shell = Shell::new(window, cx, contexts, connector);
+                match notice {
+                    Some(text) => shell.with_notice(text),
+                    None => shell,
+                }
+            })
+        })
+    });
+    let (window, shell) = task.await.expect("window opens");
+    let mut cx = VisualTestContext::from_window(window, cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    (shell, cx)
+}
+
+/// Opens with the demo contexts and chooses `staging`, so the shell starts in
+/// staging / payments / Deployments with its rows loaded.
+pub async fn open_shell(cx: &mut TestAppContext) -> (Entity<Shell>, VisualTestContext) {
+    let (shell, cx, _) = open_staging(cx).await;
+    (shell, cx)
+}
+
+/// Like `open_shell`, also returning the staging cluster so tests can count
+/// what the shell asked of it.
+pub async fn open_staging(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Shell>,
+    VisualTestContext,
+    kybernetra_cluster::mock::MockCluster,
+) {
+    let (contexts, connector) = mock::demo();
+    let cluster = connector.cluster(&contexts[0]).expect("staging cluster");
+    let (shell, mut cx) = open_with(cx, contexts, Arc::new(connector)).await;
+    shell.update_in(&mut cx, |shell, window, cx| {
+        shell.choose_context(0, window, cx)
+    });
+    cx.run_until_parked();
+    (shell, cx, cluster)
+}

@@ -1,0 +1,1148 @@
+mod common;
+use common::ApplyCatalog as _;
+
+use std::sync::Arc;
+
+use kybernetra::catalog::Resource;
+use kybernetra::session::{CatalogState, Failure, ListState, Row, Session, Skipped, WatchUpdate};
+
+fn kind(group: &str, plural: &str, namespaced: bool) -> Resource {
+    common::resource(group, plural, plural, &[], namespaced)
+}
+
+fn catalog(kinds: &[Resource]) -> Result<Arc<[Resource]>, Failure> {
+    Ok(kinds.to_vec().into())
+}
+
+fn row(name: &str) -> Row {
+    Row {
+        name: name.into(),
+        namespace: Some("ns".into()),
+        uid: format!("uid-{name}"),
+    }
+}
+
+/// A session whose catalog is loaded; returns it with the first list ticket.
+fn loaded(kinds: &[Resource]) -> (Session, kybernetra::session::Ticket) {
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    let list = session
+        .apply_catalog(t, catalog(kinds))
+        .expect("catalog accepted");
+    (session, list)
+}
+
+#[test]
+fn stale_catalog_after_switching_away_and_back_is_ignored() {
+    let mut session = Session::default();
+    let a1 = session.choose_context("a", "ns");
+    let b = session.choose_context("b", "ns");
+    let a2 = session.choose_context("a", "ns");
+
+    assert!(
+        session
+            .apply_catalog(a1, catalog(&[kind("", "pods", true)]))
+            .is_none()
+    );
+    assert!(matches!(session.catalog(), CatalogState::Loading));
+    assert!(
+        session
+            .apply_catalog(b, catalog(&[kind("", "pods", true)]))
+            .is_none()
+    );
+    assert!(matches!(session.catalog(), CatalogState::Loading));
+
+    assert!(
+        session
+            .apply_catalog(a2, catalog(&[common::configmaps()]))
+            .is_some()
+    );
+    assert!(matches!(session.catalog(), CatalogState::Ready(_)));
+}
+
+#[test]
+fn delayed_a1_catalog_after_a2_is_ready_is_ignored() {
+    let old_only = common::resource("old.example", "OldWidget", "oldwidgets", &["ow"], true);
+    let pods = kind("", "pods", true);
+    let configmaps = common::configmaps();
+    let a2_catalog = [configmaps.clone(), pods];
+
+    let mut session = Session::default();
+    let a1 = session.choose_context("a", "payments");
+    let _b = session.choose_context("b", "orders");
+    let a2 = session.choose_context("a", "payments");
+
+    let a2_list = session
+        .apply_catalog(a2, catalog(&a2_catalog))
+        .expect("a2 catalog accepted");
+    let a2_row = Row {
+        name: "new".into(),
+        namespace: Some("payments".into()),
+        uid: "uid-new".into(),
+    };
+    assert!(session.apply_list(a2_list, WatchUpdate::Snapshot(vec![a2_row.clone()])));
+
+    let before_selection = session.navigation().unwrap().selected.clone();
+    assert!(
+        session
+            .apply_catalog(a1, catalog(std::slice::from_ref(&old_only)))
+            .is_none()
+    );
+
+    match session.catalog() {
+        CatalogState::Ready(items) => {
+            assert_eq!(items.as_ref(), &a2_catalog);
+            assert!(
+                !items
+                    .iter()
+                    .any(|r| r.plural == "oldwidgets" || r.short_names.iter().any(|s| s == "ow"))
+            );
+        }
+        other => panic!("expected A2 catalog to remain ready, got {other:?}"),
+    }
+    assert_eq!(session.navigation().unwrap().selected, before_selection);
+    assert_eq!(session.list(), &ListState::Ready(vec![a2_row]));
+}
+
+#[test]
+fn delayed_a1_rows_after_a2_is_ready_are_ignored() {
+    let pods = kind("", "pods", true);
+
+    let mut session = Session::default();
+    let a1 = session.choose_context("a", "payments");
+    let a1_list = session
+        .apply_catalog(a1, catalog(std::slice::from_ref(&pods)))
+        .expect("a1 catalog accepted");
+
+    let _b = session.choose_context("b", "orders");
+    let a2 = session.choose_context("a", "payments");
+    let a2_list = session
+        .apply_catalog(a2, catalog(std::slice::from_ref(&pods)))
+        .expect("a2 catalog accepted");
+
+    let new_row = Row {
+        name: "new".into(),
+        namespace: Some("payments".into()),
+        uid: "uid-new".into(),
+    };
+    let old_row = Row {
+        name: "old".into(),
+        namespace: Some("payments".into()),
+        uid: "uid-old".into(),
+    };
+    let next_row = Row {
+        name: "next".into(),
+        namespace: Some("payments".into()),
+        uid: "uid-next".into(),
+    };
+
+    assert!(session.apply_list(a2_list, WatchUpdate::Snapshot(vec![new_row.clone()])));
+    assert!(!session.apply_list(a1_list, WatchUpdate::Snapshot(vec![old_row])));
+    assert_eq!(session.list(), &ListState::Ready(vec![new_row]));
+
+    assert!(session.apply_list(a2_list, WatchUpdate::Snapshot(vec![next_row.clone()])));
+    assert_eq!(session.list(), &ListState::Ready(vec![next_row]));
+}
+
+#[test]
+fn stale_rows_from_previous_kind_are_ignored() {
+    let (mut session, t1) = loaded(&[kind("", "pods", true), common::configmaps()]);
+    let t2 = session.select(common::configmaps()).expect("connected");
+
+    assert!(!session.apply_list(t1, WatchUpdate::Snapshot(vec![row("x")])));
+    assert_eq!(session.list(), &ListState::Loading);
+
+    assert!(session.apply_list(t2, WatchUpdate::Snapshot(vec![row("y")])));
+    assert_eq!(session.list(), &ListState::Ready(vec![row("y")]));
+}
+
+#[test]
+fn catalog_picks_previous_kind_then_deployments() {
+    let pods = kind("", "pods", true);
+    let deployments = common::deployments();
+    let both = [pods.clone(), deployments.clone()];
+
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    session.apply_catalog(t, catalog(&both));
+    assert_eq!(session.navigation().unwrap().selected, deployments);
+
+    session.select(pods.clone());
+    let t = session.choose_context("b", "ns");
+    session.apply_catalog(t, catalog(&both));
+    assert_eq!(session.navigation().unwrap().selected, pods);
+
+    // The remembered kind is missing here, so the default order applies.
+    session.select(common::configmaps());
+    let t = session.choose_context("c", "ns");
+    session.apply_catalog(t, catalog(&both));
+    assert_eq!(session.navigation().unwrap().selected, deployments);
+}
+
+#[test]
+fn catalog_default_order_is_deployments_pods_then_first() {
+    let pods = kind("", "pods", true);
+    let nodes = common::nodes();
+
+    let (session, _) = loaded(&[nodes.clone(), pods.clone()]);
+    assert_eq!(session.navigation().unwrap().selected, pods);
+
+    let (session, _) = loaded(&[nodes.clone(), common::configmaps()]);
+    assert_eq!(session.navigation().unwrap().selected, nodes);
+}
+
+#[test]
+fn previous_kind_matches_group_and_plural() {
+    let a = kind("a.example", "widgets", true);
+    let b = kind("b.example", "widgets", true);
+
+    let mut session = Session::default();
+    let t = session.choose_context("one", "ns");
+    session.apply_catalog(t, catalog(&[a.clone(), b.clone()]));
+    session.select(b.clone());
+
+    let t = session.choose_context("two", "ns");
+    session.apply_catalog(t, catalog(&[a, b.clone()]));
+    assert_eq!(session.navigation().unwrap().selected, b);
+}
+
+#[test]
+fn empty_catalog_leaves_nothing_selected() {
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+
+    assert!(session.apply_catalog(t, catalog(&[])).is_none());
+    assert!(session.navigation().is_none());
+    assert_eq!(session.list(), &ListState::Idle);
+    assert!(matches!(session.catalog(), CatalogState::Ready(items) if items.is_empty()));
+}
+
+#[test]
+fn catalog_failure_is_kept() {
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+
+    let f = Failure::Forbidden("cannot discover API resources".into());
+    assert!(session.apply_catalog(t, Err(f.clone())).is_none());
+    assert!(matches!(session.catalog(), CatalogState::Failed(got) if *got == f));
+    assert!(session.navigation().is_none());
+}
+
+#[test]
+fn choose_context_resets_navigation_and_list() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Snapshot(vec![row("x")]));
+
+    session.choose_context("b", "other");
+    assert!(session.navigation().is_none());
+    assert_eq!(session.list(), &ListState::Idle);
+    assert!(matches!(session.catalog(), CatalogState::Loading));
+    let target = session.target().expect("target");
+    assert_eq!(
+        (target.context.as_str(), target.namespace.as_str()),
+        ("b", "other")
+    );
+}
+
+#[test]
+fn applying_a_catalog_starts_loading_rows() {
+    let (session, _) = loaded(&[common::deployments()]);
+    assert_eq!(session.list(), &ListState::Loading);
+}
+
+#[test]
+fn empty_snapshot_is_distinct_from_loading() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    assert_eq!(session.list(), &ListState::Loading);
+
+    assert!(session.apply_list(t, WatchUpdate::Snapshot(vec![])));
+    assert_eq!(session.list(), &ListState::Ready(vec![]));
+}
+
+#[test]
+fn disconnect_keeps_last_rows() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Snapshot(vec![row("a")]));
+
+    session.apply_list(t, WatchUpdate::Failed(Failure::Disconnected("eof".into())));
+    assert_eq!(
+        session.list(),
+        &ListState::Disconnected {
+            rows: vec![row("a")],
+            reason: "eof".into()
+        }
+    );
+
+    session.apply_list(t, WatchUpdate::Snapshot(vec![row("b")]));
+    assert_eq!(session.list(), &ListState::Ready(vec![row("b")]));
+}
+
+#[test]
+fn disconnect_before_any_rows_has_none_to_keep() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Failed(Failure::Disconnected("eof".into())));
+    assert_eq!(
+        session.list(),
+        &ListState::Disconnected {
+            rows: vec![],
+            reason: "eof".into()
+        }
+    );
+}
+
+#[test]
+fn repeated_disconnects_keep_the_same_rows() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Snapshot(vec![row("a")]));
+    session.apply_list(t, WatchUpdate::Failed(Failure::Disconnected("one".into())));
+    session.apply_list(t, WatchUpdate::Failed(Failure::Disconnected("two".into())));
+    assert_eq!(
+        session.list(),
+        &ListState::Disconnected {
+            rows: vec![row("a")],
+            reason: "two".into()
+        }
+    );
+}
+
+#[test]
+fn forbidden_and_unauthorized_are_failures() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+
+    let forbidden = Failure::Forbidden("cannot list deployments".into());
+    session.apply_list(t, WatchUpdate::Failed(forbidden.clone()));
+    assert_eq!(session.list(), &ListState::Failed(forbidden));
+
+    let unauthorized = Failure::Unauthorized("sign in again".into());
+    session.apply_list(t, WatchUpdate::Failed(unauthorized.clone()));
+    assert_eq!(session.list(), &ListState::Failed(unauthorized));
+}
+
+#[test]
+fn select_before_catalog_is_ignored() {
+    let mut session = Session::default();
+    assert!(session.select(common::configmaps()).is_none());
+
+    session.choose_context("a", "ns");
+    assert!(session.select(common::configmaps()).is_none());
+    assert!(session.navigation().is_none());
+    assert!(matches!(session.catalog(), CatalogState::Loading));
+}
+
+#[test]
+fn retry_reissues_current_target() {
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    session.apply_catalog(t, Err(Failure::Unauthorized("sign in again".into())));
+
+    let again = session.retry().expect("target is set");
+    assert!(matches!(session.catalog(), CatalogState::Loading));
+    assert!(
+        session
+            .apply_catalog(t, catalog(&[common::deployments()]))
+            .is_none()
+    );
+    assert!(
+        session
+            .apply_catalog(again, catalog(&[common::deployments()]))
+            .is_some()
+    );
+}
+
+#[test]
+fn retry_without_a_target_does_nothing() {
+    assert!(Session::default().retry().is_none());
+}
+
+#[test]
+fn retry_after_a_list_failure_reloads_the_catalog() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Failed(Failure::Unauthorized("x".into())));
+
+    let again = session.retry().expect("target is set");
+    assert!(session.navigation().is_none());
+    assert_eq!(session.list(), &ListState::Idle);
+    assert!(!session.apply_list(t, WatchUpdate::Snapshot(vec![row("old")])));
+    assert!(
+        session
+            .apply_catalog(again, catalog(&[common::deployments()]))
+            .is_some()
+    );
+}
+
+#[test]
+fn leave_rejects_outstanding_tickets() {
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    session.leave();
+
+    assert!(
+        session
+            .apply_catalog(t, catalog(&[common::deployments()]))
+            .is_none()
+    );
+    assert!(session.target().is_none());
+    assert!(matches!(session.catalog(), CatalogState::Idle));
+    assert!(session.navigation().is_none());
+}
+
+#[test]
+fn leave_rejects_outstanding_list_tickets() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.leave();
+
+    assert!(!session.apply_list(t, WatchUpdate::Snapshot(vec![row("x")])));
+    assert_eq!(session.list(), &ListState::Idle);
+}
+
+#[test]
+fn leave_keeps_the_remembered_kind() {
+    let pods = kind("", "pods", true);
+    let both = [pods.clone(), common::deployments()];
+    let (mut session, _) = loaded(&both);
+    session.select(pods.clone());
+    session.leave();
+
+    let t = session.choose_context("b", "ns");
+    session.apply_catalog(t, catalog(&both));
+    assert_eq!(session.navigation().unwrap().selected, pods);
+}
+
+#[test]
+fn cluster_scoped_kind_keeps_namespace() {
+    let (mut session, _) = loaded(&[common::deployments(), common::nodes()]);
+    session.select(common::nodes());
+
+    assert_eq!(session.navigation().unwrap().request_namespace(), None);
+    assert_eq!(session.target().unwrap().namespace, "ns");
+    assert_eq!(session.navigation().unwrap().namespace, "ns");
+}
+
+#[test]
+fn a_catalog_ticket_applies_once() {
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    let list = session
+        .apply_catalog(t, catalog(&[common::deployments()]))
+        .unwrap();
+    session.apply_list(list, WatchUpdate::Snapshot(vec![row("x")]));
+
+    assert!(
+        session
+            .apply_catalog(t, catalog(&[kind("", "pods", true)]))
+            .is_none()
+    );
+    assert_eq!(session.list(), &ListState::Ready(vec![row("x")]));
+}
+
+#[test]
+fn selecting_the_current_kind_changes_nothing() {
+    let (mut session, t) = loaded(&[common::deployments(), common::configmaps()]);
+    session.apply_list(t, WatchUpdate::Snapshot(vec![row("x")]));
+
+    assert!(session.select(common::deployments()).is_none());
+    assert_eq!(session.list(), &ListState::Ready(vec![row("x")]));
+    // The first ticket is still the latest one.
+    assert!(session.apply_list(t, WatchUpdate::Snapshot(vec![row("y")])));
+}
+
+#[test]
+fn choosing_the_current_kind_again_restarts_a_failed_watch() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Failed(Failure::Forbidden("no".into())));
+
+    let again = session.select(common::deployments()).expect("a new watch");
+    assert_ne!(again, t);
+    assert_eq!(session.list(), &ListState::Loading);
+    assert!(!session.apply_list(t, WatchUpdate::Snapshot(vec![row("late")])));
+    assert!(session.apply_list(again, WatchUpdate::Snapshot(vec![row("x")])));
+}
+
+#[test]
+fn the_same_kind_with_other_display_fields_is_still_the_current_kind() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Snapshot(vec![row("x")]));
+
+    let mut again = common::deployments();
+    again.short_names = vec!["dp".into()];
+    again.singular = "other".into();
+    assert!(session.select(again).is_none(), "the watch keeps running");
+    assert!(session.apply_list(t, WatchUpdate::Snapshot(vec![row("y")])));
+}
+
+#[test]
+fn a_default_kind_does_not_replace_the_users_choice() {
+    let configmaps = common::configmaps();
+    let deployments = common::deployments();
+
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    session.apply_catalog(t, catalog(&[configmaps.clone(), deployments.clone()]));
+    session.select(configmaps.clone());
+
+    // B has no configmaps, so the default (deployments) is shown there.
+    let t = session.choose_context("b", "ns");
+    session.apply_catalog(t, catalog(std::slice::from_ref(&deployments)));
+    assert_eq!(session.navigation().unwrap().selected, deployments);
+
+    // Back on a cluster that has configmaps, the user's choice returns.
+    let t = session.choose_context("c", "ns");
+    session.apply_catalog(t, catalog(&[configmaps.clone(), deployments]));
+    assert_eq!(session.navigation().unwrap().selected, configmaps);
+}
+
+#[test]
+fn clicking_the_current_default_still_counts_as_a_choice() {
+    let configmaps = common::configmaps();
+    let deployments = common::deployments();
+
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    session.apply_catalog(t, catalog(&[configmaps.clone(), deployments.clone()]));
+    session.select(configmaps.clone());
+
+    // B only has deployments, so it is shown by default. Clicking it is a no-op
+    // for the list, but it is now the user's choice.
+    let t = session.choose_context("b", "ns");
+    session.apply_catalog(t, catalog(std::slice::from_ref(&deployments)));
+    assert!(session.select(deployments.clone()).is_none());
+
+    let t = session.choose_context("c", "ns");
+    session.apply_catalog(t, catalog(&[configmaps, deployments.clone()]));
+    assert_eq!(session.navigation().unwrap().selected, deployments);
+}
+
+// ---- object detail: origin, tickets, history -------------------------------
+
+mod detail {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use kybernetra::catalog::Resource;
+    use kybernetra::session::{
+        Back, CatalogState, DetailState, Failure, Row, Session, Ticket, WatchUpdate,
+    };
+    use kybernetra::topology::{Facts, Input, ObjectRef, Owner, Relation, Snapshot, TopologyError};
+
+    use super::common::{self, ApplyCatalog as _};
+
+    fn deployments() -> Resource {
+        common::resource("apps", "Deployment", "deployments", &["deploy"], true)
+    }
+    fn replicasets() -> Resource {
+        common::resource("apps", "ReplicaSet", "replicasets", &["rs"], true)
+    }
+    fn catalog() -> Arc<[Resource]> {
+        vec![deployments(), replicasets()].into()
+    }
+    fn obj(resource: Resource, name: &str) -> ObjectRef {
+        ObjectRef {
+            resource,
+            namespace: "ns".into(),
+            name: name.into(),
+            uid: format!("uid-{name}"),
+        }
+    }
+    fn checkout() -> ObjectRef {
+        obj(deployments(), "checkout")
+    }
+    fn rs(name: &str) -> ObjectRef {
+        obj(replicasets(), name)
+    }
+    fn rows(names: &[&str]) -> Vec<Row> {
+        names
+            .iter()
+            .map(|n| Row {
+                name: (*n).into(),
+                namespace: Some("ns".into()),
+                uid: format!("uid-{n}"),
+            })
+            .collect()
+    }
+    fn facts(object: ObjectRef) -> Facts {
+        Facts {
+            object,
+            labels: BTreeMap::new(),
+            owners: vec![],
+            pod: None,
+            service_selector: None,
+        }
+    }
+    /// checkout and the ReplicaSets it owns.
+    fn snapshot_of(source: ObjectRef, children: &[&str]) -> Snapshot {
+        let owner = Owner {
+            uid: source.uid.clone(),
+            group: source.resource.group.clone(),
+            kind: source.resource.kind.clone(),
+        };
+        let candidates = children
+            .iter()
+            .map(|c| Facts {
+                owners: vec![owner.clone()],
+                ..facts(rs(c))
+            })
+            .collect();
+        Snapshot {
+            source: facts(source),
+            inputs: vec![Input {
+                relation: Relation::Owns,
+                candidates,
+                issues: vec![],
+            }],
+        }
+    }
+
+    struct Open {
+        session: Session,
+        origin: Ticket,
+        list: Ticket,
+    }
+
+    /// A ready session showing Deployments with the rows `checkout`, `ledger`.
+    fn open() -> Open {
+        let mut session = Session::default();
+        let t = session.choose_context("a", "ns");
+        let list = session.apply_catalog(t, Ok(catalog())).expect("catalog");
+        assert!(session.apply_list(list, WatchUpdate::Snapshot(rows(&["checkout", "ledger"]))));
+        let origin = session.origin().expect("origin after Ready");
+        Open {
+            session,
+            origin,
+            list,
+        }
+    }
+
+    /// Opens `checkout` and applies its snapshot; returns the shown ticket.
+    fn shown(o: &mut Open) -> kybernetra::session::DetailTicket {
+        let ticket = o.session.open_object(o.origin, checkout()).expect("open");
+        assert!(
+            o.session
+                .apply_topology(ticket, Ok(snapshot_of(checkout(), &["checkout-7d9f"])))
+        );
+        ticket
+    }
+
+    #[test]
+    fn old_origin_rejected_after_a_b_a() {
+        let mut session = Session::default();
+        let a1 = session.choose_context("a", "ns");
+        let l1 = session.apply_catalog(a1, Ok(catalog())).unwrap();
+        session.apply_list(l1, WatchUpdate::Snapshot(rows(&["checkout"])));
+        let first = session.origin().unwrap();
+
+        session.choose_context("b", "ns");
+        let a2 = session.choose_context("a", "ns");
+        let l2 = session.apply_catalog(a2, Ok(catalog())).unwrap();
+        session.apply_list(l2, WatchUpdate::Snapshot(rows(&["checkout"])));
+        let second = session.origin().unwrap();
+
+        assert_ne!(first, second);
+        // Identical object fields in both visits: only the origin differs.
+        assert!(session.open_object(first, checkout()).is_none());
+        assert!(session.detail().is_none());
+        assert!(session.open_object(second, checkout()).is_some());
+    }
+
+    #[test]
+    fn failed_catalog_has_no_origin() {
+        let mut o = open();
+        let old = o.origin;
+        let failed = o.session.retry().unwrap();
+        assert!(o.session.origin().is_none(), "retry clears the origin");
+        assert!(
+            o.session
+                .apply_catalog(failed, Err(Failure::Disconnected("x".into())))
+                .is_none()
+        );
+        assert!(matches!(o.session.catalog(), CatalogState::Failed(_)));
+        assert!(o.session.origin().is_none());
+        assert!(o.session.open_object(old, checkout()).is_none());
+        assert!(o.session.open_object(failed, checkout()).is_none());
+
+        let good = o.session.retry().unwrap();
+        let list = o.session.apply_catalog(good, Ok(catalog())).unwrap();
+        o.session
+            .apply_list(list, WatchUpdate::Snapshot(rows(&["checkout"])));
+        assert!(o.session.open_object(failed, checkout()).is_none());
+        assert!(o.session.open_object(old, checkout()).is_none());
+        assert!(o.session.open_object(good, checkout()).is_some());
+    }
+
+    #[test]
+    fn a_stale_catalog_result_never_changes_the_origin() {
+        let mut o = open();
+        let current = o.origin;
+        let stale = o.session.retry().unwrap();
+        let newer = o.session.retry().unwrap();
+        o.session.apply_catalog(stale, Ok(catalog()));
+        assert!(o.session.origin().is_none());
+        o.session.apply_catalog(newer, Ok(catalog()));
+        assert_eq!(o.session.origin(), Some(newer));
+        assert_ne!(Some(current), o.session.origin());
+    }
+
+    #[test]
+    fn a_nameless_row_cannot_start_a_detail_read() {
+        let mut o = open();
+        let mut list = rows(&["checkout"]);
+        list[0].name.clear();
+        assert!(o.session.object_ref(&list[0]).is_none());
+        assert!(o.session.apply_list(o.list, WatchUpdate::Snapshot(list)));
+        let mut source = checkout();
+        source.name.clear();
+        assert!(o.session.open_object(o.origin, source).is_none());
+    }
+
+    #[test]
+    fn open_object_requires_a_listed_row_of_the_selected_kind() {
+        let mut o = open();
+        let unknown = obj(deployments(), "nope");
+        assert!(o.session.open_object(o.origin, unknown).is_none());
+        let mut renamed_uid = checkout();
+        renamed_uid.uid = "other-uid".into();
+        assert!(o.session.open_object(o.origin, renamed_uid).is_none());
+        assert!(
+            o.session
+                .open_object(o.origin, rs("checkout-7d9f"))
+                .is_none()
+        );
+        assert!(o.session.detail().is_none() && o.session.pending_detail().is_none());
+    }
+
+    #[test]
+    fn a_retry_keeps_the_kind_a_link_led_to() {
+        let mut o = open();
+        let first = shown(&mut o);
+        o.session
+            .follow_link(o.origin, first, rs("checkout-7d9f"))
+            .expect("follow");
+        assert_eq!(o.session.navigation().unwrap().selected, replicasets());
+
+        let ticket = o.session.retry().expect("retry");
+        o.session
+            .apply_catalog(ticket, Ok(catalog()))
+            .expect("catalog");
+
+        assert_eq!(
+            o.session.navigation().unwrap().selected,
+            replicasets(),
+            "Cmd-R shows what was on screen, not the last picked kind"
+        );
+    }
+
+    #[test]
+    fn refresh_rejects_old_link() {
+        let mut o = open();
+        let first = shown(&mut o);
+        let target = rs("checkout-7d9f");
+        let second = o.session.refresh(o.origin).expect("refresh");
+        assert_ne!(first, second);
+        assert!(
+            o.session
+                .follow_link(o.origin, first, target.clone())
+                .is_none()
+        );
+
+        assert!(
+            o.session
+                .apply_topology(second, Ok(snapshot_of(checkout(), &["checkout-7d9f"])))
+        );
+        assert!(
+            o.session
+                .follow_link(o.origin, first, target.clone())
+                .is_none()
+        );
+        assert!(o.session.follow_link(o.origin, second, target).is_some());
+    }
+
+    #[test]
+    fn follow_link_rejects_targets_outside_the_snapshot() {
+        let mut o = open();
+        let ticket = shown(&mut o);
+        let mut other_uid = rs("checkout-7d9f");
+        other_uid.uid = "recreated".into();
+        assert!(o.session.follow_link(o.origin, ticket, other_uid).is_none());
+        assert!(
+            o.session
+                .follow_link(o.origin, ticket, rs("elsewhere"))
+                .is_none()
+        );
+        assert!(
+            o.session
+                .follow_link(o.list, ticket, rs("checkout-7d9f"))
+                .is_none(),
+            "a list ticket is not an origin"
+        );
+        assert!(matches!(
+            o.session.detail(),
+            Some(DetailState::Ready { .. })
+        ));
+        assert!(o.session.history().is_empty());
+    }
+
+    #[test]
+    fn cross_kind_link_moves_the_table_and_keeps_history() {
+        let mut o = open();
+        let ticket = shown(&mut o);
+        let opened = o
+            .session
+            .follow_link(o.origin, ticket, rs("checkout-7d9f"))
+            .expect("link");
+        assert!(opened.list.is_some(), "the table follows the kind");
+        assert_eq!(o.session.navigation().unwrap().selected, replicasets());
+        assert_eq!(o.session.history(), [checkout()]);
+        assert!(
+            matches!(o.session.detail(), Some(DetailState::Loading(s)) if *s == rs("checkout-7d9f"))
+        );
+        // The destination list has not arrived and the detail is not blocked.
+        assert!(o.session.pending_detail() == Some(opened.detail));
+    }
+
+    #[test]
+    fn back_restores_the_prior_object_and_ignores_late_results() {
+        let mut o = open();
+        let ticket = shown(&mut o);
+        let opened = o
+            .session
+            .follow_link(o.origin, ticket, rs("checkout-7d9f"))
+            .unwrap();
+
+        let back = o.session.back(o.origin).expect("back");
+        let Back::Opened(prev) = back else {
+            panic!("expected Opened")
+        };
+        assert!(prev.list.is_some(), "the table returns to Deployments");
+        assert_eq!(o.session.navigation().unwrap().selected, deployments());
+        assert!(o.session.history().is_empty());
+        assert!(matches!(o.session.detail(), Some(DetailState::Loading(s)) if *s == checkout()));
+
+        // The abandoned request answers late, with a failure and with a success.
+        assert!(
+            !o.session
+                .apply_topology(opened.detail, Err(TopologyError::Missing))
+        );
+        assert!(
+            !o.session
+                .apply_topology(opened.detail, Ok(snapshot_of(rs("checkout-7d9f"), &[])))
+        );
+        assert!(matches!(o.session.detail(), Some(DetailState::Loading(s)) if *s == checkout()));
+        assert_eq!(o.session.pending_detail(), Some(prev.detail));
+
+        assert!(
+            o.session
+                .apply_topology(prev.detail, Ok(snapshot_of(checkout(), &[])))
+        );
+        assert_eq!(o.session.back(o.origin), Some(Back::Closed(checkout())));
+        assert!(o.session.detail().is_none());
+        assert!(o.session.back(o.origin).is_none());
+    }
+
+    #[test]
+    fn a_result_applies_once() {
+        let mut o = open();
+        let ticket = o.session.open_object(o.origin, checkout()).unwrap();
+        assert!(
+            o.session
+                .apply_topology(ticket, Ok(snapshot_of(checkout(), &[])))
+        );
+        assert!(
+            !o.session
+                .apply_topology(ticket, Err(TopologyError::Missing))
+        );
+        assert!(matches!(
+            o.session.detail(),
+            Some(DetailState::Ready { .. })
+        ));
+    }
+
+    #[test]
+    fn a_result_about_another_object_fails_visibly_and_stops_waiting() {
+        let mut o = open();
+        let ticket = o.session.open_object(o.origin, checkout()).unwrap();
+        let other = snapshot_of(obj(deployments(), "ledger"), &[]);
+        assert!(o.session.apply_topology(ticket, Ok(other)));
+        assert!(matches!(
+            o.session.detail(),
+            Some(DetailState::Failed(s, TopologyError::Failure(Failure::Disconnected(_))))
+                if *s == checkout()
+        ));
+        assert!(
+            o.session.pending_detail().is_none(),
+            "no spinner left behind"
+        );
+        assert!(
+            o.session.shown_detail().is_none(),
+            "no links from the wrong object"
+        );
+        assert!(
+            !o.session
+                .apply_topology(ticket, Ok(snapshot_of(checkout(), &[])))
+        );
+    }
+
+    #[test]
+    fn errors_become_gone_replaced_or_failed() {
+        for (error, check) in [
+            (TopologyError::Missing, 0),
+            (TopologyError::Replaced, 1),
+            (TopologyError::Unsupported, 2),
+        ] {
+            let mut o = open();
+            let ticket = o.session.open_object(o.origin, checkout()).unwrap();
+            assert!(o.session.apply_topology(ticket, Err(error)));
+            let ok = matches!(
+                (check, o.session.detail()),
+                (0, Some(DetailState::Gone(_)))
+                    | (1, Some(DetailState::Replaced(_)))
+                    | (2, Some(DetailState::Failed(_, TopologyError::Unsupported)))
+            );
+            assert!(ok, "{check}: {:?}", o.session.detail());
+            assert!(o.session.pending_detail().is_none());
+            assert!(o.session.shown_detail().is_none());
+        }
+    }
+
+    #[test]
+    fn a_row_losing_its_uid_invalidates_the_read_without_proving_replacement() {
+        let mut o = open();
+        let ticket = o.session.open_object(o.origin, checkout()).unwrap();
+        let mut list = rows(&["checkout"]);
+        list[0].uid.clear();
+        assert!(o.session.object_ref(&list[0]).is_none());
+        assert!(o.session.apply_list(o.list, WatchUpdate::Snapshot(list)));
+        assert!(matches!(
+            o.session.detail(),
+            Some(DetailState::Failed(_, TopologyError::MissingUid))
+        ));
+        assert!(
+            !o.session
+                .apply_topology(ticket, Ok(snapshot_of(checkout(), &["old-child"])))
+        );
+    }
+
+    #[test]
+    fn a_snapshot_during_loading_refuses_the_old_answer() {
+        for replaced in [false, true] {
+            let mut o = open();
+            let ticket = o.session.open_object(o.origin, checkout()).expect("open");
+            let mut list = rows(&["checkout"]);
+            if replaced {
+                list[0].uid = "uid-new".into();
+            } else {
+                list.clear();
+            }
+            assert!(o.session.apply_list(o.list, WatchUpdate::Snapshot(list)));
+            let proved = matches!(
+                (replaced, o.session.detail()),
+                (false, Some(DetailState::Gone(s))) | (true, Some(DetailState::Replaced(s)))
+                    if *s == checkout()
+            );
+            assert!(proved, "replaced={replaced}: {:?}", o.session.detail());
+            assert!(o.session.pending_detail().is_none(), "the read is over");
+
+            // The answer about the old object arrives late and changes nothing.
+            let accepted = o
+                .session
+                .apply_topology(ticket, Ok(snapshot_of(checkout(), &["old-child"])));
+            assert!(!accepted, "replaced={replaced}");
+            assert!(o.session.shown_detail().is_none());
+            assert!(!matches!(
+                o.session.detail(),
+                Some(DetailState::Ready { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_that_still_has_the_object_leaves_a_loading_read_alone() {
+        let mut o = open();
+        let ticket = o.session.open_object(o.origin, checkout()).expect("open");
+        o.session
+            .apply_list(o.list, WatchUpdate::Snapshot(rows(&["checkout", "ledger"])));
+        assert_eq!(o.session.pending_detail(), Some(ticket));
+        assert!(
+            o.session
+                .apply_topology(ticket, Ok(snapshot_of(checkout(), &["c"])))
+        );
+    }
+
+    #[test]
+    fn only_a_fresh_snapshot_can_prove_removal_or_replacement() {
+        // Stale and failed lists prove nothing.
+        let mut o = open();
+        shown(&mut o);
+        o.session.apply_list(
+            o.list,
+            WatchUpdate::Failed(Failure::Disconnected("down".into())),
+        );
+        o.session
+            .apply_list(o.list, WatchUpdate::Failed(Failure::Forbidden("no".into())));
+        assert!(matches!(
+            o.session.detail(),
+            Some(DetailState::Ready { .. })
+        ));
+
+        // Removed.
+        let mut o = open();
+        shown(&mut o);
+        o.session
+            .apply_list(o.list, WatchUpdate::Snapshot(rows(&["ledger"])));
+        assert!(matches!(o.session.detail(), Some(DetailState::Gone(s)) if *s == checkout()));
+        assert!(o.session.shown_detail().is_none(), "old links stop working");
+
+        // Same name, new UID: never transferred.
+        let mut o = open();
+        shown(&mut o);
+        let mut recreated = rows(&["checkout"]);
+        recreated[0].uid = "uid-new".into();
+        o.session
+            .apply_list(o.list, WatchUpdate::Snapshot(recreated));
+        assert!(
+            matches!(o.session.detail(), Some(DetailState::Replaced(s)) if s.uid == "uid-checkout")
+        );
+
+        // Still there: unchanged.
+        let mut o = open();
+        shown(&mut o);
+        o.session
+            .apply_list(o.list, WatchUpdate::Snapshot(rows(&["checkout"])));
+        assert!(matches!(
+            o.session.detail(),
+            Some(DetailState::Ready { .. })
+        ));
+    }
+
+    #[test]
+    fn unrelated_navigation_context_changes_and_retry_clear_the_trail() {
+        let fresh = || {
+            let mut o = open();
+            let ticket = shown(&mut o);
+            o.session
+                .follow_link(o.origin, ticket, rs("checkout-7d9f"))
+                .unwrap();
+            assert!(!o.session.history().is_empty());
+            o
+        };
+
+        let mut o = fresh();
+        o.session
+            .select(deployments())
+            .expect("sidebar changes kind");
+        assert!(o.session.detail().is_none() && o.session.history().is_empty());
+
+        let mut o = fresh();
+        assert!(
+            o.session.select(replicasets()).is_none(),
+            "same kind: no-op"
+        );
+        assert!(o.session.detail().is_some(), "a no-op keeps the panel");
+
+        for step in ["leave", "retry", "choose"] {
+            let mut o = fresh();
+            match step {
+                "leave" => o.session.leave(),
+                "retry" => {
+                    o.session.retry();
+                }
+                _ => {
+                    o.session.choose_context("b", "ns");
+                }
+            }
+            assert!(o.session.detail().is_none(), "{step}");
+            assert!(o.session.pending_detail().is_none() && o.session.shown_detail().is_none());
+            assert!(
+                o.session.history().is_empty() && o.session.origin().is_none(),
+                "{step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn skipped_groups_belong_to_the_catalog_that_reported_them() {
+    let skipped = Skipped {
+        forbidden: 2,
+        unavailable: 1,
+    };
+    let mut session = Session::default();
+    let stale = session.choose_context("a", "ns");
+    let current = session.choose_context("a", "ns");
+
+    let items: Arc<[Resource]> = vec![kind("", "pods", true)].into();
+    session.apply_discovery(stale, Ok(items.clone()), skipped);
+    assert!(
+        session.skipped().is_empty(),
+        "a stale result records nothing"
+    );
+
+    session.apply_discovery(current, Ok(items), skipped);
+    assert_eq!(session.skipped(), skipped);
+
+    session.retry();
+    assert!(session.skipped().is_empty(), "a reload starts clean");
+    session.leave();
+    assert!(session.skipped().is_empty());
+}
+
+#[test]
+fn a_failed_discovery_reports_no_skipped_groups() {
+    let mut session = Session::default();
+    let t = session.choose_context("a", "ns");
+    let skipped = Skipped {
+        forbidden: 1,
+        unavailable: 0,
+    };
+    session.apply_discovery(t, Err(Failure::Disconnected("down".into())), skipped);
+    assert!(matches!(session.catalog(), CatalogState::Failed(_)));
+    assert!(session.skipped().is_empty());
+}
+
+#[test]
+fn a_denied_watch_keeps_the_rows_and_can_be_chosen_again() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::Snapshot(vec![row("x")]));
+    session.apply_list(t, WatchUpdate::WatchDenied("cannot watch".into()));
+    assert_eq!(
+        session.list(),
+        &ListState::WatchDenied {
+            rows: vec![row("x")],
+            reason: "cannot watch".into()
+        }
+    );
+    // The rows are still real enough to open.
+    let origin = session.origin().expect("origin");
+    let source = session.object_ref(&row("x")).expect("ref");
+    assert!(session.open_object(origin, source).is_some());
+
+    assert!(session.select(common::deployments()).is_some());
+    assert_eq!(session.list(), &ListState::Loading);
+}
+
+#[test]
+fn a_denied_watch_with_nothing_read_is_a_plain_refusal() {
+    let (mut session, t) = loaded(&[common::deployments()]);
+    session.apply_list(t, WatchUpdate::WatchDenied("cannot watch".into()));
+    assert_eq!(
+        session.list(),
+        &ListState::Failed(Failure::Forbidden("cannot watch".into()))
+    );
+}
+
+#[test]
+fn a_connection_names_the_namespace_until_its_catalog_arrives() {
+    let mut session = Session::default();
+    let stale = session.choose_context("a", "payments");
+    let ticket = session.retry().expect("a target");
+    let namespace = |s: &Session| s.target().expect("target").namespace.clone();
+
+    session.set_namespace(stale, "orders");
+    assert_eq!(namespace(&session), "payments", "a stale connection");
+
+    session.set_namespace(ticket, "orders");
+    session.apply_catalog(ticket, catalog(&[common::deployments()]));
+    assert_eq!(namespace(&session), "orders");
+    assert_eq!(session.navigation().expect("nav").namespace, "orders");
+
+    session.set_namespace(ticket, "late");
+    assert_eq!(namespace(&session), "orders", "the catalog is in");
+}

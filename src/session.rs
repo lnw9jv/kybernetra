@@ -1,0 +1,616 @@
+//! What the user is looking at on one cluster, and which async results may
+//! still change it. No I/O: callers run the requests and hand results back.
+//!
+//! Every request starts with a [`Ticket`]. A result is applied only when its
+//! ticket is the latest one for that kind of request, so a slow response from
+//! a context or kind the user already left changes nothing.
+
+use std::sync::Arc;
+
+use crate::catalog::Resource;
+use crate::navigation::Navigation;
+use crate::topology::{Branch, ObjectRef, Snapshot, TopologyError, resolve};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub name: String,
+    pub namespace: Option<String>,
+    pub uid: String,
+}
+
+impl Row {
+    /// A display key only. A name cannot verify the identity of a topology target.
+    pub fn key(&self) -> std::borrow::Cow<'_, str> {
+        if self.uid.is_empty() {
+            format!(
+                "{}/{}",
+                self.namespace.as_deref().unwrap_or_default(),
+                self.name
+            )
+            .into()
+        } else {
+            self.uid.as_str().into()
+        }
+    }
+}
+
+/// Proof that a topology result belongs to the latest detail request. It comes
+/// from the same counter as [`Ticket`] but is a separate type, so a list ticket
+/// can never stand in for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetailTicket(u64);
+
+/// What the detail panel holds. Link targets are only ever taken from `Ready`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailState {
+    Loading(ObjectRef),
+    Ready {
+        snapshot: Snapshot,
+        branches: Vec<Branch>,
+    },
+    /// A fresh table snapshot or a read confirmed the object is gone.
+    Gone(ObjectRef),
+    /// The name now belongs to a different UID.
+    Replaced(ObjectRef),
+    Failed(ObjectRef, TopologyError),
+}
+
+impl DetailState {
+    pub fn source(&self) -> &ObjectRef {
+        match self {
+            DetailState::Loading(source)
+            | DetailState::Gone(source)
+            | DetailState::Replaced(source)
+            | DetailState::Failed(source, _) => source,
+            DetailState::Ready { snapshot, .. } => &snapshot.source.object,
+        }
+    }
+}
+
+/// A detail request to run, and the list request to start when the link or
+/// Back changed the kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub detail: DetailTicket,
+    pub list: Option<Ticket>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// The previous object is being read again.
+    Opened(Opened),
+    /// Nothing earlier: the panel closed. The object it showed, so the table
+    /// can focus its row if it is still there.
+    Closed(ObjectRef),
+}
+
+/// Why a request failed. The text is safe to show: callers build it from
+/// fixed strings and details Kybernetra chose, never from server text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Unauthorized(String),
+    Forbidden(String),
+    Disconnected(String),
+    Config(String),
+    /// The server no longer serves this kind, for example a deleted CRD.
+    Unavailable(String),
+}
+
+/// API groups discovery could not read, so a missing kind is not mistaken for
+/// an absent one. Counts only: the group names are not needed to explain it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Skipped {
+    pub forbidden: usize,
+    pub unavailable: usize,
+}
+
+impl Skipped {
+    pub fn is_empty(&self) -> bool {
+        self.forbidden == 0 && self.unavailable == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchUpdate {
+    Snapshot(Vec<Row>),
+    Failed(Failure),
+    /// The list was read but watching it is refused: its rows are still the
+    /// user's to see, though they will not change. Carries what was refused.
+    WatchDenied(String),
+}
+
+/// Proof that a result belongs to the latest request. Only [`Session`] makes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket(u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub context: String,
+    pub namespace: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CatalogState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Arc<[Resource]>),
+    Failed(Failure),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ListState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Vec<Row>),
+    /// The watch dropped; the last rows stay visible.
+    Disconnected {
+        rows: Vec<Row>,
+        reason: String,
+    },
+    /// Listed once, with live updates refused; see [`WatchUpdate::WatchDenied`].
+    WatchDenied {
+        rows: Vec<Row>,
+        reason: String,
+    },
+    Failed(Failure),
+}
+
+#[derive(Default)]
+pub struct Session {
+    target: Option<Target>,
+    nav: Option<Navigation>,
+    catalog: CatalogState,
+    skipped: Skipped,
+    list: ListState,
+    /// The last kind the user picked, offered again after a context switch.
+    /// A default chosen by `default_kind` does not replace it.
+    remembered: Option<Resource>,
+    next: u64,
+    catalog_ticket: Option<Ticket>,
+    list_ticket: Option<Ticket>,
+    /// The discovery ticket whose catalog is installed. Object actions carry
+    /// it, so one from an earlier visit to the same context is rejected.
+    origin: Option<Ticket>,
+    detail: Option<DetailState>,
+    pending_detail: Option<DetailTicket>,
+    /// The ticket of the snapshot on screen; link clicks must carry it.
+    shown_detail: Option<DetailTicket>,
+    /// Identities only, oldest first.
+    history: Vec<ObjectRef>,
+}
+
+impl Session {
+    pub fn target(&self) -> Option<&Target> {
+        self.target.as_ref()
+    }
+
+    pub fn navigation(&self) -> Option<&Navigation> {
+        self.nav.as_ref()
+    }
+
+    pub fn catalog(&self) -> &CatalogState {
+        &self.catalog
+    }
+
+    /// Groups the installed catalog is missing. Empty unless the catalog is ready.
+    pub fn skipped(&self) -> Skipped {
+        self.skipped
+    }
+
+    pub fn list(&self) -> &ListState {
+        &self.list
+    }
+
+    /// Capture this when rendering a row, link, or Back action.
+    pub fn origin(&self) -> Option<Ticket> {
+        self.origin
+    }
+
+    pub fn detail(&self) -> Option<&DetailState> {
+        self.detail.as_ref()
+    }
+
+    pub fn pending_detail(&self) -> Option<DetailTicket> {
+        self.pending_detail
+    }
+
+    /// The ticket of the snapshot on screen, for link actions.
+    pub fn shown_detail(&self) -> Option<DetailTicket> {
+        self.shown_detail
+    }
+
+    pub fn history(&self) -> &[ObjectRef] {
+        &self.history
+    }
+
+    /// The identity of a row of the selected kind, `None` for a cluster-scoped
+    /// kind, missing name or UID, or before the catalog is ready.
+    pub fn object_ref(&self, row: &Row) -> Option<ObjectRef> {
+        if row.name.is_empty() || row.uid.is_empty() {
+            return None;
+        }
+        let nav = self.nav.as_ref()?;
+        let namespace = row.namespace.clone().filter(|_| nav.selected.namespaced)?;
+        Some(ObjectRef {
+            resource: nav.selected.clone(),
+            namespace,
+            name: row.name.clone(),
+            uid: row.uid.clone(),
+        })
+    }
+
+    /// Starts loading `context`. Earlier catalog and list tickets stop working.
+    pub fn choose_context(&mut self, context: &str, namespace: &str) -> Ticket {
+        self.begin(Target {
+            context: context.into(),
+            namespace: namespace.into(),
+        })
+    }
+
+    /// Takes the namespace the connection for `ticket` reported, before its
+    /// catalog arrives. A stale ticket changes nothing.
+    pub fn set_namespace(&mut self, ticket: Ticket, namespace: &str) {
+        if self.catalog_ticket != Some(ticket) {
+            return;
+        }
+        if let Some(target) = &mut self.target {
+            target.namespace = namespace.into();
+        }
+    }
+
+    /// Reloads the current target from the catalog on. `None` without a target.
+    pub fn retry(&mut self) -> Option<Ticket> {
+        let target = self.target.clone()?;
+        Some(self.begin(target))
+    }
+
+    /// Back to no target; every outstanding ticket is rejected.
+    pub fn leave(&mut self) {
+        self.target = None;
+        self.nav = None;
+        self.catalog = CatalogState::Idle;
+        self.skipped = Skipped::default();
+        self.list = ListState::Idle;
+        self.catalog_ticket = None;
+        self.list_ticket = None;
+        self.origin = None;
+        self.clear_detail();
+    }
+
+    /// Installs what discovery found and the groups it had to leave out.
+    /// Returns the ticket for the first list request, or `None` when the
+    /// ticket is stale, which records nothing, or there is nothing to list.
+    pub fn apply_discovery(
+        &mut self,
+        ticket: Ticket,
+        result: Result<Arc<[Resource]>, Failure>,
+        skipped: Skipped,
+    ) -> Option<Ticket> {
+        if self.catalog_ticket != Some(ticket) {
+            return None;
+        }
+        self.catalog_ticket = None; // a ticket applies once
+        let items = match result {
+            Ok(items) => items,
+            Err(failure) => {
+                self.catalog = CatalogState::Failed(failure);
+                return None;
+            }
+        };
+        self.skipped = skipped;
+        self.catalog = CatalogState::Ready(items.clone());
+        self.origin = Some(ticket);
+        let selected = self.default_kind(&items)?;
+        let target = self.target.as_ref()?;
+        self.nav = Some(Navigation {
+            context: target.context.clone(),
+            namespace: target.namespace.clone(),
+            selected,
+        });
+        Some(self.begin_list())
+    }
+
+    /// Whether `resource` is the kind already selected.
+    pub fn shows_kind(&self, resource: &Resource) -> bool {
+        self.nav
+            .as_ref()
+            .is_some_and(|n| n.selected.same_kind(resource))
+    }
+
+    /// Changes the kind in the same context. `None` before the catalog is
+    /// ready, or when `resource` is already selected and its watch is still
+    /// running. A watch that ended in a failure is started again.
+    pub fn select(&mut self, resource: Resource) -> Option<Ticket> {
+        let nav = self.nav.as_mut()?;
+        // A click on the current default is still the user's choice.
+        self.remembered = Some(resource.clone());
+        if nav.selected.same_kind(&resource) {
+            // The failed watch has ended; choosing the kind again is the way
+            // to try once more without reloading the catalog.
+            return matches!(
+                self.list,
+                ListState::Failed(_) | ListState::WatchDenied { .. }
+            )
+            .then(|| self.begin_list());
+        }
+        nav.select(resource);
+        self.clear_detail(); // unrelated navigation ends the trail
+        Some(self.begin_list())
+    }
+
+    /// Returns `false`, changing nothing, when `ticket` is not the latest list request.
+    pub fn apply_list(&mut self, ticket: Ticket, update: WatchUpdate) -> bool {
+        if self.list_ticket != Some(ticket) {
+            return false;
+        }
+        self.list = match update {
+            WatchUpdate::Snapshot(rows) => {
+                self.reconcile_detail(&rows);
+                ListState::Ready(rows)
+            }
+            WatchUpdate::Failed(Failure::Disconnected(reason)) => {
+                let rows = match std::mem::take(&mut self.list) {
+                    ListState::Ready(rows) | ListState::Disconnected { rows, .. } => rows,
+                    _ => Vec::new(),
+                };
+                ListState::Disconnected { rows, reason }
+            }
+            WatchUpdate::Failed(failure) => ListState::Failed(failure),
+            WatchUpdate::WatchDenied(reason) => match std::mem::take(&mut self.list) {
+                ListState::Ready(rows) | ListState::Disconnected { rows, .. } => {
+                    ListState::WatchDenied { rows, reason }
+                }
+                // Nothing was read: an ordinary refusal.
+                _ => ListState::Failed(Failure::Forbidden(reason)),
+            },
+        };
+        true
+    }
+
+    fn begin(&mut self, target: Target) -> Ticket {
+        self.target = Some(target);
+        self.nav = None;
+        self.origin = None;
+        self.clear_detail();
+        self.catalog = CatalogState::Loading;
+        self.skipped = Skipped::default();
+        self.list = ListState::Idle;
+        self.list_ticket = None;
+        let ticket = self.ticket();
+        self.catalog_ticket = Some(ticket);
+        ticket
+    }
+
+    fn begin_list(&mut self) -> Ticket {
+        self.list = ListState::Loading;
+        let ticket = self.ticket();
+        self.list_ticket = Some(ticket);
+        ticket
+    }
+
+    fn clear_detail(&mut self) {
+        self.detail = None;
+        self.pending_detail = None;
+        self.shown_detail = None;
+        self.history.clear();
+    }
+
+    fn detail_ticket(&mut self) -> DetailTicket {
+        self.next += 1;
+        DetailTicket(self.next)
+    }
+
+    /// Catalog installed, and `origin` is the discovery that installed it.
+    fn accepts(&self, origin: Ticket) -> bool {
+        self.origin == Some(origin)
+            && matches!(self.catalog, CatalogState::Ready(_))
+            && self.nav.is_some()
+    }
+
+    /// Makes `source` the detail being read; earlier requests stop counting.
+    fn begin_detail(&mut self, source: ObjectRef) -> DetailTicket {
+        let ticket = self.detail_ticket();
+        self.detail = Some(DetailState::Loading(source));
+        self.pending_detail = Some(ticket);
+        self.shown_detail = None;
+        ticket
+    }
+
+    /// Shows `resource` in the table without touching the detail trail.
+    fn retarget(&mut self, resource: &Resource) -> Option<Ticket> {
+        let nav = self.nav.as_mut()?;
+        // What is on screen is what a retry or a context switch should return to.
+        self.remembered = Some(resource.clone());
+        if nav.selected.same_kind(resource) {
+            return None;
+        }
+        nav.select(resource.clone());
+        Some(self.begin_list())
+    }
+
+    fn is_current_row(&self, object: &ObjectRef) -> bool {
+        let Some(nav) = &self.nav else { return false };
+        let (ListState::Ready(rows)
+        | ListState::Disconnected { rows, .. }
+        | ListState::WatchDenied { rows, .. }) = &self.list
+        else {
+            return false;
+        };
+        !object.name.is_empty()
+            && !object.uid.is_empty()
+            && nav.selected.same_kind(&object.resource)
+            && nav.namespace == object.namespace
+            && rows.iter().any(|row| {
+                row.name == object.name
+                    && row.uid == object.uid
+                    && row.namespace.as_deref() == Some(object.namespace.as_str())
+            })
+    }
+
+    /// Starts a trail at a row of the current table. `None` when `origin` is
+    /// not the installed discovery, or the row is not in the current list.
+    pub fn open_object(&mut self, origin: Ticket, source: ObjectRef) -> Option<DetailTicket> {
+        if !self.accepts(origin) || !self.is_current_row(&source) {
+            return None;
+        }
+        self.history.clear();
+        Some(self.begin_detail(source))
+    }
+
+    /// Follows a link of the snapshot on screen. `snapshot` must be its
+    /// ticket, so a click on links from before a refresh does nothing. A
+    /// target of another kind moves the table there; start `Opened::list`.
+    pub fn follow_link(
+        &mut self,
+        origin: Ticket,
+        snapshot: DetailTicket,
+        target: ObjectRef,
+    ) -> Option<Opened> {
+        if !self.accepts(origin) || self.shown_detail != Some(snapshot) {
+            return None;
+        }
+        let Some(DetailState::Ready {
+            snapshot: shown,
+            branches,
+        }) = &self.detail
+        else {
+            return None;
+        };
+        if !branches
+            .iter()
+            .flat_map(|b| &b.links)
+            .any(|l| l.target == target)
+        {
+            return None;
+        }
+        let current = shown.source.object.clone();
+        let list = self.retarget(&target.resource);
+        self.history.push(current);
+        let detail = self.begin_detail(target);
+        Some(Opened { detail, list })
+    }
+
+    /// Reads the object on screen again. Links from the old snapshot stop working.
+    pub fn refresh(&mut self, origin: Ticket) -> Option<DetailTicket> {
+        if !self.accepts(origin) {
+            return None;
+        }
+        let source = self.detail.as_ref()?.source().clone();
+        Some(self.begin_detail(source))
+    }
+
+    /// Goes to the previous object by identity, to be read fresh, or closes
+    /// the panel when there is none.
+    pub fn back(&mut self, origin: Ticket) -> Option<Back> {
+        if !self.accepts(origin) {
+            return None;
+        }
+        let current = self.detail.as_ref()?.source().clone();
+        let Some(previous) = self.history.pop() else {
+            self.clear_detail();
+            return Some(Back::Closed(current));
+        };
+        let list = self.retarget(&previous.resource);
+        let detail = self.begin_detail(previous);
+        Some(Back::Opened(Opened { detail, list }))
+    }
+
+    /// Applies the result of the pending detail request. `false`, changing
+    /// nothing, for any other ticket. A result about another object ends the
+    /// request as `Failed`.
+    pub fn apply_topology(
+        &mut self,
+        ticket: DetailTicket,
+        result: Result<Snapshot, TopologyError>,
+    ) -> bool {
+        let Some(DetailState::Loading(source)) = &self.detail else {
+            return false;
+        };
+        if self.pending_detail != Some(ticket) {
+            return false;
+        }
+        let source = source.clone();
+        let next = match result {
+            Ok(snapshot) => {
+                let same = &snapshot.source.object;
+                if (&same.namespace, &same.name, &same.uid)
+                    != (&source.namespace, &source.name, &source.uid)
+                    || !same.resource.same_kind(&source.resource)
+                {
+                    // A backend bug: end the request visibly, never spin.
+                    let failure = Failure::Disconnected("unexpected response".into());
+                    DetailState::Failed(source, TopologyError::Failure(failure))
+                } else {
+                    let branches = resolve(&snapshot);
+                    self.shown_detail = Some(ticket);
+                    DetailState::Ready { snapshot, branches }
+                }
+            }
+            Err(TopologyError::Missing) => DetailState::Gone(source),
+            Err(TopologyError::Replaced) => DetailState::Replaced(source),
+            Err(other) => DetailState::Failed(source, other),
+        };
+        self.pending_detail = None; // a ticket applies once
+        self.detail = Some(next);
+        true
+    }
+
+    /// A fresh table snapshot that lacks the object on screen, or holds its
+    /// name under another UID, proves it is gone or replaced. That holds while
+    /// the read is still loading too: its answer is then refused, so a result
+    /// about the old object cannot bring its links back. Stale and failed
+    /// lists prove nothing and never reach here.
+    fn reconcile_detail(&mut self, rows: &[Row]) {
+        let (Some(detail), Some(nav)) = (&self.detail, &self.nav) else {
+            return;
+        };
+        if matches!(
+            detail,
+            DetailState::Gone(_) | DetailState::Replaced(_) | DetailState::Failed(..)
+        ) {
+            return;
+        }
+        let shown = detail.source();
+        if !nav.selected.same_kind(&shown.resource) {
+            return;
+        }
+        let row = rows.iter().find(|r| {
+            r.name == shown.name && r.namespace.as_deref() == Some(shown.namespace.as_str())
+        });
+        let next = match row {
+            None => DetailState::Gone(shown.clone()),
+            Some(row) if row.uid.is_empty() => {
+                DetailState::Failed(shown.clone(), TopologyError::MissingUid)
+            }
+            Some(row) if row.uid != shown.uid => DetailState::Replaced(shown.clone()),
+            Some(_) => return,
+        };
+        self.detail = Some(next);
+        self.pending_detail = None;
+        self.shown_detail = None;
+    }
+
+    fn ticket(&mut self) -> Ticket {
+        self.next += 1;
+        Ticket(self.next)
+    }
+
+    /// The remembered kind if this catalog has it, else Deployments, Pods, or
+    /// the first entry.
+    fn default_kind(&self, items: &[Resource]) -> Option<Resource> {
+        let find = |group: &str, plural: &str| {
+            items
+                .iter()
+                .find(|item| item.group == group && item.plural == plural)
+        };
+        self.remembered
+            .as_ref()
+            .and_then(|kind| find(&kind.group, &kind.plural))
+            .or_else(|| find("apps", "deployments"))
+            .or_else(|| find("", "pods"))
+            .or_else(|| items.first())
+            .cloned()
+    }
+}

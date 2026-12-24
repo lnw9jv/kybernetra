@@ -1,0 +1,398 @@
+//! Turning kube's watcher events into the snapshots the session wants.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use ::kube::Resource;
+use ::kube::runtime::watcher::{Error, Event};
+use futures::{Stream, StreamExt};
+use kybernetra::session::{Failure, Row, WatchUpdate};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use super::{classify, classify_status, is_auth_failure, plain_reason};
+
+/// The current rows of one watched kind. Keyed by uid, falling back to
+/// `namespace/name` when an object has none.
+#[derive(Default)]
+pub struct Rows {
+    live: BTreeMap<String, Row>,
+    /// Built during a (re)list and swapped in by `InitDone`, so a relist
+    /// never shows a half-filled table.
+    pending: Option<BTreeMap<String, Row>>,
+}
+
+fn entry<K: Resource>(object: &K) -> (String, Row) {
+    let meta = object.meta();
+    let name = meta.name.clone().unwrap_or_default();
+    let namespace = meta.namespace.clone();
+    let row = Row {
+        name,
+        namespace,
+        uid: meta.uid.clone().unwrap_or_default(),
+    };
+    (row.key().into_owned(), row)
+}
+
+impl Rows {
+    /// Applies one event. Returns the new snapshot when the visible rows changed.
+    pub fn fold<K: Resource>(&mut self, event: Event<K>) -> Option<Vec<Row>> {
+        match event {
+            Event::Init => {
+                self.pending = Some(BTreeMap::new());
+                None
+            }
+            Event::InitApply(object) => {
+                let (key, row) = entry(&object);
+                self.pending.get_or_insert_default().insert(key, row);
+                None
+            }
+            Event::InitDone => {
+                if let Some(pending) = self.pending.take() {
+                    self.live = pending;
+                }
+                Some(self.snapshot())
+            }
+            Event::Apply(object) => {
+                let (key, row) = entry(&object);
+                // A status-only update leaves the visible row as it was.
+                let target = self.pending.as_ref().unwrap_or(&self.live);
+                if target.get(&key) == Some(&row) {
+                    return None;
+                }
+                self.change(|rows| {
+                    // An Apply may replace a UID or switch between a UID and the display key.
+                    if !row.name.is_empty() {
+                        rows.retain(|_, old| {
+                            old.name != row.name || old.namespace != row.namespace
+                        });
+                    }
+                    rows.insert(key, row);
+                })
+            }
+            Event::Delete(object) => {
+                let (key, _) = entry(&object);
+                self.change(|rows| {
+                    rows.remove(&key);
+                })
+            }
+        }
+    }
+
+    /// Edits the list being built, or the live one.
+    fn change(&mut self, edit: impl FnOnce(&mut BTreeMap<String, Row>)) -> Option<Vec<Row>> {
+        match &mut self.pending {
+            Some(pending) => {
+                edit(pending);
+                None
+            }
+            None => {
+                edit(&mut self.live);
+                Some(self.snapshot())
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Row> {
+        let mut rows: Vec<_> = self.live.values().cloned().collect();
+        rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        rows
+    }
+}
+
+/// Like [`classify`] for a watcher error, with the same allow-list. Three
+/// differences: a 404 means the server no longer serves the kind, a client
+/// error that no retry can fix (400, 405, 406, 422 …) ends the watch, and a
+/// credential refresh that failed may work on the next attempt, so only a real
+/// HTTP 401 is `Unauthorized` here. Once the list is read, what is refused is
+/// the watch, and the text says so.
+pub fn classify_watch(err: &Error, action: &str) -> Failure {
+    let watching = format!("watch {}", action.strip_prefix("list ").unwrap_or(action));
+    match err {
+        Error::InitialListFailed(e) => classify_kube(e, action),
+        Error::WatchStartFailed(e) | Error::WatchFailed(e) => classify_kube(e, &watching),
+        Error::WatchError(status) => classify_api(status, &watching),
+        Error::NoResourceVersion => Failure::Disconnected("no resource version".into()),
+    }
+}
+
+fn classify_kube(e: &::kube::Error, action: &str) -> Failure {
+    match e {
+        ::kube::Error::Api(status) => classify_api(status, action),
+        e if is_auth_failure(e) => Failure::Disconnected(REFRESH_TEXT.into()),
+        _ => classify(e, action),
+    }
+}
+
+fn classify_api(status: &::kube::core::Status, action: &str) -> Failure {
+    match status.code {
+        404 => unavailable(),
+        code if is_permanent_client_error(code) => {
+            Failure::Unavailable(match plain_reason(&status.reason) {
+                Some(reason) => format!("the server refused this request (HTTP {code} {reason})"),
+                None => format!("the server refused this request (HTTP {code})"),
+            })
+        }
+        _ => classify_status(status, action),
+    }
+}
+
+/// A 4xx that repeating the request cannot fix. 401 and 403 have their own
+/// failures; 408 and 429 are asked to be retried; 410 is a relist.
+fn is_permanent_client_error(code: u16) -> bool {
+    (400..500).contains(&code) && !matches!(code, 401 | 403 | 404 | 408 | 410 | 429)
+}
+
+const REFRESH_TEXT: &str = "credential refresh failed";
+
+/// A credential refresh may work on a later attempt (a plugin that needs the
+/// network, after the laptop wakes), but one that keeps failing, an expired SSO
+/// login say, needs the user. After this many failures in a row, about 3.5
+/// minutes of backoff, the watch ends as unauthorized. It is finite because
+/// some plugins open a browser on every run.
+const MAX_REFRESH_FAILURES: u32 = 12;
+
+fn is_refresh_failure(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::InitialListFailed(e) | Error::WatchStartFailed(e) | Error::WatchFailed(e)
+            if is_auth_failure(e)
+    )
+}
+
+/// The server asking for a fresh list, however the watcher reports it.
+fn is_gone(err: &Error) -> bool {
+    match err {
+        Error::WatchError(status) => status.code == 410,
+        Error::InitialListFailed(e) | Error::WatchStartFailed(e) | Error::WatchFailed(e) => {
+            matches!(e, ::kube::Error::Api(status) if status.code == 410)
+        }
+        Error::NoResourceVersion => false,
+    }
+}
+
+fn unavailable() -> Failure {
+    Failure::Unavailable("the server no longer serves this resource kind".into())
+}
+
+/// The update for one watcher item. A 410 is the server asking for a fresh
+/// list, which the watcher does by itself: it is not a disconnect to show.
+pub fn update_for<K: Resource>(
+    rows: &mut Rows,
+    item: Result<Event<K>, Error>,
+    action: &str,
+) -> Option<WatchUpdate> {
+    match item {
+        Ok(event) => rows.fold(event).map(WatchUpdate::Snapshot),
+        Err(err) if is_gone(&err) => None,
+        Err(err) => Some(match classify_watch(&err, action) {
+            // Only a refused list takes the rows with it.
+            Failure::Forbidden(reason) if !matches!(err, Error::InitialListFailed(_)) => {
+                WatchUpdate::WatchDenied(reason)
+            }
+            failure => WatchUpdate::Failed(failure),
+        }),
+    }
+}
+
+/// The first wait before a failed watch starts over; it doubles up to
+/// [`MAX_RESTART_DELAY`] and goes back once a watch has worked: it delivered
+/// an event, or ran for [`HEALTHY_WATCH`]. A good list alone does not count,
+/// or a server that refuses only the watch would be listed again every second.
+pub const RESTART_DELAY: Duration = Duration::from_secs(1);
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
+/// A watch that ran this long before a 410 was working, even if the namespace
+/// was quiet and sent no event.
+const HEALTHY_WATCH: Duration = Duration::from_secs(10);
+/// The longest a list may go without progress before it starts over. It covers
+/// one page and the credential refresh before it (a plugin gets 30 s), so a
+/// large paged list is not cut off. The watch that follows has kube-runtime's own
+/// idle limit instead: the server's watch timeout plus 5 s, 295 s by default.
+const LIST_TIMEOUT: Duration = Duration::from_secs(40);
+const LIST_TIMEOUT_TEXT: &str = "request timed out";
+
+/// The updates of a watch that starts over after any error. kube-runtime
+/// resumes a broken watch from its last resource version and says nothing when
+/// that works, so a quiet namespace would show "reconnecting" for good. A
+/// fresh list ends in a snapshot, which is what clears the banner. A 410 is
+/// the server asking for that list, so it restarts at once.
+///
+/// `make` builds a new watcher stream for each (re)start.
+pub fn restarting<S, K>(
+    make: impl Fn() -> S + Send + Sync + 'static,
+    action: String,
+    first_delay: Duration,
+) -> impl Stream<Item = WatchUpdate> + Send
+where
+    K: Resource,
+    S: Stream<Item = Result<Event<K>, Error>> + Unpin + Send + 'static,
+{
+    struct State<S> {
+        inner: Option<S>,
+        rows: Rows,
+        /// `Some` when the next start must wait this long first.
+        wait: Option<Duration>,
+        next_wait: Duration,
+        /// Failed credential refreshes in a row.
+        refresh_failures: u32,
+        /// 410s in a row, none after a healthy stretch of watching.
+        gone_streak: u32,
+        /// When the running watch finished its list; `None` while listing.
+        listed_at: Option<Instant>,
+    }
+    let state = State {
+        inner: None,
+        rows: Rows::default(),
+        wait: None,
+        next_wait: first_delay,
+        refresh_failures: 0,
+        gone_streak: 0,
+        listed_at: None,
+    };
+    let (make, action) = (std::sync::Arc::new(make), std::sync::Arc::new(action));
+    futures::stream::unfold(state, move |mut st| {
+        let (make, action) = (make.clone(), action.clone());
+        async move {
+            loop {
+                let mut inner = match st.inner.take() {
+                    Some(inner) => inner,
+                    None => {
+                        if let Some(wait) = st.wait.take() {
+                            tokio::time::sleep(wait).await;
+                        }
+                        st.rows = Rows::default();
+                        st.listed_at = None;
+                        make()
+                    }
+                };
+                let next = match st.listed_at {
+                    Some(_) => Ok(inner.next().await),
+                    None => tokio::time::timeout(LIST_TIMEOUT, inner.next()).await,
+                };
+                let item = match next {
+                    Ok(Some(item)) => item,
+                    Ok(None) => {
+                        st.wait = Some(st.next_wait);
+                        continue; // the watcher ended: start over
+                    }
+                    Err(_) => {
+                        // Dropping `inner` cancels the request that hangs.
+                        st.wait = Some(st.next_wait);
+                        st.next_wait = (st.next_wait * 2).min(MAX_RESTART_DELAY);
+                        st.gone_streak = 0;
+                        let failure = Failure::Disconnected(LIST_TIMEOUT_TEXT.into());
+                        return Some((WatchUpdate::Failed(failure), st));
+                    }
+                };
+                let gone = item.as_ref().err().is_some_and(is_gone);
+                let failed = item.is_err();
+                let listing = matches!(&item, Err(Error::InitialListFailed(_)));
+                match &item {
+                    // Every (re)start yields this before anything is asked.
+                    Ok(Event::Init) => {}
+                    Err(err) if is_refresh_failure(err) => st.refresh_failures += 1,
+                    _ => st.refresh_failures = 0,
+                }
+                // A list that is refused again and again would show nothing at all.
+                let refused_list = (gone && listing && st.gone_streak > 0)
+                    .then(|| item.as_ref().err().map(|e| classify_watch(e, &action)))
+                    .flatten();
+                // A watch that delivered an event or ran a while was healthy:
+                // its end is routine, such as the server's 410 expiry.
+                let ran_a_while = st.listed_at.is_some_and(|at| at.elapsed() >= HEALTHY_WATCH);
+                if matches!(&item, Ok(Event::Apply(_) | Event::Delete(_)))
+                    || (failed && ran_a_while)
+                {
+                    st.gone_streak = 0;
+                    st.next_wait = first_delay;
+                }
+                if matches!(item, Ok(Event::InitDone)) {
+                    st.listed_at = Some(Instant::now());
+                }
+                let mut update = update_for(&mut st.rows, item, &action)
+                    .or_else(|| refused_list.map(WatchUpdate::Failed));
+                if st.refresh_failures >= MAX_REFRESH_FAILURES {
+                    update = Some(WatchUpdate::Failed(Failure::Unauthorized(
+                        super::UNAUTHORIZED_TEXT.into(),
+                    )));
+                }
+                if failed {
+                    st.gone_streak = if gone { st.gone_streak + 1 } else { 0 };
+                    // The first 410 relists at once. Another before any watch
+                    // event is a server that keeps refusing, so it backs off.
+                    let at_once = gone && st.gone_streak == 1;
+                    st.wait = (!at_once).then_some(st.next_wait);
+                    if !at_once {
+                        st.next_wait = (st.next_wait * 2).min(MAX_RESTART_DELAY);
+                    }
+                } else {
+                    st.inner = Some(inner);
+                }
+                if let Some(update) = update {
+                    return Some((update, st));
+                }
+            }
+        }
+    })
+}
+
+/// After these the stream is over: retrying would only repeat the refusal.
+fn is_terminal(update: &WatchUpdate) -> bool {
+    matches!(
+        update,
+        WatchUpdate::WatchDenied(_)
+            | WatchUpdate::Failed(
+                Failure::Forbidden(_)
+                    | Failure::Unauthorized(_)
+                    | Failure::Config(_)
+                    | Failure::Unavailable(_)
+            )
+    )
+}
+
+/// Passes updates to `tx`, keeping at most one waiting. While the receiver is
+/// busy a newer snapshot replaces the waiting snapshot or disconnect, so a slow
+/// UI sees the latest state and the watch never builds a backlog. A failure
+/// never replaces a waiting snapshot: that snapshot is delivered first.
+///
+/// A terminal failure (forbidden, unauthorized, config, unavailable) is never replaced: it
+/// is delivered, reading stops, and the function returns. It also returns
+/// when the receiver is dropped.
+pub async fn forward_latest(
+    mut updates: impl Stream<Item = WatchUpdate> + Unpin,
+    tx: mpsc::Sender<WatchUpdate>,
+) {
+    let mut pending: Option<WatchUpdate> = None;
+    let mut input_done = false;
+    loop {
+        if pending.as_ref().is_some_and(is_terminal) {
+            let _ = tx.send(pending.take().expect("checked above")).await;
+            return;
+        }
+        if input_done && pending.is_none() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            permit = tx.reserve(), if pending.is_some() => match permit {
+                Ok(permit) => permit.send(pending.take().expect("guarded by the branch")),
+                Err(_) => return,
+            },
+            next = updates.next(), if !input_done => match next {
+                Some(update) => {
+                    // A failure must not overwrite rows the UI has not read: it would
+                    // keep older "last known" rows. Only snapshots replace snapshots.
+                    if matches!(pending, Some(WatchUpdate::Snapshot(_)))
+                        && !matches!(update, WatchUpdate::Snapshot(_))
+                        && tx.send(pending.take().expect("matched above")).await.is_err()
+                    {
+                        return;
+                    }
+                    pending = Some(update);
+                }
+                None => input_done = true,
+            },
+        }
+    }
+}

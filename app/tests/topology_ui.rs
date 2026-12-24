@@ -1,0 +1,1553 @@
+mod common;
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{
+    Background, Entity, FocusHandle, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, point, px,
+};
+use kybernetra::session::{CatalogState, DetailState, ListState, Row};
+use kybernetra::topology::{Kind, ObjectRef};
+use kybernetra_app::shell::Shell;
+use kybernetra_app::topology::{Item, panel};
+use kybernetra_cluster::mock::MockCluster;
+
+const KINDS: [Kind; 5] = [
+    Kind::Deployment,
+    Kind::ReplicaSet,
+    Kind::Pod,
+    Kind::Service,
+    Kind::ConfigMap,
+];
+
+/// Every object read topology has issued so far.
+fn reads(cluster: &MockCluster) -> usize {
+    KINDS.iter().map(|k| cluster.topology_reads(*k)).sum()
+}
+
+fn focus(shell: &Entity<Shell>, cx: &mut VisualTestContext, pick: impl Fn(&Shell) -> &FocusHandle) {
+    cx.update(|window, cx| {
+        let handle = pick(shell.read(cx)).clone();
+        handle.focus(window, cx);
+    });
+}
+
+fn focus_table(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    focus(shell, cx, |s| s.table_focus());
+}
+
+fn is_focused(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    pick: impl Fn(&Shell) -> &FocusHandle,
+) -> bool {
+    cx.update(|window, cx| pick(shell.read(cx)).is_focused(window))
+}
+
+fn table_focused(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+    is_focused(shell, cx, |s| s.table_focus())
+}
+
+fn details_focused(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+    is_focused(shell, cx, |s| s.details_focus())
+}
+
+fn detail_name(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
+    shell.read_with(cx, |s, _| {
+        s.session().detail().map(|d| d.source().name.clone())
+    })
+}
+
+fn selected(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
+    shell.read_with(cx, |s, _| s.navigation().unwrap().selected.plural.clone())
+}
+
+fn history(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
+    shell.read_with(cx, |s, _| {
+        s.session()
+            .history()
+            .iter()
+            .map(|o| o.name.clone())
+            .collect()
+    })
+}
+
+fn row_highlight(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
+    shell.read_with(cx, |s, _| s.highlighted_row().map(|r| r.name.clone()))
+}
+
+fn link_highlight(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
+    shell.read_with(cx, |s, _| s.highlighted_link().map(|l| l.name.clone()))
+}
+
+fn picker_open(shell: &Entity<Shell>, cx: &VisualTestContext) -> bool {
+    shell.read_with(cx, |s, _| s.picker().is_some())
+}
+
+fn ready(shell: &Entity<Shell>, cx: &VisualTestContext) -> bool {
+    shell.read_with(cx, |s, _| {
+        matches!(s.session().detail(), Some(DetailState::Ready { .. }))
+    })
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not rendered"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+/// Staging, Deployments focused in the table, `checkout` opened and Details
+/// focused, then its ReplicaSet followed by keyboard.
+async fn at_replicaset(cx: &mut TestAppContext) -> (Entity<Shell>, VisualTestContext, MockCluster) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+    assert_eq!(history(&shell, &cx), ["checkout"]);
+    (shell, cx, cluster)
+}
+
+fn texts(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
+    shell.read_with(cx, |s, _| {
+        panel(s.session())
+            .expect("a panel")
+            .body
+            .into_iter()
+            .map(|item| match item {
+                Item::Heading(t) | Item::Note(t) => t,
+                Item::Link { label, .. } => format!("link {label}"),
+            })
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn missing_uids_keep_rows_distinct_but_disable_navigation(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cluster.set_rows(
+        "apps",
+        "deployments",
+        ["checkout", "ledger"]
+            .into_iter()
+            .map(|name| Row {
+                name: name.into(),
+                namespace: Some("payments".into()),
+                uid: String::new(),
+            })
+            .collect(),
+    );
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("ledger"));
+    let row = cx.debug_bounds("row-checkout").unwrap();
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert_eq!(reads(&cluster), 0);
+}
+
+#[gpui_kit::test]
+async fn table_enter_opens_only_one_row(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+
+    cx.simulate_keystrokes("down");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("checkout"));
+    assert_eq!(
+        detail_name(&shell, &cx),
+        None,
+        "highlight alone opens nothing"
+    );
+    assert_eq!(reads(&cluster), 0);
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    let opened = reads(&cluster);
+    assert!(opened > 0, "opening reads the object and what it links to");
+    assert_eq!(
+        cluster.topology_reads(Kind::Deployment),
+        1,
+        "one row, one read"
+    );
+    assert!(details_focused(&shell, &mut cx), "keys now drive the links");
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    assert_eq!(selected(&shell, &cx), "deployments");
+    assert_eq!(reads(&cluster), opened, "a second Enter reads nothing");
+}
+
+#[gpui_kit::test]
+async fn details_arrows_leave_table_highlight_alone(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("ledger"));
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("ledger"));
+    let opened = reads(&cluster);
+
+    cx.simulate_keystrokes("down");
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("ledger-5c4b"));
+    cx.simulate_keystrokes("down up up");
+
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("ledger-5c4b"));
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("ledger"));
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("ledger"));
+    assert_eq!(selected(&shell, &cx), "deployments");
+    assert_eq!(reads(&cluster), opened, "moving a highlight reads nothing");
+}
+
+#[gpui_kit::test]
+async fn retrying_a_failed_list_keeps_the_panel_and_its_link_highlight(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    let link = link_highlight(&shell, &cx).expect("a link");
+
+    cluster.revoke("apps", "deployments");
+    cx.run_until_parked();
+    assert!(shell.read_with(&cx, |s, _| matches!(
+        s.session().list(),
+        ListState::Failed(_)
+    )));
+
+    shell.update(&mut cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let deployments = items
+            .iter()
+            .find(|r| r.plural == "deployments")
+            .expect("deployments kind")
+            .clone();
+        shell.select(deployments, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(link_highlight(&shell, &cx), Some(link));
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+}
+
+#[gpui_kit::test]
+async fn pod_links_are_reached_with_the_arrows(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = at_replicaset(cx).await;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout-7d9f-abcde")
+    );
+    assert_eq!(selected(&shell, &cx), "pods");
+
+    cx.simulate_keystrokes("down");
+    let first = link_highlight(&shell, &cx).expect("first link");
+    cx.simulate_keystrokes("down");
+    let second = link_highlight(&shell, &cx).expect("second link");
+    assert_ne!(first, second);
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        link_highlight(&shell, &cx),
+        Some(second),
+        "stops at the last"
+    );
+    cx.simulate_keystrokes("up");
+    assert_eq!(link_highlight(&shell, &cx), Some(first));
+}
+
+#[gpui_kit::test]
+async fn picker_escape_precedes_back(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_replicaset(cx).await;
+    let before = reads(&cluster);
+
+    cx.simulate_keystrokes(":");
+    assert!(picker_open(&shell, &cx), "`:` works from Details");
+    cx.simulate_keystrokes("escape");
+    assert!(!picker_open(&shell, &cx));
+    assert!(details_focused(&shell, &mut cx), "focus returns to Details");
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+    assert_eq!(history(&shell, &cx), ["checkout"]);
+    assert_eq!(reads(&cluster), before);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    assert_eq!(selected(&shell, &cx), "deployments");
+    assert!(reads(&cluster) > before, "Back reads the object fresh");
+}
+
+#[gpui_kit::test]
+async fn escape_in_the_table_preserves_history(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_replicaset(cx).await;
+    let before = reads(&cluster);
+    focus_table(&shell, &mut cx);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+    assert_eq!(history(&shell, &cx), ["checkout"]);
+    assert_eq!(selected(&shell, &cx), "replicasets");
+    assert_eq!(reads(&cluster), before);
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn mouse_and_keyboard_reach_the_same_destination(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = at_replicaset(cx).await;
+    let keyboard = (
+        detail_name(&shell, &cx),
+        selected(&shell, &cx),
+        history(&shell, &cx),
+    );
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx),
+        None,
+        "Back from the first object closes"
+    );
+    assert!(table_focused(&shell, &mut cx), "and focuses the table");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("checkout"));
+
+    click(&mut cx, "row-checkout");
+    cx.run_until_parked();
+    click(&mut cx, "link-ReplicaSet checkout-7d9f");
+    cx.run_until_parked();
+
+    let mouse = (
+        detail_name(&shell, &cx),
+        selected(&shell, &cx),
+        history(&shell, &cx),
+    );
+    assert_eq!(mouse, keyboard);
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn back_and_refresh_buttons_follow_the_keyboard_routes(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_replicaset(cx).await;
+    let before = reads(&cluster);
+
+    click(&mut cx, "details-refresh");
+    cx.run_until_parked();
+    let per_read = reads(&cluster) - before;
+    assert!(per_read > 0, "refresh reads again");
+    assert_eq!(
+        history(&shell, &cx),
+        ["checkout"],
+        "refresh adds no history"
+    );
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert_eq!(reads(&cluster), before + 2 * per_read, "R refreshes too");
+
+    click(&mut cx, "details-back");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    assert_eq!(selected(&shell, &cx), "deployments");
+    click(&mut cx, "details-back");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx), None);
+}
+
+#[gpui_kit::test]
+async fn highlight_follows_the_uid_across_reordered_updates(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("checkout"));
+
+    let mut rows: Vec<Row> = shell.read_with(&cx, |s, _| match s.session().list() {
+        ListState::Ready(rows) => rows.clone(),
+        other => panic!("{other:?}"),
+    });
+    rows.reverse();
+    cluster.set_rows("apps", "deployments", rows);
+    cx.run_until_parked();
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("checkout"));
+
+    cx.simulate_keystrokes("up");
+    assert_eq!(
+        row_highlight(&shell, &cx).as_deref(),
+        Some("ledger"),
+        "up is relative to the new order"
+    );
+
+    let rows = vec![];
+    cluster.set_rows("apps", "deployments", rows);
+    cx.run_until_parked();
+    assert_eq!(row_highlight(&shell, &cx), None, "a removed row loses it");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn unsupported_kinds_keep_ordinary_table_behavior(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("wd");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(selected(&shell, &cx), "widgets");
+    assert!(table_focused(&shell, &mut cx));
+
+    // Up/Down still highlight a row; only opening is limited to topology kinds.
+    cx.simulate_keystrokes("down");
+    assert!(
+        row_highlight(&shell, &cx).is_some(),
+        "Down highlights a row"
+    );
+    cx.simulate_keystrokes("enter");
+    click(&mut cx, "row-widget-alpha");
+    cx.run_until_parked();
+
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert_eq!(reads(&cluster), 0);
+}
+
+#[gpui_kit::test]
+async fn picker_cancel_restores_the_initiating_focus(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes(":");
+    cx.simulate_keystrokes("escape");
+    assert!(
+        table_focused(&shell, &mut cx),
+        "the table asked, the table gets it back"
+    );
+
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(details_focused(&shell, &mut cx));
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    cx.simulate_keystrokes("escape");
+    assert!(details_focused(&shell, &mut cx));
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+}
+
+#[gpui_kit::test]
+async fn confirmed_kind_change_ends_the_detail_and_focuses_the_table(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(details_focused(&shell, &mut cx));
+
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(selected(&shell, &cx), "configmaps");
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert!(table_focused(&shell, &mut cx));
+    assert_eq!(cluster.active_requests(), 1, "only the new table watch");
+}
+
+#[gpui_kit::test]
+async fn picking_the_current_kind_keeps_the_detail_and_its_focus(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let before = reads(&cluster);
+
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("deploy");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    assert!(details_focused(&shell, &mut cx));
+    assert_eq!(reads(&cluster), before);
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn click_outside_the_picker_does_not_also_open_a_row(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("wd");
+
+    click(&mut cx, "row-checkout");
+    cx.run_until_parked();
+    assert!(!picker_open(&shell, &cx), "the click dismisses the picker");
+    assert_eq!(detail_name(&shell, &cx), None, "and opens nothing");
+    assert_eq!(reads(&cluster), 0);
+
+    click(&mut cx, "row-checkout");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout"),
+        "the next click is an ordinary one"
+    );
+}
+
+#[gpui_kit::test]
+async fn highlighting_rendering_and_picker_typing_read_nothing(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down down up");
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    cx.simulate_keystrokes("down up escape");
+    cx.run_until_parked();
+    assert_eq!(reads(&cluster), 0);
+    assert_eq!(detail_name(&shell, &cx), None);
+}
+
+#[gpui_kit::test]
+async fn cmd_k_and_cmd_r_still_work_from_details(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx),
+        None,
+        "retry reloads from the catalog"
+    );
+    assert_eq!(selected(&shell, &cx), "deployments");
+
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(detail_name(&shell, &cx).is_some());
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    assert!(shell.read_with(&cx, |s, _| s.session().target().is_none()));
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert_eq!(cluster.active_requests(), 0, "everything is released");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_sidebar_click_that_ends_the_detail_moves_the_keys_to_the_table(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(details_focused(&shell, &mut cx));
+
+    click(&mut cx, "kind-configmaps");
+    cx.run_until_parked();
+
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert!(table_focused(&shell, &mut cx));
+    cx.simulate_keystrokes(":");
+    assert!(picker_open(&shell, &cx));
+}
+
+#[gpui_kit::test]
+async fn retry_from_details_does_not_strand_the_keys(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(details_focused(&shell, &mut cx));
+
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert!(
+        table_focused(&shell, &mut cx),
+        "the panel is gone, the table has the keys"
+    );
+    cx.simulate_keystrokes(":");
+    assert!(picker_open(&shell, &cx));
+}
+
+// ---- what the panel says -----------------------------------------------------
+
+/// Pods are not reachable by a row of Deployments, so select them directly.
+fn open_pod(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update(cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let pods = items
+            .iter()
+            .find(|r| r.plural == "pods")
+            .expect("pods kind")
+            .clone();
+        shell.select(pods, cx);
+    });
+    cx.run_until_parked();
+    let source: ObjectRef = shell.read_with(cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no rows")
+        };
+        s.session().object_ref(&rows[0]).expect("pod ref")
+    });
+    shell.update(cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.open_object(origin, source, cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn a_forbidden_branch_says_so_and_keeps_the_other_links(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.forbid("", "services");
+    open_pod(&shell, &mut cx);
+
+    let body = texts(&shell, &cx);
+    assert!(body.contains(&"Mounts ConfigMaps".to_string()), "{body:?}");
+    assert!(
+        body.contains(&"link ConfigMap checkout-config".to_string()),
+        "{body:?}"
+    );
+    let at = body
+        .iter()
+        .position(|t| t == "Selected by Services")
+        .expect("the heading stays");
+    assert!(body[at + 1].starts_with("Access denied"), "{body:?}");
+    assert!(
+        !body.iter().any(|t| t == "No matches"),
+        "denied is not empty"
+    );
+}
+
+#[gpui_kit::test]
+async fn an_empty_branch_says_no_matches_and_a_missing_target_says_missing(
+    cx: &mut TestAppContext,
+) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_facts(Kind::Service, vec![]);
+    cluster.set_facts(Kind::ConfigMap, vec![]);
+    open_pod(&shell, &mut cx);
+
+    let body = texts(&shell, &cx);
+    let at = |heading: &str| body.iter().position(|t| t == heading).expect(heading);
+    assert!(
+        body[at("Mounts ConfigMaps") + 1].starts_with("Missing"),
+        "{body:?}"
+    );
+    assert_eq!(
+        body[at("Selected by Services") + 1],
+        "No matches",
+        "{body:?}"
+    );
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn loading_gone_and_replaced_are_distinct(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    let gate = cluster.hold_topology();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(texts(&shell, &cx), ["Loading\u{2026}"]);
+    gate.release();
+    cx.run_until_parked();
+    assert!(ready(&shell, &cx));
+
+    let all: Vec<Row> = shell.read_with(&cx, |s, _| match s.session().list() {
+        ListState::Ready(rows) => rows.clone(),
+        other => panic!("{other:?}"),
+    });
+    let replaced: Vec<Row> = all
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            if r.name == "checkout" {
+                r.uid = "a-new-uid".into();
+            }
+            r
+        })
+        .collect();
+    cluster.set_rows("apps", "deployments", replaced);
+    cx.run_until_parked();
+    assert!(texts(&shell, &cx)[0].starts_with("Replaced"));
+
+    // Same name, same UID again: open it fresh, then remove it.
+    cluster.set_rows("apps", "deployments", all);
+    cx.run_until_parked();
+    click(&mut cx, "row-checkout");
+    cx.run_until_parked();
+    assert!(ready(&shell, &cx));
+    cluster.set_rows("apps", "deployments", vec![]);
+    cx.run_until_parked();
+    assert!(texts(&shell, &cx)[0].starts_with("Missing"));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn configmaps_and_services_get_an_overview_with_back(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = at_replicaset(cx).await;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let name = detail_name(&shell, &cx).expect("a ConfigMap or Service");
+    assert!(name == "checkout-config" || name == "checkout", "{name}");
+    assert_eq!(history(&shell, &cx).len(), 3);
+
+    let panel = shell.read_with(&cx, |s, _| panel(s.session()).expect("panel"));
+    let labels: Vec<&str> = panel.identity.iter().map(|(label, _)| *label).collect();
+    assert_eq!(labels, ["Context", "Namespace", "Kind", "Name", "UID"]);
+    assert_eq!(panel.identity[0].1, "staging (demo)");
+    assert_eq!(panel.identity[1].1, "payments");
+    assert!(
+        panel.trail.contains("Deployment checkout"),
+        "{}",
+        panel.trail
+    );
+    assert_eq!(panel.body.len(), 1, "one note, no links: {:?}", panel.body);
+
+    click(&mut cx, "details-back");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout-7d9f-abcde")
+    );
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_click_on_the_picker_over_a_row_opens_nothing(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("zzz");
+
+    // The picker floats over the first rows of the table.
+    click(&mut cx, "picker-empty");
+    cx.run_until_parked();
+
+    assert!(picker_open(&shell, &cx), "a click inside keeps the picker");
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert_eq!(reads(&cluster), 0);
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn the_highlighted_row_stays_in_view(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let many: Vec<Row> = (0..80)
+        .map(|i| Row {
+            name: format!("app-{i:02}"),
+            namespace: Some("payments".into()),
+            uid: format!("uid-{i:02}"),
+        })
+        .collect();
+    cluster.set_rows("apps", "deployments", many);
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+
+    cx.simulate_keystrokes("down");
+    for _ in 0..60 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+
+    let viewport = cx.debug_bounds("rows").expect("rows container");
+    let row = cx.debug_bounds("row-app-60").expect("row is rendered");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("app-60"));
+    assert!(
+        row.top() >= viewport.top() && row.bottom() <= viewport.bottom(),
+        "row {row:?} outside {viewport:?}"
+    );
+}
+
+#[test]
+fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
+    use kybernetra::catalog::Resource;
+    use kybernetra::topology::{
+        Branch, Evidence, Facts, Issue, IssueKind, Link, Owner, Relation, Snapshot,
+    };
+    use std::collections::BTreeMap;
+
+    let resource = |group: &str, kind: &str, plural: &str| Resource {
+        group: group.into(),
+        version: "v1".into(),
+        kind: kind.into(),
+        singular: kind.to_lowercase(),
+        plural: plural.into(),
+        short_names: vec![],
+        namespaced: true,
+    };
+    let object = |resource: Resource, name: &str| ObjectRef {
+        resource,
+        namespace: "ns".into(),
+        name: name.into(),
+        uid: format!("uid-{name}"),
+    };
+    let deployment = object(resource("apps", "Deployment", "deployments"), "web");
+    let replica_set = object(resource("apps", "ReplicaSet", "replicasets"), "web-1");
+    let snapshot = Snapshot {
+        source: Facts {
+            object: deployment.clone(),
+            labels: BTreeMap::new(),
+            owners: vec![],
+            pod: None,
+            service_selector: None,
+        },
+        inputs: vec![],
+    };
+    let owner = Owner {
+        uid: deployment.uid.clone(),
+        group: "apps".into(),
+        kind: "Deployment".into(),
+    };
+    let issue = |kind| Issue { target: None, kind };
+    let state = |issues: Vec<Issue>, links: Vec<Link>| DetailState::Ready {
+        snapshot: snapshot.clone(),
+        branches: vec![Branch {
+            relation: Relation::Owns,
+            links,
+            issues,
+        }],
+    };
+    let link = Link {
+        target: replica_set,
+        evidence: Evidence::Owner(owner),
+    };
+
+    let incomplete = kybernetra_app::topology::body(&state(
+        vec![Issue {
+            target: Some("web-2".into()),
+            kind: IssueKind::MissingUid,
+        }],
+        vec![link.clone()],
+    ));
+    assert!(matches!(&incomplete[1], Item::Note(t) if t == "Incomplete: missing UID for web-2"));
+    assert!(matches!(&incomplete[2], Item::Link { target, .. } if target.name == "web-1"));
+
+    let transient = kybernetra_app::topology::body(&state(
+        vec![issue(IssueKind::Transient)],
+        vec![link.clone()],
+    ));
+    assert_eq!(transient.len(), 3, "{transient:?}");
+    assert!(matches!(&transient[1], Item::Note(t) if t.starts_with("Incomplete")));
+    assert!(matches!(&transient[2], Item::Link { label, .. } if label == "ReplicaSet web-1"));
+
+    let unavailable =
+        kybernetra_app::topology::body(&state(vec![issue(IssueKind::UnavailableKind)], vec![]));
+    assert!(matches!(&unavailable[1], Item::Note(t) if t.starts_with("Unavailable")));
+    assert!(
+        !unavailable
+            .iter()
+            .any(|i| matches!(i, Item::Note(t) if t == "No matches")),
+        "an unavailable kind is not an empty result"
+    );
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn opening_an_object_scrolls_its_row_into_view(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let many: Vec<Row> = (0..80)
+        .map(|i| Row {
+            name: format!("app-{i:02}"),
+            namespace: Some("payments".into()),
+            uid: format!("uid-{i:02}"),
+        })
+        .collect();
+    cluster.set_rows("apps", "deployments", many);
+    cx.run_until_parked();
+
+    // Opened by API, as a link or Back would: no arrow key scrolled for it.
+    let source = shell.read_with(&cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no rows")
+        };
+        let row = rows.iter().find(|r| r.name == "app-70").expect("row");
+        s.session().object_ref(row).expect("ref")
+    });
+    shell.update(&mut cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.open_object(origin, source, cx);
+    });
+    cx.run_until_parked();
+
+    let viewport = cx.debug_bounds("rows").expect("rows container");
+    let row = cx.debug_bounds("row-app-70").expect("row is rendered");
+    assert!(
+        row.top() >= viewport.top() && row.bottom() <= viewport.bottom(),
+        "row {row:?} outside {viewport:?}"
+    );
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_row_that_never_came_does_not_scroll_later(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let checkout = shell.read_with(&cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no rows")
+        };
+        rows.iter()
+            .find(|r| r.name == "checkout")
+            .expect("row")
+            .clone()
+    });
+    let source = shell.read_with(&cx, |s, _| s.session().object_ref(&checkout).expect("ref"));
+    shell.update(&mut cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.open_object(origin, source, cx);
+    });
+    cx.run_until_parked();
+
+    // The object disappears, and Back closes the panel on a row that is gone.
+    let ledger = Row {
+        name: "ledger".into(),
+        namespace: Some("payments".into()),
+        uid: "ledger-uid".into(),
+    };
+    cluster.set_rows("apps", "deployments", vec![ledger]);
+    cx.run_until_parked();
+    shell.update(&mut cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.back(origin, cx);
+    });
+    cx.run_until_parked();
+
+    // The same UID returns far down a long table: nothing asked to scroll.
+    let mut many: Vec<Row> = (0..80)
+        .map(|i| Row {
+            name: format!("app-{i:02}"),
+            namespace: Some("payments".into()),
+            uid: format!("uid-{i:02}"),
+        })
+        .collect();
+    many[70] = checkout;
+    cluster.set_rows("apps", "deployments", many);
+    cx.run_until_parked();
+
+    let viewport = cx.debug_bounds("rows").expect("rows container");
+    // Rows out of view are not built at all.
+    let row = cx.debug_bounds("row-checkout");
+    assert!(
+        row.is_none_or(|row| row.bottom() > viewport.bottom()),
+        "the table scrolled to a row nobody asked for: {row:?} in {viewport:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn arrows_work_right_after_choosing_a_context(cx: &mut TestAppContext) {
+    // `open_staging` chooses the context; nothing here sets focus by hand.
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    assert!(reads(&cluster) > 0);
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_visible_highlight_that_an_update_moves_is_followed(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let rows: Vec<Row> = (0..80)
+        .map(|i| Row {
+            name: format!("app-{i:02}"),
+            namespace: Some("payments".into()),
+            uid: format!("uid-{i:02}"),
+        })
+        .collect();
+    cluster.set_rows("apps", "deployments", rows.clone());
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down down");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("app-01"));
+
+    // The update sends the highlighted row to the bottom of the table.
+    let mut moved = rows;
+    let row = moved.remove(1);
+    moved.push(row);
+    cluster.set_rows("apps", "deployments", moved);
+    cx.run_until_parked();
+
+    let viewport = cx.debug_bounds("rows").expect("rows container");
+    let row = cx.debug_bounds("row-app-01").expect("row is rendered");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("app-01"));
+    assert!(
+        row.top() >= viewport.top() && row.bottom() <= viewport.bottom(),
+        "row {row:?} outside {viewport:?}"
+    );
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_table_the_user_scrolled_away_from_stays_put_when_rows_move(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let rows: Vec<Row> = (0..80)
+        .map(|i| Row {
+            name: format!("app-{i:02}"),
+            namespace: Some("payments".into()),
+            uid: format!("uid-{i:02}"),
+        })
+        .collect();
+    cluster.set_rows("apps", "deployments", rows.clone());
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down down");
+
+    // The user wheels the table well away from the highlighted row.
+    let viewport = cx.debug_bounds("rows").expect("rows container");
+    cx.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1500.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("row-app-01")
+            .is_none_or(|r| r.bottom() < viewport.top()),
+        "the wheel did not move the table"
+    );
+
+    // A new row at the top shifts the highlighted one down by one, far above the view.
+    let mut moved = rows;
+    moved.insert(
+        0,
+        Row {
+            name: "app-aa".into(),
+            namespace: Some("payments".into()),
+            uid: "uid-aa".into(),
+        },
+    );
+    cluster.set_rows("apps", "deployments", moved);
+    cx.run_until_parked();
+
+    let row = cx.debug_bounds("row-app-01");
+    assert!(
+        row.is_none_or(|r| r.bottom() < viewport.top() || r.top() > viewport.bottom()),
+        "the table jumped to a row the user could not see: {row:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_refused_link_click_leaves_focus_where_it_was(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+
+    // A click made from the panel as drawn, but a refresh is waiting for its
+    // answer by the time it lands, so the session refuses to follow the link.
+    let (origin, snapshot, target) = shell.read_with(&cx, |s, _| {
+        let session = s.session();
+        let target = panel(session)
+            .expect("panel")
+            .body
+            .into_iter()
+            .find_map(|item| match item {
+                Item::Link { target, .. } => Some(*target),
+                _ => None,
+            })
+            .expect("a link");
+        (s.origin(), session.shown_detail(), target)
+    });
+    let _gate = cluster.hold_topology();
+    shell.update(&mut cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.refresh_detail(origin, cx);
+    });
+    shell.update_in(&mut cx, |shell, window, cx| {
+        shell.open_link(origin, snapshot, target, window, cx);
+    });
+
+    assert!(
+        !details_focused(&shell, &mut cx),
+        "a click that navigated nowhere took the keys"
+    );
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout"),
+        "nothing was followed"
+    );
+}
+
+#[gpui_kit::test]
+async fn cmd_r_with_the_picker_open_leaves_the_keys_working(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes(":");
+    assert!(picker_open(&shell, &cx));
+    let connects = cluster.connects();
+
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    assert!(cluster.connects() > connects, "Cmd-R retried the context");
+    assert!(!picker_open(&shell, &cx));
+    assert!(table_focused(&shell, &mut cx), "focus is back on the table");
+
+    cx.simulate_keystrokes("down");
+    assert!(row_highlight(&shell, &cx).is_some(), "arrows still work");
+    cx.simulate_keystrokes(":");
+    assert!(picker_open(&shell, &cx), "and `:` opens the picker again");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn dismissing_the_picker_from_the_sidebar_keeps_the_trail(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = at_replicaset(cx).await;
+    cx.simulate_keystrokes(":");
+    assert!(picker_open(&shell, &cx));
+
+    click(&mut cx, "kind-configmaps");
+    cx.run_until_parked();
+
+    assert!(!picker_open(&shell, &cx));
+    assert_eq!(
+        selected(&shell, &cx),
+        "replicasets",
+        "the kind is unchanged"
+    );
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+    assert_eq!(history(&shell, &cx), ["checkout"], "Back trail kept");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_nameless_row_ignores_enter_and_click(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cluster.set_rows(
+        "apps",
+        "deployments",
+        vec![Row {
+            name: String::new(),
+            namespace: Some("payments".into()),
+            uid: "d1".into(),
+        }],
+    );
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let row = cx.debug_bounds("row-").unwrap();
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx), None);
+    assert_eq!(reads(&cluster), 0);
+}
+
+fn numbered(n: usize) -> Vec<Row> {
+    (0..n)
+        .map(|i| Row {
+            name: format!("app-{i:04}"),
+            namespace: Some("payments".into()),
+            uid: format!("uid-{i:04}"),
+        })
+        .collect()
+}
+
+fn in_view(cx: &mut VisualTestContext, row: &'static str) -> bool {
+    let viewport = cx.debug_bounds("rows").expect("rows container");
+    cx.debug_bounds(row)
+        .is_some_and(|row| row.top() >= viewport.top() && row.bottom() <= viewport.bottom())
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_large_table_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_rows("apps", "deployments", numbered(5000));
+    cluster.set_rows("", "configmaps", numbered(5000));
+    cx.run_until_parked();
+
+    assert!(in_view(&mut cx, "row-app-0000"));
+    assert!(cx.debug_bounds("row-app-4999").is_none(), "off screen");
+
+    // Up with nothing highlighted goes to the last row, and shows it.
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("app-4999"));
+    assert!(in_view(&mut cx, "row-app-4999"));
+
+    // Another kind starts at its top, not where the last table was left, even
+    // when its rows are in before an empty table is ever drawn.
+    shell.update(&mut cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("no catalog")
+        };
+        let pods = items.iter().find(|r| r.plural == "pods").expect("pods");
+        assert!(shell.table_scroll().offset().y < px(0.), "scrolled down");
+        shell.select(pods.clone(), cx);
+        assert_eq!(shell.table_scroll().offset().y, px(0.));
+    });
+    click(&mut cx, "kind-configmaps");
+    cx.run_until_parked();
+    assert!(in_view(&mut cx, "row-app-0000"));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn arrows_work_after_choosing_a_kind_in_the_sidebar(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_rows("", "configmaps", numbered(3));
+    focus_table(&shell, &mut cx);
+
+    click(&mut cx, "kind-configmaps");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("app-0000"));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn rows_stay_usable_when_only_watching_is_denied(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+
+    cluster.deny_watch("apps", "deployments");
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("stale-banner").is_some());
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_disconnect_before_the_first_list_does_not_drop_the_scroll(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let checkout = shell.read_with(&cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no rows")
+        };
+        rows.iter()
+            .find(|r| r.name == "checkout")
+            .expect("row")
+            .clone()
+    });
+    let mut rows = numbered(80);
+    rows[70] = checkout;
+    cluster.set_rows("apps", "deployments", rows.clone());
+    cx.run_until_parked();
+    // To the Deployment at row 70, then on to its ReplicaSet.
+    let source = shell.read_with(&cx, |s, _| s.session().object_ref(&rows[70]).expect("ref"));
+    shell.update(&mut cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.open_object(origin, source, cx);
+    });
+    cx.run_until_parked();
+    focus(&shell, &mut cx, |s| s.details_focus());
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(selected(&shell, &cx), "replicasets");
+
+    // Back relists Deployments, and the first answer is a failure.
+    cluster.disconnect_next_watch("apps", "deployments", "HTTP 503");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cluster.set_rows("apps", "deployments", rows);
+    cx.run_until_parked();
+
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("checkout"));
+    assert!(in_view(&mut cx, "row-checkout"));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn the_snapshot_note_is_shown_only_with_a_snapshot(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("snapshot-note").is_some(),
+        "with a snapshot"
+    );
+
+    // The next read is refused, so there is no snapshot to speak of.
+    cluster.forbid("apps", "deployments");
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert!(
+        texts(&shell, &cx)[0].starts_with("Access denied"),
+        "{:?}",
+        texts(&shell, &cx)
+    );
+    assert!(cx.debug_bounds("snapshot-note").is_none());
+}
+
+#[gpui_kit::test]
+async fn retry_follows_a_namespace_the_context_moved_to(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let watched = |cluster: &MockCluster| cluster.watches().last().expect("a watch").1.clone();
+    assert_eq!(watched(&cluster).as_deref(), Some("payments"));
+
+    cluster.move_namespace("orders");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+
+    assert_eq!(watched(&cluster).as_deref(), Some("orders"));
+    let namespace = shell.read_with(&cx, |s, _| s.navigation().unwrap().namespace.clone());
+    assert_eq!(namespace, "orders");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn an_open_panel_stays_inside_a_narrow_window(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    cx.simulate_resize(gpui_kit::size(px(600.), px(600.)));
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+
+    let details = cx.debug_bounds("details").expect("details");
+    assert!(details.right() <= px(600.), "{details:?} leaves the window");
+    // And the table, where the keys go back to, is not squeezed away.
+    let table = cx.debug_bounds("resource-table").expect("table");
+    assert!(table.size.width >= px(100.), "{table:?}");
+}
+
+/// The rollout case: the highlighted object is replaced while being read.
+#[gpui_kit::test]
+async fn arrows_continue_from_where_a_removed_row_was(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    let show = |cx: &mut VisualTestContext, names: &[&str]| {
+        let rows = names
+            .iter()
+            .map(|name| Row {
+                name: (*name).into(),
+                namespace: Some("payments".into()),
+                uid: format!("uid-{name}"),
+            })
+            .collect();
+        cluster.set_rows("apps", "deployments", rows);
+        cx.run_until_parked();
+    };
+    show(&mut cx, &["a", "b", "c", "d", "e"]);
+    cx.simulate_keystrokes("down down down");
+
+    show(&mut cx, &["a", "b", "d", "e"]);
+    assert_eq!(row_highlight(&shell, &cx), None);
+    // The place survives further draws without the row.
+    show(&mut cx, &["a", "b", "d", "e", "f"]);
+    cx.simulate_keystrokes("down");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("d"));
+
+    show(&mut cx, &["a", "b", "e", "f"]);
+    cx.simulate_keystrokes("up");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("b"));
+
+    // The last row: there is nothing below, so Down takes the new last one.
+    cx.simulate_keystrokes("down down");
+    show(&mut cx, &["a", "b", "e"]);
+    cx.simulate_keystrokes("down");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("e"));
+}
+
+#[gpui_kit::test]
+async fn an_absent_optional_configmap_is_named_as_optional(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_replicaset(cx).await;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let mut pod = shell.read_with(&cx, |s, _| match s.session().detail() {
+        Some(DetailState::Ready { snapshot, .. }) => snapshot.source.clone(),
+        other => panic!("{other:?}"),
+    });
+    let facts = pod.pod.as_mut().expect("a Pod has its spec facts");
+    facts.optional_config_maps.insert("checkout-config".into());
+    cluster.set_facts(Kind::Pod, vec![pod]);
+    cluster.set_facts(Kind::ConfigMap, vec![]);
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+
+    let shown = texts(&shell, &cx);
+    assert!(
+        shown.contains(&"Optional: checkout-config does not exist".to_string()),
+        "{shown:?}"
+    );
+    assert!(!shown.iter().any(|text| text.starts_with("Missing:")));
+}
+
+/// Nothing else takes Tab, so it cannot carry the keys where they are lost.
+#[gpui_kit::test]
+async fn tab_keeps_the_keys_on_the_table_when_no_panel_is_open(cx: &mut TestAppContext) {
+    let (shell, mut cx) = common::open_shell(cx).await;
+
+    cx.simulate_keystrokes("tab");
+    assert!(table_focused(&shell, &mut cx));
+    cx.simulate_keystrokes("shift-tab down");
+
+    assert!(row_highlight(&shell, &cx).is_some());
+}
+
+#[gpui_kit::test]
+async fn tab_reaches_the_details_panel_from_the_table(cx: &mut TestAppContext) {
+    let (shell, mut cx) = common::open_shell(cx).await;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(details_focused(&shell, &mut cx));
+
+    cx.simulate_keystrokes("shift-tab");
+    assert!(table_focused(&shell, &mut cx));
+    cx.simulate_keystrokes("tab");
+    assert!(details_focused(&shell, &mut cx));
+}
+
+#[gpui_kit::test]
+async fn tab_keeps_the_keys_on_the_context_selector(cx: &mut TestAppContext) {
+    let (contexts, connector) = kybernetra_cluster::mock::demo();
+    let (shell, mut cx) = common::open_with(cx, contexts, std::sync::Arc::new(connector)).await;
+
+    cx.simulate_keystrokes("tab down");
+
+    assert_eq!(
+        shell.read_with(&cx, |s, _| s.highlighted_context()),
+        Some(1)
+    );
+}
+
+/// The fills painted over `selector`, bottom first. GPUI paints a left border
+/// as a second fill, clipped to the edge.
+fn fills(cx: &mut VisualTestContext, selector: &'static str) -> Vec<Background> {
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.update(|window, _| {
+        let area = bounds.scale(window.scale_factor());
+        let quads = window.painted_quads().into_iter();
+        quads
+            .filter(|quad| quad.bounds == area)
+            .map(|quad| quad.background)
+            .collect()
+    })
+}
+
+/// The table and the panel each keep a highlight; only one has the keys.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn only_the_side_with_the_keys_has_the_accented_highlight(cx: &mut TestAppContext) {
+    let (_shell, mut cx) = common::open_shell(cx).await;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let (active, edge, muted) = cx.update(|_, cx| {
+        let theme = cx.theme();
+        (theme.list_active, theme.list_active_border, theme.muted)
+    });
+    let accented = vec![Background::from(active), Background::from(edge)];
+    let faded = vec![Background::from(muted)];
+    let link = "link-ReplicaSet checkout-7d9f";
+
+    assert_eq!(fills(&mut cx, link), accented);
+    assert_eq!(fills(&mut cx, "row-checkout"), faded);
+
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+
+    assert_eq!(fills(&mut cx, "row-checkout"), accented);
+    assert_eq!(fills(&mut cx, link), faded);
+}
+
+/// Only the table and the panel act on keys, so a click on neither moves them.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_click_on_empty_sidebar_space_leaves_the_keys_on_the_panel(cx: &mut TestAppContext) {
+    let (shell, mut cx) = common::open_shell(cx).await;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+
+    let sidebar = cx.debug_bounds("sidebar").expect("sidebar");
+    let empty = point(sidebar.center().x, sidebar.bottom() - px(5.));
+    cx.simulate_click(empty, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(details_focused(&shell, &mut cx));
+}

@@ -1,0 +1,4 @@
+# Share compiled GPUI artifacts with the root workspace. Cargo reads this file
+# only when run from this directory; `--manifest-path` from the root skips it.
+[build]
+target-dir = "../../target"

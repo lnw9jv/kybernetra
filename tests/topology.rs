@@ -1,0 +1,494 @@
+mod common;
+
+use std::collections::BTreeMap;
+
+use kybernetra::catalog::Resource;
+use kybernetra::topology::{
+    Branch, ContainerKind, Evidence, Facts, Input, Issue, IssueKind, Mount, ObjectRef, Owner,
+    PodFacts, Relation, Snapshot, mounted_config_maps, resolve,
+};
+
+fn kind(group: &str, kind: &str, plural: &str) -> Resource {
+    common::resource(group, kind, plural, &[], true)
+}
+fn deployments() -> Resource {
+    kind("apps", "Deployment", "deployments")
+}
+fn replicasets() -> Resource {
+    kind("apps", "ReplicaSet", "replicasets")
+}
+fn pods() -> Resource {
+    kind("", "Pod", "pods")
+}
+fn services() -> Resource {
+    kind("", "Service", "services")
+}
+fn configmaps() -> Resource {
+    kind("", "ConfigMap", "configmaps")
+}
+
+fn obj(resource: Resource, ns: &str, name: &str, uid: &str) -> ObjectRef {
+    ObjectRef {
+        resource,
+        namespace: ns.into(),
+        name: name.into(),
+        uid: uid.into(),
+    }
+}
+fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+fn facts(object: ObjectRef) -> Facts {
+    Facts {
+        object,
+        labels: BTreeMap::new(),
+        owners: vec![],
+        pod: None,
+        service_selector: None,
+    }
+}
+fn owned(object: ObjectRef, owner_uid: &str, group: &str, owner_kind: &str) -> Facts {
+    Facts {
+        owners: vec![Owner {
+            uid: owner_uid.into(),
+            group: group.into(),
+            kind: owner_kind.into(),
+        }],
+        ..facts(object)
+    }
+}
+fn mount(container: &str, ck: ContainerKind, volume: &str, path: &str) -> Mount {
+    Mount {
+        container: container.into(),
+        container_kind: ck,
+        volume: volume.into(),
+        path: path.into(),
+    }
+}
+fn input(relation: Relation, candidates: Vec<Facts>) -> Input {
+    Input {
+        relation,
+        candidates,
+        issues: vec![],
+    }
+}
+fn names(branch: &Branch) -> Vec<(&str, &str)> {
+    branch
+        .links
+        .iter()
+        .map(|l| (l.target.name.as_str(), l.target.uid.as_str()))
+        .collect()
+}
+
+fn deployment() -> Facts {
+    facts(obj(deployments(), "payments", "checkout", "d1"))
+}
+fn replicaset_of(uid: &str, name: &str, owner_uid: &str) -> Facts {
+    owned(
+        obj(replicasets(), "payments", name, uid),
+        owner_uid,
+        "apps",
+        "Deployment",
+    )
+}
+fn owns(source: Facts, candidates: Vec<Facts>) -> Vec<Branch> {
+    resolve(&Snapshot {
+        source,
+        inputs: vec![input(Relation::Owns, candidates)],
+    })
+}
+
+#[test]
+fn owner_uid_beats_matching_name() {
+    let branches = owns(
+        deployment(),
+        vec![
+            // Same name, wrong UID: a recreated Deployment's leftover.
+            replicaset_of("rs-old", "checkout-7d9f", "d0"),
+            replicaset_of("rs-new", "checkout-7d9f", "d1"),
+        ],
+    );
+    assert_eq!(names(&branches[0]), vec![("checkout-7d9f", "rs-new")]);
+    assert_eq!(
+        branches[0].links[0].evidence,
+        Evidence::Owner(Owner {
+            uid: "d1".into(),
+            group: "apps".into(),
+            kind: "Deployment".into()
+        })
+    );
+}
+
+#[test]
+fn multiple_revisions_sort_by_name_then_uid() {
+    let branches = owns(
+        deployment(),
+        vec![
+            replicaset_of("b", "checkout-2", "d1"),
+            replicaset_of("z", "checkout-1", "d1"),
+            replicaset_of("a", "checkout-1", "d1"),
+        ],
+    );
+    assert_eq!(
+        names(&branches[0]),
+        vec![
+            ("checkout-1", "a"),
+            ("checkout-1", "z"),
+            ("checkout-2", "b")
+        ]
+    );
+}
+
+#[test]
+fn replicaset_owns_pods_but_not_other_kinds() {
+    let rs = replicaset_of("rs1", "checkout-1", "d1");
+    let pod = owned(
+        obj(pods(), "payments", "checkout-1-abcde", "p1"),
+        "rs1",
+        "apps",
+        "ReplicaSet",
+    );
+    let not_a_pod = owned(
+        obj(configmaps(), "payments", "stray", "c9"),
+        "rs1",
+        "apps",
+        "ReplicaSet",
+    );
+    let branches = owns(rs, vec![pod, not_a_pod]);
+    assert_eq!(names(&branches[0]), vec![("checkout-1-abcde", "p1")]);
+}
+
+#[test]
+fn owner_group_and_kind_must_match() {
+    let wrong_kind = owned(
+        obj(replicasets(), "payments", "a", "r1"),
+        "d1",
+        "apps",
+        "StatefulSet",
+    );
+    let wrong_group = owned(
+        obj(replicasets(), "payments", "b", "r2"),
+        "d1",
+        "example.io",
+        "Deployment",
+    );
+    let branches = owns(deployment(), vec![wrong_kind, wrong_group]);
+    assert!(branches[0].links.is_empty());
+}
+
+#[test]
+fn equal_names_across_namespaces_and_custom_kinds_are_rejected() {
+    let other_ns = owned(
+        obj(replicasets(), "other", "checkout-1", "r1"),
+        "d1",
+        "apps",
+        "Deployment",
+    );
+    let custom = owned(
+        obj(
+            kind("example.io", "ReplicaSet", "replicasets"),
+            "payments",
+            "x",
+            "r2",
+        ),
+        "d1",
+        "apps",
+        "Deployment",
+    );
+    let branches = owns(deployment(), vec![other_ns, custom]);
+    assert!(branches[0].links.is_empty());
+}
+
+#[test]
+fn missing_uids_never_link() {
+    let no_uid = replicaset_of("", "checkout-1", "d1");
+    assert!(
+        owns(deployment(), vec![no_uid])
+            .pop()
+            .unwrap()
+            .links
+            .is_empty()
+    );
+
+    let source_no_uid = facts(obj(deployments(), "payments", "checkout", ""));
+    let child = replicaset_of("r1", "checkout-1", "");
+    assert!(
+        owns(source_no_uid, vec![child])
+            .pop()
+            .unwrap()
+            .links
+            .is_empty()
+    );
+}
+
+fn pod_with(volumes: &[(&str, &str)], mounts: Vec<Mount>) -> Facts {
+    Facts {
+        labels: map(&[("app", "checkout"), ("tier", "")]),
+        pod: Some(PodFacts {
+            config_maps_by_volume: volumes
+                .iter()
+                .map(|(v, c)| (v.to_string(), c.split(',').map(String::from).collect()))
+                .collect(),
+            optional_config_maps: Default::default(),
+            mounts,
+        }),
+        ..facts(obj(pods(), "payments", "checkout-1-abcde", "p1"))
+    }
+}
+fn configmap(name: &str, uid: &str) -> Facts {
+    facts(obj(configmaps(), "payments", name, uid))
+}
+
+#[test]
+fn a_projected_volume_links_every_configmap_it_carries() {
+    // `pod_with` takes comma-separated names for one volume.
+    let pod = pod_with(
+        &[("token", "kube-root-ca.crt,extra-ca")],
+        vec![mount("app", ContainerKind::Regular, "token", "/var/run/x")],
+    );
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![input(
+            Relation::Mounts,
+            vec![
+                configmap("kube-root-ca.crt", "c1"),
+                configmap("extra-ca", "c2"),
+            ],
+        )],
+    });
+    assert_eq!(
+        names(&branches[0]),
+        vec![("extra-ca", "c2"), ("kube-root-ca.crt", "c1")]
+    );
+}
+
+#[test]
+fn mounts_ignore_unused_volumes_and_merge_paths() {
+    let pod = pod_with(
+        &[("cfg", "checkout-config"), ("unused", "never-mounted")],
+        vec![
+            mount("app", ContainerKind::Regular, "cfg", "/etc/b"),
+            mount("init", ContainerKind::Init, "cfg", "/seed"),
+            mount("app", ContainerKind::Regular, "cfg", "/etc/a"),
+            mount("app", ContainerKind::Regular, "emptydir", "/tmp"),
+        ],
+    );
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![input(
+            Relation::Mounts,
+            vec![
+                configmap("checkout-config", "c1"),
+                configmap("never-mounted", "c2"),
+                configmap("env-only", "c3"),
+            ],
+        )],
+    });
+    assert_eq!(names(&branches[0]), vec![("checkout-config", "c1")]);
+    assert_eq!(
+        branches[0].links[0].evidence,
+        Evidence::Mounts(vec![
+            mount("app", ContainerKind::Regular, "cfg", "/etc/a"),
+            mount("app", ContainerKind::Regular, "cfg", "/etc/b"),
+            mount("init", ContainerKind::Init, "cfg", "/seed"),
+        ])
+    );
+}
+
+#[test]
+fn two_volumes_for_one_configmap_yield_one_link() {
+    let pod = pod_with(
+        &[("v1", "shared"), ("v2", "shared")],
+        vec![
+            mount("app", ContainerKind::Regular, "v1", "/one"),
+            mount("app", ContainerKind::Regular, "v2", "/two"),
+        ],
+    );
+    let helper = mounted_config_maps(pod.pod.as_ref().unwrap());
+    assert_eq!(helper.keys().collect::<Vec<_>>(), vec!["shared"]);
+    assert_eq!(helper["shared"].len(), 2);
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![input(Relation::Mounts, vec![configmap("shared", "c1")])],
+    });
+    assert_eq!(branches[0].links.len(), 1);
+}
+
+#[test]
+fn missing_target_preserves_resolved_sibling() {
+    let pod = pod_with(
+        &[("a", "present"), ("b", "gone")],
+        vec![
+            mount("app", ContainerKind::Regular, "a", "/a"),
+            mount("app", ContainerKind::Regular, "b", "/b"),
+        ],
+    );
+    let issue = Issue {
+        target: Some("gone".into()),
+        kind: IssueKind::MissingTarget,
+    };
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![Input {
+            relation: Relation::Mounts,
+            candidates: vec![configmap("present", "c1")],
+            issues: vec![issue.clone()],
+        }],
+    });
+    assert_eq!(names(&branches[0]), vec![("present", "c1")]);
+    assert_eq!(branches[0].issues, vec![issue]);
+}
+
+fn service(name: &str, uid: &str, selector: Option<&[(&str, &str)]>) -> Facts {
+    Facts {
+        service_selector: selector.map(map),
+        ..facts(obj(services(), "payments", name, uid))
+    }
+}
+
+#[test]
+fn selector_requires_every_label() {
+    let pod = pod_with(&[], vec![]);
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![input(
+            Relation::SelectedBy,
+            vec![
+                service("all", "s1", Some(&[("app", "checkout"), ("tier", "")])),
+                service("subset", "s2", Some(&[("app", "checkout")])),
+                service(
+                    "partial",
+                    "s3",
+                    Some(&[("app", "checkout"), ("tier", "web")]),
+                ),
+                service("absent-key", "s4", Some(&[("zone", "")])),
+                service("unrelated", "s5", Some(&[("app", "billing")])),
+                service("no-selector", "s6", None),
+                service("empty-selector", "s7", Some(&[])),
+            ],
+        )],
+    });
+    assert_eq!(names(&branches[0]), vec![("all", "s1"), ("subset", "s2")]);
+    assert_eq!(
+        branches[0].links[1].evidence,
+        Evidence::Selector(map(&[("app", "checkout")]))
+    );
+}
+
+#[test]
+fn leaf_and_mismatched_sources_have_no_links() {
+    let cm = configmap("cfg", "c1");
+    let branches = resolve(&Snapshot {
+        source: cm,
+        inputs: vec![],
+    });
+    assert!(branches.is_empty());
+
+    // A Deployment asked for Mounts must not link anything.
+    let branches = resolve(&Snapshot {
+        source: deployment(),
+        inputs: vec![input(Relation::Mounts, vec![configmap("cfg", "c1")])],
+    });
+    assert!(branches[0].links.is_empty());
+}
+
+#[test]
+fn issues_are_copied_and_empty_complete_is_distinct_from_forbidden() {
+    let forbidden = Issue {
+        target: None,
+        kind: IssueKind::Forbidden,
+    };
+    let branches = resolve(&Snapshot {
+        source: pod_with(&[], vec![]),
+        inputs: vec![
+            input(Relation::Mounts, vec![]),
+            Input {
+                relation: Relation::SelectedBy,
+                candidates: vec![],
+                issues: vec![forbidden.clone()],
+            },
+        ],
+    });
+    assert!(branches[0].issues.is_empty() && branches[0].links.is_empty());
+    assert_eq!(branches[1].issues, vec![forbidden]);
+}
+
+#[test]
+fn input_order_does_not_change_output() {
+    let candidates = vec![
+        replicaset_of("c", "n3", "d1"),
+        replicaset_of("a", "n1", "d1"),
+        replicaset_of("b", "n2", "d1"),
+    ];
+    let mut reversed = candidates.clone();
+    reversed.reverse();
+    assert_eq!(owns(deployment(), candidates), owns(deployment(), reversed));
+}
+
+#[test]
+fn source_without_uid_links_nothing_for_any_relation() {
+    let mut pod = pod_with(
+        &[("cfg", "checkout-config")],
+        vec![mount("app", ContainerKind::Regular, "cfg", "/etc")],
+    );
+    pod.object.uid.clear();
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![
+            input(Relation::Mounts, vec![configmap("checkout-config", "c1")]),
+            input(
+                Relation::SelectedBy,
+                vec![service("svc", "s1", Some(&[("app", "checkout")]))],
+            ),
+        ],
+    });
+    assert_eq!(branches.len(), 2);
+    assert!(branches.iter().all(|b| b.links.is_empty()));
+}
+
+#[test]
+fn nameless_objects_never_link() {
+    assert!(
+        owns(deployment(), vec![replicaset_of("r1", "", "d1")])[0]
+            .links
+            .is_empty()
+    );
+    let mut source = deployment();
+    source.object.name.clear();
+    assert!(
+        owns(source, vec![replicaset_of("r1", "checkout-1", "d1")])[0]
+            .links
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_deployments_and_replicasets_own_children() {
+    use kybernetra::topology::Kind;
+    assert_eq!(Kind::Deployment.owned_child(), Some(Kind::ReplicaSet));
+    assert_eq!(Kind::ReplicaSet.owned_child(), Some(Kind::Pod));
+    for k in [Kind::Pod, Kind::Service, Kind::ConfigMap] {
+        assert_eq!(k.owned_child(), None);
+    }
+}
+
+#[test]
+fn a_source_that_owns_nothing_links_no_unknown_kinds() {
+    let service = facts(obj(services(), "payments", "checkout", "s1"));
+    let unknown = owned(
+        obj(
+            kind("example.io", "Widget", "widgets"),
+            "payments",
+            "w",
+            "w1",
+        ),
+        "s1",
+        "",
+        "Service",
+    );
+    let branches = owns(service, vec![unknown]);
+    assert!(branches[0].links.is_empty());
+}
