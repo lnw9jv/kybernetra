@@ -3,6 +3,7 @@
 pub mod logs;
 pub mod shell;
 pub mod topology;
+pub mod yaml;
 
 use std::sync::Arc;
 

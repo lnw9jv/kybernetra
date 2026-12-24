@@ -147,21 +147,37 @@ Not yet supported: several logs at once, search, saving, timestamps, and
 selecting text to copy. A network that dies silently while a log is followed
 looks like a quiet container.
 
+## View an object as YAML
+
+Press `y` on a highlighted table row, of any kind, or in the details panel
+(there is a YAML button too). The text is read-only and as it was when opened;
+its `status` and the metadata the server sets are left out.
+
+| Key | Action |
+| --- | --- |
+| `y` | Open the YAML |
+| `r` | Read it again |
+| `v` | Show or hide a Secret's values and annotations, which start hidden |
+| `Cmd-F` | Search in the text |
+| `Esc` | Close the search, then the view |
+
+Reading an object needs `get` on its kind. A Secret's values are downloaded when
+its YAML is opened, shown as base64, and never logged. Editing is planned.
+
 ## Technical direction
 
 The macOS prototype uses Rust, GPUI, GPUI Kit, kube-rs and Tokio.
-YAML highlighting is still under evaluation and interactive exec is deferred.
+Interactive exec is deferred.
 
 | Area | Technology (status) |
 | --- | --- |
 | Application and native UI | Rust, GPUI, GPUI Kit |
 | Kubernetes client and async runtime | kube-rs, Tokio |
-| YAML syntax highlighting | Tree-sitter (evaluating) |
+| YAML text and highlighting | serde-saphyr, Tree-sitter |
 | Terminal integration | libghostty (exec deferred) |
 
 A libghostty terminal experiment found that CJK and emoji markers drifted and
-that native Japanese input was unverified, so interactive exec is deferred. See
-the [terminal decision](docs/decisions/terminal.md).
+that native Japanese input was unverified, so interactive exec is deferred.
 
 ## License
 

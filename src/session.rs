@@ -228,11 +228,22 @@ impl Session {
     /// The identity of a row of the selected kind, `None` for a cluster-scoped
     /// kind, missing name or UID, or before the catalog is ready.
     pub fn object_ref(&self, row: &Row) -> Option<ObjectRef> {
+        self.any_object_ref(row)
+            .filter(|object| object.resource.namespaced)
+    }
+
+    /// [`Self::object_ref`] for any kind. A cluster-scoped object has an empty
+    /// namespace.
+    pub fn any_object_ref(&self, row: &Row) -> Option<ObjectRef> {
         if row.name.is_empty() || row.uid.is_empty() {
             return None;
         }
         let nav = self.nav.as_ref()?;
-        let namespace = row.namespace.clone().filter(|_| nav.selected.namespaced)?;
+        let namespace = if nav.selected.namespaced {
+            row.namespace.clone()?
+        } else {
+            String::new()
+        };
         Some(ObjectRef {
             resource: nav.selected.clone(),
             namespace,

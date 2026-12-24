@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod logs;
+pub mod manifest;
 pub mod navigation;
 pub mod picker;
 pub mod session;

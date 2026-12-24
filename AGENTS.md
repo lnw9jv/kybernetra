@@ -62,7 +62,10 @@ Treat command mode and live completion as one feature.
   - Logs: `l` in a Pod's details. `f` follow or hold, `p` previous run, `c`
     container, `r` reopen, arrows/Page Up/Page Down/End scroll, Escape closes.
     The log view replaces the table and panel, and `:` does nothing in it.
-- **YAML** — Keep the original object and editable draft separate. Validate
+- **YAML** — `y` on a table row or in the details opens a read-only view: `r`
+  reads again, `v` shows a Secret's values, Escape closes. Its letter keys must
+  stay text in the editor's search field. Never put a Secret's text in Debug
+  output or an error. Editing is not built yet. For it: Keep the original object and editable draft separate. Validate
   syntax, preview the diff, and use a server-side dry run before applying.
   Show the target context, namespace, kind, and name for confirmation.
   Surface conflicts and preserve the draft. Never force ownership silently.

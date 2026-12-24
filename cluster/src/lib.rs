@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
+use kybernetra::manifest::Manifest;
 use kybernetra::session::{Failure, Skipped, WatchUpdate};
 use kybernetra::topology::{
     Facts, Input, Issue, IssueKind, ObjectRef, PodFacts, Relation, Snapshot, TopologyError,
@@ -15,6 +16,7 @@ use kybernetra::topology::{
 };
 
 pub mod kube;
+mod manifest;
 pub mod mock;
 mod router;
 
@@ -175,8 +177,11 @@ pub trait Backend: Send + Sync + 'static {
     /// closes it. Lines are never of a Pod other than `request.pod`.
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent>;
 
-    /// Open watches and logs plus pending `discover`, `topology` and
-    /// `containers` futures.
+    /// `object` as YAML, after checking that it is still that object.
+    fn manifest(&self, object: ObjectRef) -> BoxFuture<'static, Result<Manifest, TopologyError>>;
+
+    /// Open watches and logs plus pending `discover`, `topology`, `containers`
+    /// and `manifest` futures.
     fn active_requests(&self) -> usize;
 }
 

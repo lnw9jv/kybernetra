@@ -70,27 +70,28 @@ pub fn links(detail: &DetailState) -> Vec<ObjectRef> {
         .collect()
 }
 
+/// Why an object could not be read.
+pub(crate) fn error_text(error: &TopologyError) -> String {
+    match error {
+        TopologyError::Missing => "Missing: this object no longer exists".into(),
+        TopologyError::Replaced => "Replaced: a different object now has this name".into(),
+        TopologyError::MissingName => "Incomplete: missing object name".into(),
+        TopologyError::MissingUid => "Incomplete: missing object UID".into(),
+        TopologyError::Unsupported => NO_RELATIONSHIPS.into(),
+        TopologyError::Failure(failure) => failure_message(failure),
+    }
+}
+
 pub fn body(state: &DetailState) -> Vec<Item> {
-    let note = |text: &str| vec![Item::Note(text.to_string())];
+    let note = |text: String| vec![Item::Note(text)];
     match state {
-        DetailState::Loading(_) => note("Loading\u{2026}"),
-        DetailState::Gone(_) | DetailState::Failed(_, TopologyError::Missing) => {
-            note("Missing: this object no longer exists")
-        }
-        DetailState::Replaced(_) | DetailState::Failed(_, TopologyError::Replaced) => {
-            note("Replaced: a different object now has this name")
-        }
-        DetailState::Failed(_, TopologyError::MissingName) => {
-            note("Incomplete: missing object name")
-        }
-        DetailState::Failed(_, TopologyError::MissingUid) => note("Incomplete: missing object UID"),
-        DetailState::Failed(_, TopologyError::Unsupported) => no_relationships(),
-        DetailState::Failed(_, TopologyError::Failure(failure)) => {
-            vec![Item::Note(failure_message(failure))]
-        }
+        DetailState::Loading(_) => note("Loading\u{2026}".into()),
+        DetailState::Gone(_) => note(error_text(&TopologyError::Missing)),
+        DetailState::Replaced(_) => note(error_text(&TopologyError::Replaced)),
+        DetailState::Failed(_, error) => note(error_text(error)),
         DetailState::Ready { snapshot, branches } => {
             if branches.is_empty() {
-                return no_relationships();
+                return note(NO_RELATIONSHIPS.into());
             }
             let kind = Kind::of(&snapshot.source.object.resource);
             branches.iter().flat_map(|b| branch(kind, b)).collect()
@@ -98,11 +99,7 @@ pub fn body(state: &DetailState) -> Vec<Item> {
     }
 }
 
-fn no_relationships() -> Vec<Item> {
-    vec![Item::Note(
-        "Relationships from this kind are not read yet".into(),
-    )]
-}
+const NO_RELATIONSHIPS: &str = "Relationships from this kind are not read yet";
 
 fn heading(relation: Relation, source: Option<Kind>) -> &'static str {
     match (relation, source) {

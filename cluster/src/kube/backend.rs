@@ -19,6 +19,7 @@ use futures::{FutureExt, StreamExt};
 use k8s_openapi::jiff::Timestamp;
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
+use kybernetra::manifest::Manifest;
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{Kind, ObjectRef, Snapshot, TopologyError};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -265,12 +266,7 @@ impl Backend for KubeBackend {
             let _active = active;
             super::topology::read(&client, source, &catalog)
                 .await
-                .map_err(|error| match error {
-                    TopologyError::Failure(failure) => {
-                        TopologyError::Failure(unless_expired(failure, expires))
-                    }
-                    other => other,
-                })
+                .map_err(|error| expired_error(error, expires))
         });
         async move { task.await.map_err(TopologyError::Failure)? }.boxed()
     }
@@ -286,6 +282,19 @@ impl Backend for KubeBackend {
                 .map_err(|end| expired_end(end, expires))
         });
         async move { task.await.map_err(LogEnd::Failed)? }.boxed()
+    }
+
+    fn manifest(&self, object: ObjectRef) -> BoxFuture<'static, Result<Manifest, TopologyError>> {
+        let client = self.client.clone();
+        let expires = *client.valid_until();
+        let active = Active::new(&self.active);
+        let task = AbortOnDrop::spawn(&self.runtime, async move {
+            let _active = active;
+            super::manifest::manifest(&client, &object)
+                .await
+                .map_err(|error| expired_error(error, expires))
+        });
+        async move { task.await.map_err(TopologyError::Failure)? }.boxed()
     }
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {
@@ -319,6 +328,13 @@ fn unless_expired(failure: Failure, expires: Option<Timestamp>) -> Failure {
         Failure::Disconnected(_) if expires.is_some_and(|at| at <= Timestamp::now()) => {
             Failure::Unauthorized(EXPIRED_TEXT.into())
         }
+        other => other,
+    }
+}
+
+fn expired_error(error: TopologyError, expires: Option<Timestamp>) -> TopologyError {
+    match error {
+        TopologyError::Failure(failure) => unless_expired(failure, expires).into(),
         other => other,
     }
 }

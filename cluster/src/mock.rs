@@ -10,8 +10,10 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{self, BoxFuture};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
+use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
+use kybernetra::manifest::Manifest;
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
 use std::collections::BTreeMap;
 
@@ -56,6 +58,11 @@ struct State {
     containers: HashMap<String, Vec<Container>>,
     containers_failure: Option<LogEnd>,
     containers_hold: Option<oneshot::Receiver<()>>,
+    /// Objects as the API would return them. A row without one has a bare one.
+    manifests: HashMap<(Key, String), Value>,
+    manifest_failure: Option<TopologyError>,
+    manifest_hold: Option<oneshot::Receiver<()>>,
+    manifest_reads: usize,
     logs: HashMap<LogKey, Vec<String>>,
     previous_logs: HashMap<LogKey, Vec<String>>,
     log_streams: Vec<(LogKey, mpsc::UnboundedSender<LogEvent>)>,
@@ -238,6 +245,29 @@ impl MockCluster {
         Gate { tx }
     }
 
+    pub fn set_manifest(&self, group: &str, plural: &str, name: &str, object: Value) {
+        self.state()
+            .manifests
+            .insert((key(group, plural), name.into()), object);
+    }
+
+    /// The next read of an object's YAML fails with `error`.
+    pub fn fail_next_manifest(&self, error: TopologyError) {
+        self.state().manifest_failure = Some(error);
+    }
+
+    /// The next read of an object's YAML answers once the gate is released or
+    /// dropped.
+    pub fn hold_manifest(&self) -> Gate {
+        let (tx, rx) = oneshot::channel();
+        self.state().manifest_hold = Some(rx);
+        Gate { tx }
+    }
+
+    pub fn manifest_reads(&self) -> usize {
+        self.state().manifest_reads
+    }
+
     pub fn set_containers(&self, pod: &str, containers: Vec<Container>) {
         self.state().containers.insert(pod.into(), containers);
     }
@@ -324,6 +354,36 @@ fn list(state: &mut State, catalog: &[Resource], kind: Kind) -> Result<Vec<Facts
 }
 
 /// The same identity check the kube backend makes, against the Pod facts.
+fn read_manifest(state: &State, object: &ObjectRef) -> Result<Manifest, TopologyError> {
+    let resource = &object.resource;
+    let key = key(&resource.group, &resource.plural);
+    let row = state
+        .rows
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .find(|row| {
+            row.name == object.name && row.namespace.as_deref().unwrap_or("") == object.namespace
+        })
+        .ok_or(TopologyError::Missing)?;
+    if row.uid != object.uid {
+        return Err(TopologyError::Replaced);
+    }
+    let known = state.manifests.get(&(key, object.name.clone())).cloned();
+    let whole = known.unwrap_or_else(|| {
+        let mut metadata = json!({"name": row.name, "uid": row.uid});
+        if let Some(namespace) = &row.namespace {
+            metadata["namespace"] = json!(namespace);
+        }
+        let api_version = match resource.group.as_str() {
+            "" => resource.version.clone(),
+            group => format!("{group}/{}", resource.version),
+        };
+        json!({"apiVersion": api_version, "kind": resource.kind, "metadata": metadata})
+    });
+    Ok(crate::manifest::render(whole)?)
+}
+
 fn check_pod(state: &State, pod: &ObjectRef) -> Result<(), LogEnd> {
     let found = state
         .facts
@@ -519,6 +579,25 @@ impl Backend for MockCluster {
                 .unwrap_or_else(|| vec![container("app", ContainerKind::Regular, 0)])
         });
         let hold = state.containers_hold.take();
+        let pending = Pending::new(&self.pending);
+        async move {
+            let _pending = pending;
+            if let Some(hold) = hold {
+                let _ = hold.await; // released, or the gate was dropped
+            }
+            found
+        }
+        .boxed()
+    }
+
+    fn manifest(&self, object: ObjectRef) -> BoxFuture<'static, Result<Manifest, TopologyError>> {
+        let mut state = self.state();
+        state.manifest_reads += 1;
+        let found = match state.manifest_failure.take() {
+            Some(error) => Err(error),
+            None => read_manifest(&state, &object),
+        };
+        let hold = state.manifest_hold.take();
         let pending = Pending::new(&self.pending);
         async move {
             let _pending = pending;
@@ -729,6 +808,17 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     let workloads = [("checkout", "7d9f", "abcde"), ("ledger", "5c4b", "fghij")];
     seed(&staging, &staging_catalog, &workloads);
     demo_logs(&staging, &workloads);
+    // What the log of checkout's previous run complains about.
+    staging.set_manifest(
+        "",
+        "configmaps",
+        "checkout-config",
+        json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "checkout-config", "namespace": "payments",
+                "labels": {"app": "checkout"}},
+            "data": {"DATABASE_URL": "", "LOG_LEVEL": "info",
+                "app.properties": "port=8080\ntimeout=30s\n"}}),
+    );
 
     let mut slow_catalog = staging_catalog;
     slow_catalog.push(slow_widgets);

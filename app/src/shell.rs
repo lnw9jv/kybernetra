@@ -27,6 +27,7 @@ use kybernetra_cluster::{Backend, Connector, ContextEntry, ContextId, Discovery,
 
 use crate::logs::{LogPane, LogSummary, Reading, end_text};
 use crate::topology::{self as view, Item, SNAPSHOT_NOTE};
+use crate::yaml::{YamlPane, YamlSummary};
 
 actions!(
     kybernetra,
@@ -59,7 +60,11 @@ actions!(
         LogsPageDown,
         LogsEnd,
         LogsLeft,
-        LogsRight
+        LogsRight,
+        OpenYaml,
+        YamlClose,
+        YamlReload,
+        YamlReveal
     ]
 );
 
@@ -102,6 +107,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", LogsEnd, Some("Logs")),
         KeyBinding::new("left", LogsLeft, Some("Logs")),
         KeyBinding::new("right", LogsRight, Some("Logs")),
+        KeyBinding::new("y", OpenYaml, Some("ResourceTable")),
+        KeyBinding::new("y", OpenYaml, Some("Details")),
+        KeyBinding::new("escape", YamlClose, Some("Yaml")),
+        KeyBinding::new("r", YamlReload, Some("Yaml")),
+        KeyBinding::new("v", YamlReveal, Some("Yaml")),
+        // In the editor's search field these are letters.
+        KeyBinding::new("r", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
+        KeyBinding::new("v", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
     ]);
 }
 
@@ -251,6 +264,9 @@ pub struct Shell {
     /// The open log view, which takes the place of the table and the panel.
     logs: Option<LogPane>,
     logs_focus: FocusHandle,
+    /// The open YAML view, which takes their place too.
+    yaml: Option<YamlPane>,
+    yaml_focus: FocusHandle,
     selector_focus: FocusHandle,
     table_focus: FocusHandle,
     details_focus: FocusHandle,
@@ -344,6 +360,8 @@ impl Shell {
             detail_task: None,
             logs: None,
             logs_focus: cx.focus_handle(),
+            yaml: None,
+            yaml_focus: cx.focus_handle(),
             selector_focus,
             table_focus,
             details_focus,
@@ -427,10 +445,10 @@ impl Shell {
         let Some(ticket) = self.session.retry() else {
             return;
         };
-        // The picker and the log view go away with the old connection; a focus
-        // left inside one would leave every key dead. `render` does the same
+        // The picker, the log and the YAML view go away with the old connection;
+        // a focus left inside one would leave every key dead. `render` does the same
         // for the panel.
-        let lost_focus = self.picker.is_some() || self.logs.is_some();
+        let lost_focus = self.picker.is_some() || self.logs.is_some() || self.yaml.is_some();
         self.connect(entry, ticket, cx);
         if lost_focus {
             self.table_focus.focus(window, cx);
@@ -453,6 +471,7 @@ impl Shell {
         self.detail_task = None;
         self.catalog_task = None;
         self.logs = None;
+        self.yaml = None;
         self.backend = None;
         self.picker = None;
         self.clear_highlights();
@@ -914,6 +933,11 @@ impl Shell {
         if self.logs.is_some() {
             return;
         }
+        // So is the YAML view, whose search field also takes a colon as text.
+        if self.yaml.is_some() {
+            cx.propagate();
+            return;
+        }
         // `:` does nothing until the catalog has loaded.
         let CatalogState::Ready(items) = self.session.catalog() else {
             return;
@@ -1299,6 +1323,101 @@ impl Shell {
             None if pane.failed.is_some() => self.list_containers(cx),
             None => {}
         }
+    }
+
+    pub fn yaml_summary(&self, cx: &App) -> Option<YamlSummary> {
+        self.yaml.as_ref().map(|pane| pane.summary(cx))
+    }
+
+    /// Opens the YAML of the highlighted row, of any kind.
+    fn row_yaml(&mut self, _: &OpenYaml, window: &mut Window, cx: &mut Context<Self>) {
+        let object = self
+            .highlighted_row()
+            .and_then(|row| self.session.any_object_ref(row));
+        self.open_yaml(object, false, window, cx);
+    }
+
+    /// Opens the YAML of the object in the details panel.
+    fn details_yaml(&mut self, _: &OpenYaml, window: &mut Window, cx: &mut Context<Self>) {
+        let object = self.session.detail().map(|detail| detail.source().clone());
+        self.open_yaml(object, true, window, cx);
+    }
+
+    fn open_yaml(
+        &mut self,
+        object: Option<ObjectRef>,
+        from_details: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(object), Some(target)) = (object, self.session.target()) else {
+            return;
+        };
+        self.yaml = Some(YamlPane::new(target.context.clone(), object, from_details));
+        self.read_yaml(window, cx);
+    }
+
+    fn read_yaml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(backend), Some(pane)) = (self.backend.clone(), self.yaml.as_mut()) else {
+            return;
+        };
+        pane.loading();
+        self.yaml_focus.focus(window, cx);
+        let manifest = backend.manifest(pane.object.clone());
+        pane.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = manifest.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(pane) = &mut this.yaml {
+                    pane.loaded(result, window, cx);
+                }
+                this.focus_yaml(window, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Gives the keys to a new editor, unless they went elsewhere meanwhile.
+    fn focus_yaml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.yaml_focus.contains_focused(window, cx)
+            && let Some(editor) = self.yaml.as_ref().and_then(YamlPane::editor)
+        {
+            editor.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn yaml_close(
+        &mut self,
+        _: &YamlClose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.yaml.take() else {
+            return;
+        };
+        if pane.from_details && self.session.detail().is_some() {
+            self.details_focus.focus(window, cx);
+        } else {
+            self.table_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn yaml_reload(&mut self, _: &YamlReload, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_yaml(window, cx);
+    }
+
+    fn yaml_reveal(&mut self, _: &YamlReveal, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_yaml(window, cx);
+    }
+
+    pub(crate) fn reveal_yaml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.yaml_focus.focus(window, cx);
+        if let Some(pane) = &mut self.yaml {
+            pane.reveal(window, cx);
+        }
+        self.focus_yaml(window, cx);
     }
 
     fn picker_up(&mut self, _: &PickerUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -1690,6 +1809,7 @@ impl Shell {
             .on_action(cx.listener(Self::table_up))
             .on_action(cx.listener(Self::table_down))
             .on_action(cx.listener(Self::table_confirm))
+            .on_action(cx.listener(Self::row_yaml))
             .flex_1()
             .min_w(px(120.))
             .h_full()
@@ -1895,6 +2015,7 @@ impl Shell {
             .on_action(cx.listener(Self::details_back))
             .on_action(cx.listener(Self::details_refresh))
             .on_action(cx.listener(Self::open_logs))
+            .on_action(cx.listener(Self::details_yaml))
             .debug_selector(|| "details".into())
             .w(px(380.))
             // Gives way to a narrow window instead of running off it.
@@ -1917,6 +2038,13 @@ impl Shell {
                         move |this, _, _, cx| {
                             if let (false, Some(origin)) = (this.swallowed_click(), origin) {
                                 this.refresh_detail(origin, cx);
+                            }
+                        },
+                    )))
+                    .child(button("details-yaml", "YAML").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            if !this.swallowed_click() {
+                                this.details_yaml(&OpenYaml, window, cx);
                             }
                         },
                     )))
@@ -2013,6 +2141,13 @@ impl Render for Shell {
                 .on_action(cx.listener(Self::logs_end))
                 .on_action(cx.listener(Self::logs_left))
                 .on_action(cx.listener(Self::logs_right))
+        } else if let Some(pane) = &self.yaml {
+            pane.render(cx)
+                .key_context("Yaml")
+                .track_focus(&self.yaml_focus)
+                .on_action(cx.listener(Self::yaml_close))
+                .on_action(cx.listener(Self::yaml_reload))
+                .on_action(cx.listener(Self::yaml_reveal))
         } else {
             self.render_view(window, cx)
         };

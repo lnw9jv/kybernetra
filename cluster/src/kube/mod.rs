@@ -5,6 +5,7 @@ mod backend;
 mod contexts;
 mod discovery;
 mod logs;
+mod manifest;
 mod topology;
 mod watch;
 
@@ -22,6 +23,7 @@ pub use backend::{AbortOnDrop, Io, KubeBackend, KubeConnector};
 pub use contexts::contexts;
 pub use discovery::{REQUEST_TIMEOUT, discover, discover_within, resources_from_list};
 pub use logs::{containers, follow};
+pub use manifest::manifest;
 pub use topology::{READ_DEADLINE, read_within};
 pub use watch::{RESTART_DELAY, Rows, classify_watch, forward_latest, restarting, update_for};
 

@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::catalog::Resource;
 use crate::session::Failure;
 
-/// An object inside one request. All five supported kinds are namespaced.
+/// An object inside one request. The five kinds topology supports are
+/// namespaced; a cluster-scoped one has an empty namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectRef {
     pub resource: Resource,
@@ -190,6 +191,12 @@ pub enum TopologyError {
     /// The source is not one of the five supported kinds.
     Unsupported,
     Failure(Failure),
+}
+
+impl From<Failure> for TopologyError {
+    fn from(failure: Failure) -> Self {
+        TopologyError::Failure(failure)
+    }
 }
 
 fn is_pod(r: &Resource) -> bool {
