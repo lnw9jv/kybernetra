@@ -4347,6 +4347,7 @@ dependencies = [
  "kybernetra",
  "kybernetra-cluster",
  "serde_json",
+ "similar",
 ]
 
 [[package]]

@@ -1,0 +1,509 @@
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use http_body_util::BodyExt as _;
+use kybernetra::catalog::Resource;
+use kybernetra::manifest::{DraftError, Review};
+use kybernetra::session::Failure;
+use kybernetra::topology::{ObjectRef, TopologyError};
+use kybernetra_cluster::kube::{dry_run, manifest};
+use serde_json::{Value, json};
+use support::{client_and_handle, json_response, status};
+
+fn object(kind: &str, plural: &str) -> ObjectRef {
+    ObjectRef {
+        resource: Resource {
+            group: String::new(),
+            version: "v1".into(),
+            kind: kind.into(),
+            singular: kind.to_lowercase(),
+            plural: plural.into(),
+            short_names: vec![],
+            namespaced: true,
+        },
+        namespace: "ns".into(),
+        name: "one".into(),
+        uid: "u1".into(),
+    }
+}
+
+fn live(version: &str, data: Value) -> Value {
+    json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "one", "namespace": "ns", "uid": "u1", "resourceVersion": version,
+            "managedFields": [{"manager": "kubectl", "operation": "Update"}]},
+        "data": data, "status": {"seen": version}})
+}
+
+struct Put {
+    uri: String,
+    body: Value,
+}
+
+/// Reads `gets` in turn, the last one again and again, and answers each PUT
+/// with the next of `puts`, or by echoing its body.
+async fn run(
+    object: ObjectRef,
+    gets: Vec<Value>,
+    puts: Vec<(u16, Value)>,
+    draft: impl Fn(&str) -> String,
+) -> (Result<Review, DraftError>, Vec<Put>) {
+    let (client, mut handle) = client_and_handle();
+    let sent: Arc<Mutex<Vec<Put>>> = Arc::default();
+    let record = sent.clone();
+    tokio::spawn(async move {
+        let (mut reads, mut puts) = (0, puts.into_iter());
+        while let Some((request, send)) = handle.next_request().await {
+            if request.method() == "GET" {
+                send.send_response(json_response(200, &gets[reads.min(gets.len() - 1)]));
+                reads += 1;
+                continue;
+            }
+            assert_eq!(request.method(), "PUT");
+            let uri = request.uri().to_string();
+            let bytes = request.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let (code, answer) = puts.next().unwrap_or((200, body.clone()));
+            record.lock().unwrap().push(Put { uri, body });
+            send.send_response(json_response(code, &answer));
+        }
+    });
+    let base = manifest(&client, &object).await.unwrap();
+    let result = dry_run(&client, &object, &base, &draft(&base.text)).await;
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+    (result, sent)
+}
+
+fn config_map() -> ObjectRef {
+    object("ConfigMap", "configmaps")
+}
+
+fn to_two(text: &str) -> String {
+    text.replace("a: one", "a: two")
+}
+
+#[tokio::test]
+async fn a_dry_run_sends_the_whole_object_and_returns_what_would_be_stored() {
+    let (result, puts) = run(
+        config_map(),
+        vec![live("7", json!({"a": "one", "b": "yes"}))],
+        vec![],
+        to_two,
+    )
+    .await;
+    assert!(result.unwrap().after.text.contains("a: two"));
+    assert_eq!(puts.len(), 1);
+    assert!(
+        puts[0]
+            .uri
+            .starts_with("/api/v1/namespaces/ns/configmaps/one?")
+    );
+    for part in [
+        "dryRun=All",
+        "fieldValidation=Strict",
+        "fieldManager=kybernetra",
+    ] {
+        assert!(puts[0].uri.contains(part), "{}", puts[0].uri);
+    }
+    // Everything the text leaves out goes back as it was.
+    assert_eq!(puts[0].body, live("7", json!({"a": "two", "b": "yes"})));
+}
+
+#[tokio::test]
+async fn a_bad_draft_is_refused_without_a_request() {
+    for (from, to, line) in [
+        ("a: one", "a: one: two", Some(3)),
+        ("a: one", "a: [", None),
+        ("a: one", "a: one\n  a: two", Some(4)),
+        ("kind: ConfigMap", "kind: Secret", None),
+        ("name: one", "name: other", None),
+        ("namespace: ns", "namespace: other", None),
+        ("name: one", "name: one\n  uid: u2", None),
+        ("name: one", "name: one\n  uid: null", None),
+        ("name: one", "name: one\n  resourceVersion:", None),
+        ("kind: ConfigMap", "kind: ConfigMap\nstatus: null", None),
+        ("kind: ConfigMap", "kind: ConfigMap\nstatus: {}", None),
+        ("namespace: ns\n", "namespace: ns\n---\na: b\n", Some(9)),
+    ] {
+        let one = json!({"a": "one"});
+        let draft = |text: &str| {
+            assert!(text.contains(from), "{text}");
+            text.replace(from, to)
+        };
+        let (result, puts) = run(config_map(), vec![live("7", one)], vec![], draft).await;
+        let Err(DraftError::Invalid { line: found, .. }) = result else {
+            panic!("{to:?}: {result:?}");
+        };
+        if line.is_some() {
+            assert_eq!(found, line, "{to:?}");
+        }
+        assert!(puts.is_empty(), "{to:?}");
+    }
+    for text in ["", "- a", "just text"] {
+        let one = vec![live("7", json!({}))];
+        let (result, puts) = run(config_map(), one, vec![], |_| text.into()).await;
+        assert!(
+            matches!(result, Err(DraftError::Invalid { .. })),
+            "{text:?}"
+        );
+        assert!(puts.is_empty());
+    }
+}
+
+/// `012` is octal to kubectl, and a file mode is the usual place for it.
+#[tokio::test]
+async fn numbers_and_booleans_read_as_kubectl_reads_them() {
+    let (_, puts) = run(
+        config_map(),
+        vec![live("7", json!({"a": "one"}))],
+        vec![],
+        |text| text.replace("a: one", "a: 0644\n  b: yes\n  c: \"0644\"\n  d: 1.0"),
+    )
+    .await;
+    assert_eq!(
+        puts[0].body["data"].to_string(),
+        r#"{"a":420,"b":true,"c":"0644","d":1.0}"#
+    );
+}
+
+/// Beyond 64 bits a number would be sent as the nearest float.
+#[tokio::test]
+async fn a_whole_number_that_would_lose_digits_is_refused_here() {
+    let send = |value: &'static str| {
+        let gets = vec![live("7", json!({"a": "one"}))];
+        run(config_map(), gets, vec![], move |text| {
+            // After text whose bytes and characters differ in number.
+            text.replace("a: one", &format!("ก: กข\n  a: [x, {value}]"))
+        })
+    };
+    for value in [
+        "18446744073709551616",
+        "-9223372036854775809",
+        "+18446744073709551617",
+        // Fits 64 bits, but the leading zero makes it a float.
+        "09007199254740993",
+    ] {
+        let (result, puts) = send(value).await;
+        let Err(DraftError::Invalid { line, reason }) = result else {
+            panic!("{value}: {result:?}");
+        };
+        assert_eq!(line, Some(4), "{value}");
+        assert!(reason.contains("too large"), "{reason}");
+        assert!(puts.is_empty(), "{value}");
+    }
+    for (value, sent) in [
+        ("18446744073709551615", json!(u64::MAX)),
+        ("-9223372036854775808", json!(i64::MIN)),
+        ("\"18446744073709551616\"", json!("18446744073709551616")),
+        // Read as a float for its leading zero, but none the worse for it.
+        ("09", json!(9.0)),
+        ("09007199254740991", json!(9007199254740991.0)),
+        ("9007199254740993", json!(9007199254740993_u64)),
+        // Written as a float, by the user or by this app.
+        ("1e21", json!(1e21)),
+        ("1.8446744073709552e+19", json!(18446744073709551616.0)),
+    ] {
+        let (result, puts) = send(value).await;
+        assert!(result.is_ok(), "{value}: {result:?}");
+        assert_eq!(puts[0].body["data"]["a"][1], sent, "{value}");
+    }
+}
+
+/// An edit sends the whole object, so what the user left alone must be read
+/// exactly: a digit lost here would not even show in the review.
+#[tokio::test]
+async fn long_decimals_go_back_as_they_came() {
+    let data = |a: &str| json!({"a": a, "b": 0.49406962254148357, "c": -2.3624865652539077e-47});
+    let (result, puts) = run(config_map(), vec![live("7", data("one"))], vec![], to_two).await;
+    assert!(
+        result
+            .unwrap()
+            .after
+            .text
+            .contains("b: 0.49406962254148357")
+    );
+    assert_eq!(puts[0].body["data"], data("two"));
+}
+
+/// The parser allows 64 levels. All must fit the stack of the thread that asks.
+#[tokio::test]
+async fn a_deeply_nested_draft_is_read() {
+    let nested = |levels: usize| format!("a: {}one{}", "[".repeat(levels), "]".repeat(levels));
+    for (levels, fits) in [(60, true), (200, false)] {
+        let gets = vec![live("7", json!({"a": "one"}))];
+        let draft = |text: &str| text.replace("a: one", &nested(levels));
+        let (result, puts) = run(config_map(), gets, vec![], draft).await;
+        assert_eq!(puts.len(), usize::from(fits), "{levels}: {result:?}");
+    }
+}
+
+fn conflict() -> (u16, Value) {
+    (409, status("", 409, "Conflict", "SENTINEL").body)
+}
+
+#[tokio::test]
+async fn a_conflict_over_the_status_alone_is_sent_again() {
+    let one = || json!({"a": "one"});
+    let gets = vec![live("1", one()), live("2", one()), live("3", one())];
+    let (result, puts) = run(config_map(), gets, vec![conflict()], to_two).await;
+    assert!(result.unwrap().after.text.contains("a: two"));
+    let versions: Vec<_> = puts
+        .iter()
+        .map(|put| put.body["metadata"]["resourceVersion"].clone())
+        .collect();
+    assert_eq!(versions, ["2", "3"]);
+}
+
+#[tokio::test]
+async fn an_object_that_never_rests_is_given_up_on() {
+    let gets = vec![live("1", json!({"a": "one"}))];
+    let puts = (0..10).map(|_| conflict()).collect();
+    let (result, puts) = run(config_map(), gets, puts, to_two).await;
+    assert!(matches!(
+        result,
+        Err(DraftError::Read(TopologyError::Failure(_)))
+    ));
+    assert_eq!(puts.len(), 4);
+}
+
+#[tokio::test]
+async fn a_competing_edit_is_returned_and_nothing_is_sent_over_it() {
+    let theirs = live("2", json!({"a": "one", "b": "theirs"}));
+    let gets = vec![live("1", json!({"a": "one"})), theirs];
+    let (result, puts) = run(config_map(), gets, vec![], to_two).await;
+    let Err(DraftError::Changed(now)) = result else {
+        panic!("{result:?}");
+    };
+    assert!(now.text.contains("b: theirs"));
+    assert!(puts.is_empty());
+}
+
+#[tokio::test]
+async fn another_object_under_the_name_is_refused() {
+    let mut other = live("2", json!({"a": "one"}));
+    other["metadata"]["uid"] = json!("u2");
+    let gets = vec![live("1", json!({"a": "one"})), other];
+    let (result, puts) = run(config_map(), gets, vec![], to_two).await;
+    assert_eq!(result, Err(DraftError::Read(TopologyError::Replaced)));
+    assert!(puts.is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_carries_the_servers_reason_cleaned_and_bounded() {
+    let message = format!("spec.x: bad\u{1b}[31m value {}", "x".repeat(5000));
+    for code in [400, 403, 422, 500] {
+        let refusal = (code, status("", code, "Invalid", &message).body);
+        let gets = vec![live("1", json!({"a": "one"}))];
+        let (result, _) = run(config_map(), gets, vec![refusal], to_two).await;
+        let Err(DraftError::Rejected(text)) = result else {
+            panic!("{code}: {result:?}");
+        };
+        assert!(text.contains("spec.x: bad value"), "{text}");
+        assert!(text.len() < 2200, "{}", text.len());
+    }
+    let refusal = (401, status("", 401, "Unauthorized", "SENTINEL").body);
+    let gets = vec![live("1", json!({"a": "one"}))];
+    let (result, _) = run(config_map(), gets, vec![refusal], to_two).await;
+    assert!(matches!(
+        result,
+        Err(DraftError::Read(TopologyError::Failure(
+            Failure::Unauthorized(_)
+        )))
+    ));
+}
+
+fn secret() -> Value {
+    json!({"apiVersion": "v1", "kind": "Secret", "data": {"a": "aHVudGVyMg=="},
+        "metadata": {"name": "one", "namespace": "ns", "uid": "u1", "resourceVersion": "1"}})
+}
+
+#[tokio::test]
+async fn a_refused_secret_names_the_field_and_never_the_value() {
+    let mut body = status(
+        "",
+        422,
+        "Invalid",
+        "data[a]: Invalid value: \"aHVudGVyMg==\"",
+    )
+    .body;
+    body["details"] = json!({"causes": [{"field": "data[a]", "reason": "FieldValueInvalid",
+        "message": "Invalid value: \"aHVudGVyMg==\""}]});
+    let secret_ref = || object("Secret", "secrets");
+    let edit = |text: &str| text.replace("aHVudGVyMg==", "aHVudGVyMw==");
+    let (result, _) = run(secret_ref(), vec![secret()], vec![(422, body)], edit).await;
+    let text = format!("{result:?}");
+    assert!(
+        text.contains("data[a]") && text.contains("FieldValueInvalid"),
+        "{text}"
+    );
+    assert!(!text.contains("aHVu"), "{text}");
+    // Nor does a mistake in the draft quote it.
+    let broken = |text: &str| text.replace("aHVudGVyMg==", "*aHVudGVyMg");
+    let (result, _) = run(secret_ref(), vec![secret()], vec![], broken).await;
+    let text = format!("{result:?}");
+    assert!(text.contains("Invalid") && !text.contains("aHVu"), "{text}");
+}
+
+/// A webhook may put a value where a field, a reason or a code's name belongs.
+#[tokio::test]
+async fn a_refused_secret_shows_only_known_fields_and_reasons() {
+    let cause = |field: &str, reason: &str| json!({"field": field, "reason": reason});
+    for (code, reason, causes, expected) in [
+        (
+            422,
+            "Invalid",
+            vec![cause("hunter", "FieldValueInvalid")],
+            "HTTP 422",
+        ),
+        (422, "Invalid", vec![cause("data[hunter]", "")], "HTTP 422"),
+        (
+            422,
+            "Invalid",
+            vec![cause("data[a]", "hunter")],
+            "data[a]: refused",
+        ),
+        (
+            422,
+            "Invalid",
+            vec![
+                cause("hunter", "hunter"),
+                cause("type", "FieldValueInvalid"),
+            ],
+            "type: FieldValueInvalid",
+        ),
+        // A key the draft adds, and one it removes.
+        (
+            422,
+            "Invalid",
+            vec![cause("data[b]", "FieldValueTooLong")],
+            "data[b]: FieldValueTooLong",
+        ),
+        (
+            422,
+            "Invalid",
+            vec![cause("data[a]", "FieldValueRequired")],
+            "data[a]: FieldValueRequired",
+        ),
+        (501, "hunter", vec![], "HTTP 501"),
+    ] {
+        let mut body = status("", code, reason, "hunter").body;
+        body["details"] = json!({"causes": causes});
+        let edit = |text: &str| text.replace("a: aHVudGVyMg==", "b: aHVudGVyMw==");
+        let secret_ref = object("Secret", "secrets");
+        let (result, _) = run(secret_ref, vec![secret()], vec![(code, body)], edit).await;
+        let text = format!("{result:?}");
+        assert!(
+            text.contains(&format!("\"{expected}\"")),
+            "{expected}: {text}"
+        );
+        assert!(!text.contains("hunter"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn whoever_may_undo_the_edit_is_named() {
+    let mut owned = live("1", json!({"a": "one"}));
+    owned["metadata"]["ownerReferences"] = json!([
+        {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "d", "controller": true},
+        {"apiVersion": "v1", "kind": "Node", "name": "n", "uid": "n"}]);
+    owned["metadata"]["managedFields"] = json!([
+        {"manager": "helm", "operation": "Update"}, {"manager": "helm", "operation": "Apply"},
+        {"manager": "kubectl-edit", "operation": "Update"},
+        {"manager": "kube-controller-manager", "operation": "Update"},
+        {"manager": "kubelet", "operation": "Update"},
+        {"manager": "kube-team-operator", "operation": "Apply"},
+        {"manager": "operator", "operation": "Update", "subresource": "status"}]);
+    let (result, _) = run(config_map(), vec![owned], vec![], to_two).await;
+    assert_eq!(
+        result.unwrap().notes,
+        [
+            "Deployment web controls this object and may undo the edit.",
+            "Also managed by helm, kube-team-operator, which may undo the edit."
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_large_draft_is_read_whole() {
+    let big: serde_json::Map<String, Value> = (0..20_000)
+        .map(|i| {
+            (
+                format!("k{i}"),
+                json!(format!("some value number {i} of many")),
+            )
+        })
+        .chain([("a".to_string(), json!("one"))])
+        .collect();
+    let gets = vec![live("1", Value::Object(big))];
+    let (result, puts) = run(config_map(), gets, vec![], to_two).await;
+    assert!(result.unwrap().after.text.contains("  a: two\n"));
+    assert_eq!(puts[0].body["data"].as_object().unwrap().len(), 20_001);
+}
+
+#[tokio::test]
+async fn a_mistake_is_told_in_the_users_words() {
+    let one = vec![live("7", json!({"a": "one"}))];
+    let twice = |text: &str| text.replace("a: one", "a: one\n  a: two");
+    let (result, _) = run(config_map(), one, vec![], twice).await;
+    assert_eq!(
+        result,
+        Err(DraftError::Invalid {
+            line: Some(4),
+            reason: "duplicate mapping key: a".into()
+        })
+    );
+}
+
+/// The server's words are held back for a Secret, but not that it is about access.
+#[tokio::test]
+async fn a_secret_that_may_not_be_changed_says_so() {
+    let mut denied = status("", 403, "Forbidden", "SENTINEL").body;
+    // As an admission policy answers: a cause that names no field.
+    denied["details"] = json!({"causes": [{"message": "SENTINEL"}]});
+    let denied = (403, denied);
+    let edit = |text: &str| text.replace("Mg==", "Mw==");
+    let secret_ref = object("Secret", "secrets");
+    let (result, _) = run(secret_ref, vec![secret()], vec![denied], edit).await;
+    assert_eq!(
+        result,
+        Err(DraftError::Rejected(
+            "not allowed to update secrets in ns, or a policy forbids this change".into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_secret_value_that_is_not_base64_is_refused_here() {
+    let set = |value: &'static str| {
+        move |text: &str| text.replace("a: aHVudGVyMg==", &format!("a: {value}"))
+    };
+    for value in ["hunter2-plain", "aHVudGVyMg", "12"] {
+        let (result, puts) = run(
+            object("Secret", "secrets"),
+            vec![secret()],
+            vec![],
+            set(value),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(DraftError::Invalid {
+                line: None,
+                reason: "data.a is not base64".into()
+            }),
+            "{value}"
+        );
+        assert!(puts.is_empty());
+    }
+    // Kubernetes reads past line breaks, and takes no value at all.
+    for value in ["\"\"", "null", "|\n    aHVu\n    dGVyMg=="] {
+        let (result, _) = run(
+            object("Secret", "secrets"),
+            vec![secret()],
+            vec![],
+            set(value),
+        )
+        .await;
+        assert!(result.is_ok(), "{value}: {result:?}");
+    }
+}

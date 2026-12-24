@@ -12,6 +12,8 @@ kybernetra = { path = ".." }
 kybernetra-cluster = { path = "../cluster" }
 futures = "0.3"
 gpui-kit = { version = "=1.0.0", features = ["tree-sitter-yaml"] }
+# The version gpui-kit already builds.
+similar = "2.7"
 
 [dev-dependencies]
 gpui-kit = { version = "=1.0.0", features = ["test-support"] }

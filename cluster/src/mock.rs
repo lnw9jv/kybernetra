@@ -13,7 +13,7 @@ use futures::{FutureExt, StreamExt};
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
-use kybernetra::manifest::Manifest;
+use kybernetra::manifest::{DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
 use std::collections::BTreeMap;
 
@@ -22,6 +22,7 @@ use kybernetra::topology::{
     TopologyError,
 };
 
+use crate::manifest::{check, notes, render, whole};
 use crate::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
 
 /// `(group, plural)`.
@@ -63,6 +64,8 @@ struct State {
     manifest_failure: Option<TopologyError>,
     manifest_hold: Option<oneshot::Receiver<()>>,
     manifest_reads: usize,
+    dry_runs: usize,
+    dry_run_failure: Option<DraftError>,
     logs: HashMap<LogKey, Vec<String>>,
     previous_logs: HashMap<LogKey, Vec<String>>,
     log_streams: Vec<(LogKey, mpsc::UnboundedSender<LogEvent>)>,
@@ -256,16 +259,43 @@ impl MockCluster {
         self.state().manifest_failure = Some(error);
     }
 
-    /// The next read of an object's YAML answers once the gate is released or
-    /// dropped.
+    /// The next read of an object's YAML, or dry run, answers once the gate is
+    /// released or dropped.
     pub fn hold_manifest(&self) -> Gate {
         let (tx, rx) = oneshot::channel();
         self.state().manifest_hold = Some(rx);
         Gate { tx }
     }
 
+    pub fn dry_runs(&self) -> usize {
+        self.state().dry_runs
+    }
+
+    /// The next dry run fails with `error`.
+    pub fn fail_next_dry_run(&self, error: DraftError) {
+        self.state().dry_run_failure = Some(error);
+    }
+
     pub fn manifest_reads(&self) -> usize {
         self.state().manifest_reads
+    }
+
+    /// `result`, once the gate of [`Self::hold_manifest`] lets it through.
+    fn answer<T: Send + 'static>(
+        &self,
+        mut state: std::sync::MutexGuard<'_, State>,
+        result: T,
+    ) -> BoxFuture<'static, T> {
+        let hold = state.manifest_hold.take();
+        let pending = Pending::new(&self.pending);
+        async move {
+            let _pending = pending;
+            if let Some(hold) = hold {
+                let _ = hold.await; // released, or the gate was dropped
+            }
+            result
+        }
+        .boxed()
     }
 
     pub fn set_containers(&self, pod: &str, containers: Vec<Container>) {
@@ -353,8 +383,27 @@ fn list(state: &mut State, catalog: &[Resource], kind: Kind) -> Result<Vec<Facts
     Ok(facts)
 }
 
-/// The same identity check the kube backend makes, against the Pod facts.
-fn read_manifest(state: &State, object: &ObjectRef) -> Result<Manifest, TopologyError> {
+fn review(
+    state: &State,
+    object: &ObjectRef,
+    base: &Manifest,
+    draft: &str,
+) -> Result<Review, DraftError> {
+    let draft = check(&base.text, draft)?;
+    let live = live(state, object)?;
+    let now = render(live.clone())?;
+    if now.text != base.text {
+        return Err(DraftError::Changed(now));
+    }
+    Ok(Review {
+        after: render(whole(draft, &live))?,
+        notes: notes(&live),
+    })
+}
+
+/// The object as the API would return it, after the same identity check the kube
+/// backend makes.
+fn live(state: &State, object: &ObjectRef) -> Result<Value, TopologyError> {
     let resource = &object.resource;
     let key = key(&resource.group, &resource.plural);
     let row = state
@@ -370,7 +419,7 @@ fn read_manifest(state: &State, object: &ObjectRef) -> Result<Manifest, Topology
         return Err(TopologyError::Replaced);
     }
     let known = state.manifests.get(&(key, object.name.clone())).cloned();
-    let whole = known.unwrap_or_else(|| {
+    Ok(known.unwrap_or_else(|| {
         let mut metadata = json!({"name": row.name, "uid": row.uid});
         if let Some(namespace) = &row.namespace {
             metadata["namespace"] = json!(namespace);
@@ -380,8 +429,7 @@ fn read_manifest(state: &State, object: &ObjectRef) -> Result<Manifest, Topology
             group => format!("{group}/{}", resource.version),
         };
         json!({"apiVersion": api_version, "kind": resource.kind, "metadata": metadata})
-    });
-    Ok(crate::manifest::render(whole)?)
+    }))
 }
 
 fn check_pod(state: &State, pod: &ObjectRef) -> Result<(), LogEnd> {
@@ -595,18 +643,24 @@ impl Backend for MockCluster {
         state.manifest_reads += 1;
         let found = match state.manifest_failure.take() {
             Some(error) => Err(error),
-            None => read_manifest(&state, &object),
+            None => live(&state, &object).and_then(|live| Ok(render(live)?)),
         };
-        let hold = state.manifest_hold.take();
-        let pending = Pending::new(&self.pending);
-        async move {
-            let _pending = pending;
-            if let Some(hold) = hold {
-                let _ = hold.await; // released, or the gate was dropped
-            }
-            found
-        }
-        .boxed()
+        self.answer(state, found)
+    }
+
+    fn dry_run(
+        &self,
+        object: ObjectRef,
+        base: Manifest,
+        draft: String,
+    ) -> BoxFuture<'static, Result<Review, DraftError>> {
+        let mut state = self.state();
+        let result = match state.dry_run_failure.take() {
+            Some(error) => Err(error),
+            None => review(&state, &object, &base, &draft),
+        };
+        state.dry_runs += 1;
+        self.answer(state, result)
     }
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {

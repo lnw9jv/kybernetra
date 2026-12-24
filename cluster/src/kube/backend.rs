@@ -19,7 +19,7 @@ use futures::{FutureExt, StreamExt};
 use k8s_openapi::jiff::Timestamp;
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
-use kybernetra::manifest::Manifest;
+use kybernetra::manifest::{DraftError, Manifest, Review};
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{Kind, ObjectRef, Snapshot, TopologyError};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -295,6 +295,27 @@ impl Backend for KubeBackend {
                 .map_err(|error| expired_error(error, expires))
         });
         async move { task.await.map_err(TopologyError::Failure)? }.boxed()
+    }
+
+    fn dry_run(
+        &self,
+        object: ObjectRef,
+        base: Manifest,
+        draft: String,
+    ) -> BoxFuture<'static, Result<Review, DraftError>> {
+        let client = self.client.clone();
+        let expires = *client.valid_until();
+        let active = Active::new(&self.active);
+        let task = AbortOnDrop::spawn(&self.runtime, async move {
+            let _active = active;
+            super::manifest::dry_run(&client, &object, &base, &draft)
+                .await
+                .map_err(|error| match error {
+                    DraftError::Read(error) => expired_error(error, expires).into(),
+                    other => other,
+                })
+        });
+        async move { task.await.map_err(DraftError::from)? }.boxed()
     }
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {

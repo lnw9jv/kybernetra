@@ -63,12 +63,15 @@ Treat command mode and live completion as one feature.
     container, `r` reopen, arrows/Page Up/Page Down/End scroll, Escape closes.
     The log view replaces the table and panel, and `:` does nothing in it.
 - **YAML** — `y` on a table row or in the details opens a read-only view: `r`
-  reads again, `v` shows a Secret's values, Escape closes. Its letter keys must
-  stay text in the editor's search field. Never put a Secret's text in Debug
-  output or an error. Editing is not built yet. For it: Keep the original object and editable draft separate. Validate
-  syntax, preview the diff, and use a server-side dry run before applying.
-  Show the target context, namespace, kind, and name for confirmation.
-  Surface conflicts and preserve the draft. Never force ownership silently.
+  reads again, `v` shows a Secret's values, `e` starts a draft, Escape closes.
+  Letter keys must stay text in a draft and in the editor's search field. Never
+  put a Secret's text in Debug output or an error. In a draft, `cmd-enter`
+  reviews it with a server-side dry run, Escape goes back a step, and leaving a
+  changed draft takes the same key twice, released in between. Applying is not built yet, and every
+  PUT must stay a dry run until it is. For it: keep the original object and the
+  draft separate, show the target context, namespace, kind, and name for
+  confirmation, surface conflicts and preserve the draft. Never force ownership
+  silently.
 - **Terminal and logs** — Identify the cluster, namespace, Pod, and container
   for each session. Never silently retarget an open session. Close streams
   and release resources when the session ends.

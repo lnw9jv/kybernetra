@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
-use kybernetra::manifest::Manifest;
+use kybernetra::manifest::{DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Skipped, WatchUpdate};
 use kybernetra::topology::{
     Facts, Input, Issue, IssueKind, ObjectRef, PodFacts, Relation, Snapshot, TopologyError,
@@ -180,8 +180,17 @@ pub trait Backend: Send + Sync + 'static {
     /// `object` as YAML, after checking that it is still that object.
     fn manifest(&self, object: ObjectRef) -> BoxFuture<'static, Result<Manifest, TopologyError>>;
 
-    /// Open watches and logs plus pending `discover`, `topology`, `containers`
-    /// and `manifest` futures.
+    /// What the server would store if `draft`, an edit of `base`, were sent.
+    /// Nothing is stored.
+    fn dry_run(
+        &self,
+        object: ObjectRef,
+        base: Manifest,
+        draft: String,
+    ) -> BoxFuture<'static, Result<Review, DraftError>>;
+
+    /// Open watches and logs plus pending `discover`, `topology`, `containers`,
+    /// `manifest` and `dry_run` futures.
     fn active_requests(&self) -> usize;
 }
 

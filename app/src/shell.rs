@@ -9,9 +9,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseDownEvent, ParentElement as _, Pixels,
-    Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription,
-    Task, UniformListScrollHandle, Window, actions, div, point, prelude::FluentBuilder as _, px,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyUpEvent, ModifiersChangedEvent,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollHandle,
+    ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, actions, div, point, prelude::FluentBuilder as _, px,
     uniform_list,
 };
 use kybernetra::catalog::{Resource, display_label, display_labels, suggestion_labels};
@@ -27,7 +28,7 @@ use kybernetra_cluster::{Backend, Connector, ContextEntry, ContextId, Discovery,
 
 use crate::logs::{LogPane, LogSummary, Reading, end_text};
 use crate::topology::{self as view, Item, SNAPSHOT_NOTE};
-use crate::yaml::{YamlPane, YamlSummary};
+use crate::yaml::{Leave, Stage, YamlPane, YamlSummary};
 
 actions!(
     kybernetra,
@@ -64,7 +65,11 @@ actions!(
         OpenYaml,
         YamlClose,
         YamlReload,
-        YamlReveal
+        YamlReveal,
+        YamlEdit,
+        YamlReview,
+        YamlBack,
+        YamlContinue
     ]
 );
 
@@ -112,7 +117,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", YamlClose, Some("Yaml")),
         KeyBinding::new("r", YamlReload, Some("Yaml")),
         KeyBinding::new("v", YamlReveal, Some("Yaml")),
+        KeyBinding::new("e", YamlEdit, Some("Yaml")),
+        // A draft is typed into, so no letters here. The second is as deep as
+        // the editor's own Cmd-Enter.
+        KeyBinding::new("cmd-enter", YamlReview, Some("YamlDraft")),
+        KeyBinding::new("cmd-enter", YamlReview, Some("YamlDraft > Input")),
+        KeyBinding::new("escape", YamlBack, Some("YamlDraft")),
+        KeyBinding::new("escape", YamlBack, Some("YamlReview")),
+        KeyBinding::new("n", YamlContinue, Some("YamlReview")),
         // In the editor's search field these are letters.
+        KeyBinding::new("e", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
         KeyBinding::new("r", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
         KeyBinding::new("v", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
     ]);
@@ -348,6 +362,33 @@ impl Shell {
             Theme::sync_system_appearance(Some(window), cx)
         })
         .detach();
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    let leave = shell.may_leave(Leave::Quit, cx);
+                    shell.let_go(|how| how == Leave::Quit); // a click holds nothing down
+                    leave
+                })
+                .unwrap_or(true)
+        });
+        // Before the app's own Quit, which this lets through. On the app, for
+        // an action on the window is skipped while the window is not active.
+        let (shell, handle) = (cx.weak_entity(), window.window_handle());
+        App::on_action(cx, move |_: &crate::Quit, cx| {
+            let ask = shell.update(cx, |shell, cx| shell.may_leave(Leave::Quit, cx));
+            if ask.unwrap_or(true) {
+                return cx.propagate();
+            }
+            cx.stop_propagation(); // not implied without an active window
+            // The warning must be seen. Later, for the window may be in use here.
+            cx.defer(move |cx| {
+                cx.activate(true);
+                handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .ok();
+            });
+        });
         Shell {
             session: Session::default(),
             highlight: (!contexts.is_empty()).then_some(0),
@@ -1380,11 +1421,90 @@ impl Shell {
     /// Gives the keys to a new editor, unless they went elsewhere meanwhile.
     fn focus_yaml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.yaml_focus.contains_focused(window, cx)
-            && let Some(editor) = self.yaml.as_ref().and_then(YamlPane::editor)
+            && let Some(pane) = &self.yaml
+            && pane.stage() != Stage::Review
+            && let Some(editor) = pane.editor()
         {
             editor.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether the YAML view lets go. If not, it now says why.
+    pub(crate) fn may_leave(&mut self, how: Leave, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        self.yaml
+            .as_mut()
+            .is_none_or(|pane| pane.may_leave(how, cx))
+    }
+
+    pub(crate) fn let_go(&mut self, of: impl Fn(Leave) -> bool) {
+        if let Some(pane) = &mut self.yaml {
+            pane.let_go(of);
+        }
+    }
+
+    pub(crate) fn draft_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(pane) = &mut self.yaml {
+            pane.draft_changed();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn yaml_edit(&mut self, _: &YamlEdit, window: &mut Window, cx: &mut Context<Self>) {
+        self.yaml_focus.focus(window, cx);
+        if let Some(pane) = &mut self.yaml {
+            pane.edit(cx);
+        }
+        self.focus_yaml(window, cx);
+    }
+
+    pub(crate) fn yaml_review(
+        &mut self,
+        _: &YamlReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(backend), Some(pane)) = (self.backend.clone(), self.yaml.as_mut()) else {
+            return;
+        };
+        let Some((base, draft)) = pane.ask(cx) else {
+            return;
+        };
+        // The editor is not drawn during a review.
+        self.yaml_focus.focus(window, cx);
+        let review = backend.dry_run(pane.object.clone(), base, draft);
+        pane.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = review.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(pane) = &mut this.yaml {
+                    pane.reviewed(result, cx);
+                }
+                this.focus_yaml(window, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn yaml_back(&mut self, _: &YamlBack, window: &mut Window, cx: &mut Context<Self>) {
+        self.yaml_focus.focus(window, cx);
+        if let Some(pane) = &mut self.yaml {
+            pane.back(window, cx);
+        }
+        self.focus_yaml(window, cx);
+    }
+
+    fn yaml_continue(&mut self, _: &YamlContinue, window: &mut Window, cx: &mut Context<Self>) {
+        self.continue_draft(window, cx);
+    }
+
+    pub(crate) fn continue_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.yaml_focus.focus(window, cx);
+        if let Some(pane) = &mut self.yaml {
+            pane.continue_draft();
+        }
+        self.focus_yaml(window, cx);
     }
 
     pub(crate) fn yaml_close(
@@ -1393,6 +1513,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.may_leave(Leave::Close, cx) {
+            return;
+        }
         let Some(pane) = self.yaml.take() else {
             return;
         };
@@ -1437,7 +1560,9 @@ impl Shell {
     }
 
     fn retry_action(&mut self, _: &Retry, window: &mut Window, cx: &mut Context<Self>) {
-        self.retry(window, cx);
+        if self.may_leave(Leave::Reconnect, cx) {
+            self.retry(window, cx);
+        }
     }
 
     fn switch_context_action(
@@ -1446,7 +1571,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.switch_context(window, cx);
+        if self.may_leave(Leave::SwitchContext, cx) {
+            self.switch_context(window, cx);
+        }
     }
 
     fn selector_up(&mut self, _: &SelectorUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -2143,11 +2270,19 @@ impl Render for Shell {
                 .on_action(cx.listener(Self::logs_right))
         } else if let Some(pane) = &self.yaml {
             pane.render(cx)
-                .key_context("Yaml")
+                .key_context(match pane.stage() {
+                    Stage::View => "Yaml",
+                    Stage::Edit => "YamlDraft",
+                    Stage::Review => "YamlReview",
+                })
                 .track_focus(&self.yaml_focus)
                 .on_action(cx.listener(Self::yaml_close))
                 .on_action(cx.listener(Self::yaml_reload))
                 .on_action(cx.listener(Self::yaml_reveal))
+                .on_action(cx.listener(Self::yaml_edit))
+                .on_action(cx.listener(Self::yaml_review))
+                .on_action(cx.listener(Self::yaml_back))
+                .on_action(cx.listener(Self::yaml_continue))
         } else {
             self.render_view(window, cx)
         };
@@ -2160,6 +2295,23 @@ impl Render for Shell {
             .size_full()
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
                 this.swallow_click = false; // each press starts clean
+            }))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "escape" {
+                    this.let_go(|how| how == Leave::Back);
+                }
+            }))
+            // macOS reports no key-up while Cmd is down.
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
+                if !event.modifiers.platform {
+                    this.let_go(|how| how != Leave::Back);
+                }
+            }))
+            // Nor is a click in the menu told, but the pointer passes on its way.
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                if !event.modifiers.platform {
+                    this.let_go(|how| how != Leave::Back);
+                }
             }))
             .bg(background)
             .text_color(foreground)

@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+use crate::session::Failure;
+use crate::topology::TopologyError;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub text: String,
@@ -17,5 +20,39 @@ impl fmt::Debug for Manifest {
             .field("bytes", &self.text.len())
             .field("masked", &self.masked.is_some())
             .finish()
+    }
+}
+
+/// What the server says it would store, and what the user should know first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Review {
+    pub after: Manifest,
+    pub notes: Vec<String>,
+}
+
+/// Why a draft was not reviewed. None of these holds a Secret's value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftError {
+    /// Refused here; nothing was sent.
+    Invalid {
+        line: Option<u64>,
+        reason: String,
+    },
+    /// Someone changed the object since the draft began. Its text now.
+    Changed(Manifest),
+    /// Refused by the server or an admission webhook.
+    Rejected(String),
+    Read(TopologyError),
+}
+
+impl From<TopologyError> for DraftError {
+    fn from(error: TopologyError) -> Self {
+        DraftError::Read(error)
+    }
+}
+
+impl From<Failure> for DraftError {
+    fn from(failure: Failure) -> Self {
+        DraftError::Read(failure.into())
     }
 }

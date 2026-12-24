@@ -157,12 +157,26 @@ its `status` and the metadata the server sets are left out.
 | --- | --- |
 | `y` | Open the YAML |
 | `r` | Read it again |
+| `e` | Start a draft |
 | `v` | Show or hide a Secret's values and annotations, which start hidden |
 | `Cmd-F` | Search in the text |
 | `Esc` | Close the search, then the view |
 
 Reading an object needs `get` on its kind. A Secret's values are downloaded when
-its YAML is opened, shown as base64, and never logged. Editing is planned.
+its YAML is opened, shown as base64, and never logged.
+
+### Try out a change
+
+In a draft, `Cmd-Enter` sends a server-side dry run and shows how the object
+would differ, defaults and webhook changes included. **Nothing is saved: applying
+a change is not built yet.** `Esc` goes back one step. Leaving a changed draft
+warns first; the same key again discards it, once released. Drafts are never
+written to disk. Quitting from the Dock, logging out and shutting down do not
+warn yet, and lose the draft.
+
+If someone changed the object meanwhile, you see what they did, and `n` goes on
+with your draft. It is not merged, so the next review shows whether it would undo
+their change. A dry run needs `update` on the kind, the same as a real change.
 
 ## Technical direction
 
