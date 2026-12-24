@@ -9,8 +9,10 @@ requiring a hosted backend or an in-cluster agent.
 
 ## Run the read-only macOS prototype
 
-Install full Xcode, select its developer directory and install Rust with
-rustup. From the repository root, start the offline demo with:
+Tested on macOS 27.3.1 (Apple silicon) with Xcode 27.3. Install full Xcode,
+select its developer directory and install Rust with rustup, which picks the
+version in `rust-toolchain.toml`. There is no packaged app yet. From the
+repository root, start the offline demo with:
 
 ```sh
 env -u KUBECONFIG cargo run --locked -p kybernetra-app
@@ -31,6 +33,46 @@ the details panel; only the side that has the keys shows an accented
 highlight. Cmd-Q quits. Lists update as resources change. If a
 disconnect is detected, the last known rows stay visible while the app
 reconnects.
+
+### Permissions it needs
+
+Kybernetra only reads. This Role covers the whole path from a Deployment to its
+container logs in one namespace:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kybernetra-viewer
+  namespace: payments
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, configmaps]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+```
+
+Bind it to your user or group with a RoleBinding. Any other kind you want to
+list needs `list` and `watch`, through a ClusterRole if it is cluster-scoped.
+Finding out which kinds exist uses API discovery, which Kubernetes allows every
+signed-in user by default. A kind you may not read says "Access denied"; the
+rest keeps working.
+
+Tables ask for names and metadata only, so listing Secrets does not download
+their values.
+
+### Known limits
+
+- One namespace at a time: the context's own, or `default`.
+- Relationships are read for Deployments, ReplicaSets and Pods. They are a
+  snapshot; press `r` to read them again.
+- Credential plugins that need a terminal or a prompt are not supported. Cloud
+  provider plugins and clusters with several nodes have not been tried yet.
 
 ## Switch resource kinds with `:`
 
@@ -98,7 +140,8 @@ with the last 1,000 lines and keeps at most 10,000 lines or 8 MiB; a line over
 reconnects by itself: when a stream ends, the view says why. If a Pod has been
 recreated under the same name, its log is not shown under the old one.
 
-Reading logs needs `get` on `pods` and on `pods/log` in the namespace.
+A node keeps few old runs. While a crashed container waits to restart, its error
+is in the current log, and `p` may say that the previous run is no longer kept.
 
 Not yet supported: several logs at once, search, saving, timestamps, and
 selecting text to copy. A network that dies silently while a log is followed
