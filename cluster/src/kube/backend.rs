@@ -19,7 +19,7 @@ use futures::{FutureExt, StreamExt};
 use k8s_openapi::jiff::Timestamp;
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
-use kybernetra::manifest::{DraftError, Manifest, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{Kind, ObjectRef, Snapshot, TopologyError};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -310,12 +310,40 @@ impl Backend for KubeBackend {
             let _active = active;
             super::manifest::dry_run(&client, &object, &base, &draft)
                 .await
-                .map_err(|error| match error {
-                    DraftError::Read(error) => expired_error(error, expires).into(),
-                    other => other,
-                })
+                .map_err(|error| expired_draft(error, expires))
         });
         async move { task.await.map_err(DraftError::from)? }.boxed()
+    }
+
+    fn apply(
+        &self,
+        object: ObjectRef,
+        base: Manifest,
+        draft: String,
+    ) -> BoxFuture<'static, Result<Manifest, ApplyError>> {
+        let client = self.client.clone();
+        let expires = *client.valid_until();
+        let active = Active::new(&self.active);
+        let task = AbortOnDrop::spawn(&self.runtime, async move {
+            let _active = active;
+            super::manifest::apply(&client, &object, &base, &draft)
+                .await
+                .map_err(|error| match error {
+                    ApplyError::Draft(error) => expired_draft(error, expires).into(),
+                    ApplyError::Lost { why, now } => ApplyError::Lost {
+                        why: expired_draft(why, expires),
+                        now,
+                    },
+                })
+        });
+        async move {
+            // The task itself broke off, wherever it was.
+            task.await.map_err(|failure| ApplyError::Lost {
+                why: failure.into(),
+                now: None,
+            })?
+        }
+        .boxed()
     }
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {
@@ -349,6 +377,14 @@ fn unless_expired(failure: Failure, expires: Option<Timestamp>) -> Failure {
         Failure::Disconnected(_) if expires.is_some_and(|at| at <= Timestamp::now()) => {
             Failure::Unauthorized(EXPIRED_TEXT.into())
         }
+        other => other,
+    }
+}
+
+/// [`expired_error`] for a draft.
+fn expired_draft(error: DraftError, expires: Option<Timestamp>) -> DraftError {
+    match error {
+        DraftError::Read(error) => expired_error(error, expires).into(),
         other => other,
     }
 }

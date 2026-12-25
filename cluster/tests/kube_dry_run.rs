@@ -3,11 +3,12 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use http_body_util::BodyExt as _;
+use kube::Client;
 use kybernetra::catalog::Resource;
-use kybernetra::manifest::{DraftError, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::Failure;
 use kybernetra::topology::{ObjectRef, TopologyError};
-use kybernetra_cluster::kube::{dry_run, manifest};
+use kybernetra_cluster::kube::{apply, dry_run, manifest};
 use serde_json::{Value, json};
 use support::{client_and_handle, json_response, status};
 
@@ -40,19 +41,20 @@ struct Put {
     body: Value,
 }
 
+/// An answer that never comes: the connection breaks.
+const LOST: u16 = 0;
+/// An answer that takes longer than anyone waits.
+const SILENT: u16 = 1;
+
 /// Reads `gets` in turn, the last one again and again, and answers each PUT
 /// with the next of `puts`, or by echoing its body.
-async fn run(
-    object: ObjectRef,
-    gets: Vec<Value>,
-    puts: Vec<(u16, Value)>,
-    draft: impl Fn(&str) -> String,
-) -> (Result<Review, DraftError>, Vec<Put>) {
+fn serve(gets: Vec<Value>, puts: Vec<(u16, Value)>) -> (Client, Arc<Mutex<Vec<Put>>>) {
     let (client, mut handle) = client_and_handle();
     let sent: Arc<Mutex<Vec<Put>>> = Arc::default();
     let record = sent.clone();
     tokio::spawn(async move {
         let (mut reads, mut puts) = (0, puts.into_iter());
+        let mut unanswered = vec![];
         while let Some((request, send)) = handle.next_request().await {
             if request.method() == "GET" {
                 send.send_response(json_response(200, &gets[reads.min(gets.len() - 1)]));
@@ -65,11 +67,41 @@ async fn run(
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             let (code, answer) = puts.next().unwrap_or((200, body.clone()));
             record.lock().unwrap().push(Put { uri, body });
-            send.send_response(json_response(code, &answer));
+            match code {
+                LOST => drop(send),
+                SILENT => unanswered.push(send),
+                code => send.send_response(json_response(code, &answer)),
+            }
         }
     });
+    (client, sent)
+}
+
+/// A dry run of `draft`.
+async fn run(
+    object: ObjectRef,
+    gets: Vec<Value>,
+    puts: Vec<(u16, Value)>,
+    draft: impl Fn(&str) -> String,
+) -> (Result<Review, DraftError>, Vec<Put>) {
+    let (client, sent) = serve(gets, puts);
     let base = manifest(&client, &object).await.unwrap();
     let result = dry_run(&client, &object, &base, &draft(&base.text)).await;
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+    assert!(sent.iter().all(|put| put.uri.contains("dryRun=All")));
+    (result, sent)
+}
+
+/// `draft` applied.
+async fn run_apply(
+    object: ObjectRef,
+    gets: Vec<Value>,
+    puts: Vec<(u16, Value)>,
+    draft: impl Fn(&str) -> String,
+) -> (Result<Manifest, ApplyError>, Vec<Put>) {
+    let (client, sent) = serve(gets, puts);
+    let base = manifest(&client, &object).await.unwrap();
+    let result = apply(&client, &object, &base, &draft(&base.text)).await;
     let sent = std::mem::take(&mut *sent.lock().unwrap());
     (result, sent)
 }
@@ -256,7 +288,9 @@ async fn a_conflict_over_the_status_alone_is_sent_again() {
 
 #[tokio::test]
 async fn an_object_that_never_rests_is_given_up_on() {
-    let gets = vec![live("1", json!({"a": "one"}))];
+    let gets = (1..10)
+        .map(|version| live(&version.to_string(), json!({"a": "one"})))
+        .collect();
     let puts = (0..10).map(|_| conflict()).collect();
     let (result, puts) = run(config_map(), gets, puts, to_two).await;
     assert!(matches!(
@@ -264,6 +298,76 @@ async fn an_object_that_never_rests_is_given_up_on() {
         Err(DraftError::Read(TopologyError::Failure(_)))
     ));
     assert_eq!(puts.len(), 4);
+}
+
+/// The last conflict is looked into like the others, but not followed by a write.
+#[tokio::test]
+async fn the_last_conflict_is_explained_too() {
+    let one = |version: &str| live(version, json!({"a": "one"}));
+    let theirs = live("6", json!({"a": "theirs"}));
+    for (last, changed) in [(theirs, true), (one("5"), false)] {
+        // The first is the base, the next four are sent against.
+        let gets = || {
+            vec![
+                one("1"),
+                one("2"),
+                one("3"),
+                one("4"),
+                one("5"),
+                last.clone(),
+            ]
+        };
+        let puts = || (0..10).map(|_| conflict()).collect();
+        let check = |error: DraftError, sent: usize| {
+            assert_eq!(sent, 4);
+            match error {
+                DraftError::Changed(now) => assert!(changed && now.text.contains("a: theirs")),
+                error => assert_eq!(
+                    (error, changed),
+                    (DraftError::Rejected("SENTINEL".into()), false)
+                ),
+            }
+        };
+        let (result, sent) = run(config_map(), gets(), puts(), to_two).await;
+        check(result.unwrap_err(), sent.len());
+        let (result, sent) = run_apply(config_map(), gets(), puts(), to_two).await;
+        let Err(ApplyError::Draft(error)) = result else {
+            panic!("{result:?}");
+        };
+        check(error, sent.len());
+    }
+}
+
+/// Then it was not refused for its version, and the same would be refused again.
+#[tokio::test]
+async fn a_conflict_with_the_version_unmoved_is_a_refusal() {
+    let gets = || vec![live("7", json!({"a": "one"}))];
+    let expected = DraftError::Rejected("SENTINEL".into());
+    let (result, puts) = run(config_map(), gets(), vec![conflict()], to_two).await;
+    assert_eq!((result, puts.len()), (Err(expected.clone()), 1));
+    let (result, puts) = run_apply(config_map(), gets(), vec![conflict()], to_two).await;
+    assert_eq!((result, puts.len()), (Err(ApplyError::Draft(expected)), 1));
+
+    // Refused for its version first, then for something else.
+    let moved = vec![
+        live("1", json!({"a": "one"})),
+        live("2", json!({"a": "one"})),
+        live("3", json!({"a": "one"})),
+    ];
+    let twice = vec![conflict(), conflict()];
+    let (result, puts) = run_apply(config_map(), moved, twice, to_two).await;
+    assert!(
+        matches!(result, Err(ApplyError::Draft(DraftError::Rejected(_)))),
+        "{result:?}"
+    );
+    assert_eq!(puts.len(), 2);
+
+    // A Secret's refusal is not quoted.
+    let edit = |text: &str| text.replace("Mg==", "Mw==");
+    let secret_ref = object("Secret", "secrets");
+    let (result, puts) = run_apply(secret_ref, vec![secret()], vec![conflict()], edit).await;
+    let hidden = DraftError::Rejected("HTTP 409".into());
+    assert_eq!((result, puts.len()), (Err(ApplyError::Draft(hidden)), 1));
 }
 
 #[tokio::test]
@@ -505,5 +609,189 @@ async fn a_secret_value_that_is_not_base64_is_refused_here() {
         )
         .await;
         assert!(result.is_ok(), "{value}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_apply_writes_once_and_returns_what_was_stored() {
+    let gets = vec![live("7", json!({"a": "one", "b": "yes"}))];
+    let mut stored = live("8", json!({"a": "two", "b": "yes"}));
+    stored["metadata"]["labels"] = json!({"by": "webhook"});
+    let (result, puts) = run_apply(config_map(), gets, vec![(200, stored)], to_two).await;
+    let now = result.unwrap();
+    assert!(now.text.contains("a: two") && now.text.contains("by: webhook"));
+    assert_eq!(puts.len(), 1);
+    assert!(!puts[0].uri.contains("dryRun"), "{}", puts[0].uri);
+    for part in ["fieldValidation=Strict", "fieldManager=kybernetra"] {
+        assert!(puts[0].uri.contains(part), "{}", puts[0].uri);
+    }
+    // The version and UID that were read: the server refuses any other.
+    assert_eq!(puts[0].body, live("7", json!({"a": "two", "b": "yes"})));
+}
+
+#[tokio::test]
+async fn an_apply_goes_on_only_when_the_status_alone_moved() {
+    let one = || json!({"a": "one"});
+    let gets = vec![live("1", one()), live("2", one()), live("3", one())];
+    let (result, puts) = run_apply(config_map(), gets, vec![conflict()], to_two).await;
+    assert!(result.unwrap().text.contains("a: two"));
+    let versions: Vec<_> = puts
+        .iter()
+        .map(|put| put.body["metadata"]["resourceVersion"].clone())
+        .collect();
+    assert_eq!(versions, ["2", "3"]);
+
+    let theirs = || live("3", json!({"a": "theirs"}));
+    // Changed between the review and the apply, and between its read and write.
+    for (gets, sent) in [
+        (vec![live("1", one()), theirs()], 0),
+        (vec![live("1", one()), live("2", one()), theirs()], 1),
+    ] {
+        let (result, puts) = run_apply(config_map(), gets, vec![conflict()], to_two).await;
+        let Err(ApplyError::Draft(DraftError::Changed(now))) = result else {
+            panic!("{result:?}");
+        };
+        assert!(now.text.contains("a: theirs"));
+        assert_eq!(puts.len(), sent);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_apply_is_not_sent_again() {
+    for code in [400, 401, 403, 404, 405, 422, 429] {
+        let refusal = (code, status("", code, "Refused", "no").body);
+        let gets = vec![live("1", json!({"a": "one"}))];
+        let (result, puts) = run_apply(config_map(), gets, vec![refusal], to_two).await;
+        assert!(
+            matches!(result, Err(ApplyError::Draft(_))),
+            "{code}: {result:?}"
+        );
+        assert_eq!(puts.len(), 1, "{code}");
+    }
+    let gets = vec![live("1", json!({"a": "one"}))];
+    let broken = |text: &str| text.replace("a: one", "a: [");
+    let (result, puts) = run_apply(config_map(), gets, vec![], broken).await;
+    assert!(matches!(
+        result,
+        Err(ApplyError::Draft(DraftError::Invalid { .. }))
+    ));
+    assert!(puts.is_empty());
+}
+
+/// None of these answers says whether the change was stored. It is never sent
+/// again; the object is read instead.
+#[tokio::test(start_paused = true)]
+async fn an_apply_without_a_clear_answer_reads_the_object_again() {
+    let one = || json!({"a": "one"});
+    let gone = json!("not an object");
+    for (code, body) in [
+        (LOST, Value::Null),
+        (SILENT, Value::Null),
+        (200, gone),
+        (408, status("", 408, "Timeout", "m").body),
+        (500, status("", 500, "InternalError", "m").body),
+        (503, status("", 503, "ServiceUnavailable", "m").body),
+        (504, status("", 504, "Timeout", "m").body),
+    ] {
+        for stored in ["one", "two"] {
+            let after = live("3", json!({"a": stored}));
+            let gets = vec![live("1", one()), live("2", one()), after];
+            let answer = vec![(code, body.clone())];
+            let (result, puts) = run_apply(config_map(), gets, answer, to_two).await;
+            let Err(ApplyError::Lost { now: Some(now), .. }) = result else {
+                panic!("{code}: {result:?}");
+            };
+            assert!(now.text.contains(&format!("a: {stored}")), "{code}");
+            assert_eq!(puts.len(), 1, "{code}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_apply_of_a_secret_quotes_nothing() {
+    let answer = (
+        500,
+        status("", 500, "aHVu", "aHVudGVyMg== aHVudGVyMw==").body,
+    );
+    let edit = |text: &str| text.replace("Mg==", "Mw==");
+    let secret_ref = object("Secret", "secrets");
+    let (result, _) = run_apply(secret_ref, vec![secret()], vec![answer], edit).await;
+    let text = format!("{result:?}");
+    assert!(text.contains("Lost") && !text.contains("aHVu"), "{text}");
+}
+
+#[tokio::test]
+async fn a_cluster_scoped_object_is_applied_without_a_namespace() {
+    let mut scope = object("Namespace", "namespaces");
+    scope.resource.namespaced = false;
+    scope.namespace = String::new();
+    let mut found = live("1", json!({"a": "one"}));
+    found["kind"] = json!("Namespace");
+    found["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("namespace");
+    let (result, puts) = run_apply(scope, vec![found], vec![], to_two).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(puts[0].uri.starts_with("/api/v1/namespaces/one?"));
+}
+
+/// Without a version the server could not refuse to write over a newer object.
+#[tokio::test]
+async fn an_object_without_a_version_is_not_written() {
+    for version in [None, Some(json!("")), Some(Value::Null)] {
+        let mut found = live("7", json!({"a": "one"}));
+        let metadata = found["metadata"].as_object_mut().unwrap();
+        match &version {
+            Some(version) => metadata.insert("resourceVersion".into(), version.clone()),
+            None => metadata.remove("resourceVersion"),
+        };
+        let (result, puts) = run(config_map(), vec![found.clone()], vec![], to_two).await;
+        assert!(
+            matches!(result, Err(DraftError::Read(_))),
+            "{version:?}: {result:?}"
+        );
+        assert!(puts.is_empty(), "{version:?}");
+        let (result, puts) = run_apply(config_map(), vec![found], vec![], to_two).await;
+        assert!(
+            matches!(result, Err(ApplyError::Draft(DraftError::Read(_)))),
+            "{version:?}: {result:?}"
+        );
+        assert!(puts.is_empty(), "{version:?}");
+    }
+}
+
+/// A proxy may answer 200 with anything. That is no review to approve, and no
+/// proof that a change was stored.
+#[tokio::test]
+async fn an_answer_that_is_not_this_object_is_not_believed() {
+    let one = || live("7", json!({"a": "one"}));
+    let other = |field: &str, value: &str| {
+        let mut object = live("8", json!({"a": "two"}));
+        *object.pointer_mut(field).unwrap() = json!(value);
+        object
+    };
+    for answer in [
+        Value::Null,
+        json!({}),
+        json!({"metadata": {"uid": "u1"}}),
+        other("/metadata/uid", "u2"),
+        other("/metadata/name", "other"),
+        other("/metadata/namespace", "other"),
+        other("/kind", "Status"),
+        other("/apiVersion", "v2"),
+    ] {
+        let puts = || vec![(200, answer.clone())];
+        let (result, _) = run(config_map(), vec![one()], puts(), to_two).await;
+        assert!(
+            matches!(result, Err(DraftError::Read(_))),
+            "{answer}: {result:?}"
+        );
+        let (result, sent) = run_apply(config_map(), vec![one()], puts(), to_two).await;
+        assert!(
+            matches!(result, Err(ApplyError::Lost { now: Some(_), .. })),
+            "{answer}: {result:?}"
+        );
+        assert_eq!(sent.len(), 1, "{answer}");
     }
 }

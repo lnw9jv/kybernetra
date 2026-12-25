@@ -1,21 +1,21 @@
 //! One object of any kind: read whole for the YAML view, and an edit of it
-//! tried out. Nothing here can change an object; every PUT is a dry run.
+//! tried out or applied. [`apply`] is all in this app that changes a cluster.
 
 use ::kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, PostParams, Request};
 use ::kube::core::Status;
 use ::kube::{Client, Error};
 use k8s_openapi::serde_json::{self, Value};
 use kybernetra::logs::clean;
-use kybernetra::manifest::{DraftError, Manifest, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::Failure;
 use kybernetra::topology::{ObjectRef, TopologyError};
 use tokio::time::Instant;
 
 use super::discovery::retried;
-use super::{READ_DEADLINE, classify};
+use super::{READ_DEADLINE, classify, is_auth_failure};
 use crate::manifest::{FIELD_MANAGER, check, is_secret, notes, render, whole};
 
-/// How often a dry run is sent again when only the object's status moved.
+/// How often an edit is sent again when only the object's status moved.
 const CONFLICT_RETRIES: usize = 3;
 /// The most of the server's own words that is shown.
 const MAX_REASON_BYTES: usize = 2048;
@@ -58,58 +58,151 @@ pub async fn dry_run(
     base: &Manifest,
     draft: &str,
 ) -> Result<Review, DraftError> {
+    match send(client, object, base, draft, true).await {
+        Ok((after, live)) => Ok(Review {
+            after: render(after)?,
+            notes: notes(&live),
+        }),
+        Err(ApplyError::Draft(error) | ApplyError::Lost { why: error, .. }) => Err(error),
+    }
+}
+
+/// Stores `draft`, an edit of `base`, and returns the object as stored.
+pub async fn apply(
+    client: &Client,
+    object: &ObjectRef,
+    base: &Manifest,
+    draft: &str,
+) -> Result<Manifest, ApplyError> {
+    let (after, _) = send(client, object, base, draft, false).await?;
+    render(after).map_err(|failure| ApplyError::Lost {
+        why: failure.into(),
+        now: None,
+    })
+}
+
+/// Sends `draft` while the object still reads as `base`. Returns the server's
+/// answer, and the object it was sent against.
+async fn send(
+    client: &Client,
+    object: &ObjectRef,
+    base: &Manifest,
+    draft: &str,
+    dry_run: bool,
+) -> Result<(Value, Value), ApplyError> {
     let draft = check(&base.text, draft)?;
     let (api, place) = api(client, object);
-    for _ in 0..=CONFLICT_RETRIES {
+    let mut conflict: Option<(Value, Box<Status>)> = None;
+    for sent in 0.. {
         let live = read(client, object).await?;
         // A status or version that moved is no news to the user; the text is.
         let now = render(live.clone())?;
         if now.text != base.text {
-            return Err(DraftError::Changed(now));
+            return Err(DraftError::Changed(now).into());
+        }
+        // The version did not move, so it was refused for something else.
+        if let Some((version, status)) = conflict.take()
+            && version == live["metadata"]["resourceVersion"]
+        {
+            return Err(refused(status, &live, &draft, &place).into());
+        }
+        if sent > CONFLICT_RETRIES {
+            break; // only after that read, which may tell why
+        }
+        // Sent without one, a write would go over whatever is there by then.
+        if live["metadata"]["resourceVersion"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
+            let text = "the server gave no version of this object, so an edit is not safe";
+            return Err(Failure::Unavailable(text.into()).into());
         }
         let body = serde_json::to_vec(&whole(draft.clone(), &live))
             .map_err(|_| Failure::Unavailable("this draft could not be sent".into()))?;
-        let request = || put_dry_run(client, &api, &object.name, body.clone());
-        let after = match retried(Instant::now() + READ_DEADLINE, request).await {
-            Some(Ok(after)) => after,
-            Some(Err(Error::Api(mut status))) => match status.code {
-                409 => continue,
-                404 => return Err(TopologyError::Missing.into()),
-                405 => {
-                    let text = "this kind cannot be changed one object at a time";
-                    return Err(Failure::Unavailable(text.into()).into());
-                }
-                400 | 402 | 403 | 406..=428 | 430..=500 => {
-                    let reason = refusal(&status, &live, &draft, &place);
-                    return Err(DraftError::Rejected(reason));
-                }
-                _ => {
-                    if is_secret(&live) {
-                        status.reason.clear();
-                    }
-                    return Err(classify(&Error::Api(status), "").into());
-                }
-            },
-            Some(Err(err)) => return Err(classify(&err, &format!("update {place}")).into()),
-            None => return Err(Failure::Disconnected("request timed out".into()).into()),
+        let request = || put(client, &api, &object.name, body.clone(), dry_run);
+        let deadline = Instant::now() + READ_DEADLINE;
+        let answer = if dry_run {
+            retried(deadline, request).await
+        } else {
+            // Once: a write whose answer was bad may have been stored.
+            tokio::time::timeout_at(deadline, request()).await.ok()
         };
-        return Ok(Review {
-            after: render(after)?,
-            notes: notes(&live),
+        let lost = !dry_run && is_unclear(&answer);
+        let why = match answer {
+            Some(Ok(after)) if is_same(&after, &live) => return Ok((after, live)),
+            Some(Ok(_)) => Failure::Unavailable("the answer was not this object".into()).into(),
+            // Not stored. Whether for its version, the next read tells.
+            Some(Err(Error::Api(status))) if status.code == 409 => {
+                conflict = Some((live["metadata"]["resourceVersion"].clone(), status));
+                continue;
+            }
+            Some(Err(Error::Api(status))) => refused(status, &live, &draft, &place),
+            Some(Err(err)) => classify(&err, &format!("update {place}")).into(),
+            None => Failure::Disconnected("request timed out".into()).into(),
+        };
+        return Err(if lost {
+            let now = manifest(client, object).await.ok();
+            ApplyError::Lost { why, now }
+        } else {
+            why.into()
         });
     }
     let text = "the object keeps changing on the server; try again";
     Err(Failure::Unavailable(text.into()).into())
 }
 
-async fn put_dry_run(
+/// Whether an answer is the object that was sent.
+fn is_same(answer: &Value, sent: &Value) -> bool {
+    [
+        "/apiVersion",
+        "/kind",
+        "/metadata/name",
+        "/metadata/namespace",
+        "/metadata/uid",
+    ]
+    .iter()
+    .all(|field| answer.pointer(field) == sent.pointer(field))
+}
+
+/// Whether a write that did not return the object may have been stored.
+fn is_unclear(answer: &Option<Result<Value, Error>>) -> bool {
+    match answer {
+        Some(Ok(_)) => true,
+        Some(Err(Error::Api(status))) => !(400..500).contains(&status.code) || status.code == 408,
+        // Without credentials nothing was sent.
+        Some(Err(err)) => !is_auth_failure(err),
+        None => true,
+    }
+}
+
+fn refused(mut status: Box<Status>, live: &Value, draft: &Value, place: &str) -> DraftError {
+    match status.code {
+        404 => TopologyError::Missing.into(),
+        405 => {
+            let text = "this kind cannot be changed one object at a time";
+            Failure::Unavailable(text.into()).into()
+        }
+        400 | 402 | 403 | 406..=428 | 430..=500 => {
+            DraftError::Rejected(refusal(&status, live, draft, place))
+        }
+        _ => {
+            if is_secret(live) {
+                status.reason.clear();
+            }
+            classify(&Error::Api(status), "").into()
+        }
+    }
+}
+
+async fn put(
     client: &Client,
     api: &Api<DynamicObject>,
     name: &str,
     body: Vec<u8>,
+    dry_run: bool,
 ) -> Result<Value, Error> {
     let params = PostParams {
-        dry_run: true,
+        dry_run,
         field_manager: Some(FIELD_MANAGER.into()),
     };
     let mut request = Request::new(api.resource_url())

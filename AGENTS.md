@@ -67,11 +67,14 @@ Treat command mode and live completion as one feature.
   Letter keys must stay text in a draft and in the editor's search field. Never
   put a Secret's text in Debug output or an error. In a draft, `cmd-enter`
   reviews it with a server-side dry run, Escape goes back a step, and leaving a
-  changed draft takes the same key twice, released in between. Applying is not built yet, and every
-  PUT must stay a dry run until it is. For it: keep the original object and the
-  draft separate, show the target context, namespace, kind, and name for
-  confirmation, surface conflicts and preserve the draft. Never force ownership
-  silently.
+  changed draft takes the same key twice, released in between. In a review that
+  shows a change, `cmd-enter`, pressed anew, or the button applies it. Keep it so:
+  only an approved draft of that object in that context is written, by
+  `kube::manifest::apply` alone, with the `uid` and `resourceVersion` just read.
+  An apply is sent once; only after a 409, with a new version and the same text
+  on the object, is it sent again. An unclear answer is never taken for success
+  or failure: read the object. Surface conflicts, preserve the draft, and never
+  force ownership.
 - **Terminal and logs** — Identify the cluster, namespace, Pod, and container
   for each session. Never silently retarget an open session. Close streams
   and release resources when the session ends.

@@ -13,7 +13,7 @@ use futures::{FutureExt, StreamExt};
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
-use kybernetra::manifest::{DraftError, Manifest, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
 use std::collections::BTreeMap;
 
@@ -65,7 +65,9 @@ struct State {
     manifest_hold: Option<oneshot::Receiver<()>>,
     manifest_reads: usize,
     dry_runs: usize,
-    dry_run_failure: Option<DraftError>,
+    dry_run_answer: Option<Result<Review, DraftError>>,
+    applies: usize,
+    apply_answer: Option<Result<Manifest, ApplyError>>,
     logs: HashMap<LogKey, Vec<String>>,
     previous_logs: HashMap<LogKey, Vec<String>>,
     log_streams: Vec<(LogKey, mpsc::UnboundedSender<LogEvent>)>,
@@ -259,8 +261,8 @@ impl MockCluster {
         self.state().manifest_failure = Some(error);
     }
 
-    /// The next read of an object's YAML, or dry run, answers once the gate is
-    /// released or dropped.
+    /// The next read of an object's YAML, dry run or apply answers once the gate
+    /// is released or dropped.
     pub fn hold_manifest(&self) -> Gate {
         let (tx, rx) = oneshot::channel();
         self.state().manifest_hold = Some(rx);
@@ -271,9 +273,18 @@ impl MockCluster {
         self.state().dry_runs
     }
 
-    /// The next dry run fails with `error`.
-    pub fn fail_next_dry_run(&self, error: DraftError) {
-        self.state().dry_run_failure = Some(error);
+    /// The next dry run ends in `result`.
+    pub fn answer_next_dry_run(&self, result: Result<Review, DraftError>) {
+        self.state().dry_run_answer = Some(result);
+    }
+
+    pub fn applies(&self) -> usize {
+        self.state().applies
+    }
+
+    /// The next apply stores nothing and ends in `result`.
+    pub fn answer_next_apply(&self, result: Result<Manifest, ApplyError>) {
+        self.state().apply_answer = Some(result);
     }
 
     pub fn manifest_reads(&self) -> usize {
@@ -383,22 +394,20 @@ fn list(state: &mut State, catalog: &[Resource], kind: Kind) -> Result<Vec<Facts
     Ok(facts)
 }
 
-fn review(
+/// The object `draft` would become, and the one it is now.
+fn edited(
     state: &State,
     object: &ObjectRef,
     base: &Manifest,
     draft: &str,
-) -> Result<Review, DraftError> {
+) -> Result<(Value, Value), DraftError> {
     let draft = check(&base.text, draft)?;
     let live = live(state, object)?;
     let now = render(live.clone())?;
     if now.text != base.text {
         return Err(DraftError::Changed(now));
     }
-    Ok(Review {
-        after: render(whole(draft, &live))?,
-        notes: notes(&live),
-    })
+    Ok((whole(draft, &live), live))
 }
 
 /// The object as the API would return it, after the same identity check the kube
@@ -655,11 +664,39 @@ impl Backend for MockCluster {
         draft: String,
     ) -> BoxFuture<'static, Result<Review, DraftError>> {
         let mut state = self.state();
-        let result = match state.dry_run_failure.take() {
-            Some(error) => Err(error),
-            None => review(&state, &object, &base, &draft),
+        let result = match state.dry_run_answer.take() {
+            Some(result) => result,
+            None => edited(&state, &object, &base, &draft).and_then(|(after, live)| {
+                Ok(Review {
+                    after: render(after)?,
+                    notes: notes(&live),
+                })
+            }),
         };
         state.dry_runs += 1;
+        self.answer(state, result)
+    }
+
+    fn apply(
+        &self,
+        object: ObjectRef,
+        base: Manifest,
+        draft: String,
+    ) -> BoxFuture<'static, Result<Manifest, ApplyError>> {
+        let mut state = self.state();
+        state.applies += 1;
+        let result = match state.apply_answer.take() {
+            Some(result) => result,
+            None => edited(&state, &object, &base, &draft)
+                .map_err(ApplyError::from)
+                .and_then(|(after, _)| {
+                    let key = key(&object.resource.group, &object.resource.plural);
+                    state
+                        .manifests
+                        .insert((key, object.name.clone()), after.clone());
+                    Ok(render(after)?)
+                }),
+        };
         self.answer(state, result)
     }
 

@@ -10,9 +10,9 @@ use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, KeyUpEvent, ModifiersChangedEvent,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollHandle,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Rems, Render, ScrollHandle,
     ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, actions, div, point, prelude::FluentBuilder as _, px,
+    UniformListScrollHandle, Window, actions, div, point, prelude::FluentBuilder as _, px, rems,
     uniform_list,
 };
 use kybernetra::catalog::{Resource, display_label, display_labels, suggestion_labels};
@@ -69,7 +69,8 @@ actions!(
         YamlEdit,
         YamlReview,
         YamlBack,
-        YamlContinue
+        YamlContinue,
+        YamlApply
     ]
 );
 
@@ -125,6 +126,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", YamlBack, Some("YamlDraft")),
         KeyBinding::new("escape", YamlBack, Some("YamlReview")),
         KeyBinding::new("n", YamlContinue, Some("YamlReview")),
+        KeyBinding::new("cmd-enter", YamlApply, Some("YamlReview")),
         // In the editor's search field these are letters.
         KeyBinding::new("e", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
         KeyBinding::new("r", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
@@ -187,6 +189,25 @@ pub(crate) fn outlined_button(
         .rounded_md()
         .hover(move |button| button.bg(hover))
         .child(label)
+}
+
+/// Text that names the target. Names have no limit, so it scrolls rather than
+/// push what is below it off the window.
+pub(crate) fn target_text(
+    id: &'static str,
+    max_height: Rems,
+    text: String,
+) -> gpui_kit::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .max_h(max_height)
+        .overflow_y_scroll()
+        .child(
+            div()
+                .debug_selector(move || format!("{id}-text"))
+                .child(text),
+        )
 }
 
 /// Says discovery left groups out, so a kind that is not listed is not taken
@@ -1444,6 +1465,12 @@ impl Shell {
         }
     }
 
+    pub(crate) fn cmd_up(&mut self) {
+        if let Some(pane) = &mut self.yaml {
+            pane.cmd_up();
+        }
+    }
+
     pub(crate) fn draft_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(pane) = &mut self.yaml {
             pane.draft_changed();
@@ -1479,6 +1506,33 @@ impl Shell {
             this.update_in(cx, |this, window, cx| {
                 if let Some(pane) = &mut this.yaml {
                     pane.reviewed(result, cx);
+                }
+                this.focus_yaml(window, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn yaml_apply(
+        &mut self,
+        _: &YamlApply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(backend), Some(pane)) = (self.backend.clone(), self.yaml.as_mut()) else {
+            return;
+        };
+        let Some((base, draft)) = pane.approve() else {
+            return;
+        };
+        self.yaml_focus.focus(window, cx);
+        let apply = backend.apply(pane.object.clone(), base, draft);
+        pane.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = apply.await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(pane) = &mut this.yaml {
+                    pane.applied(result, window, cx);
                 }
                 this.focus_yaml(window, cx);
             })
@@ -2283,6 +2337,7 @@ impl Render for Shell {
                 .on_action(cx.listener(Self::yaml_review))
                 .on_action(cx.listener(Self::yaml_back))
                 .on_action(cx.listener(Self::yaml_continue))
+                .on_action(cx.listener(Self::yaml_apply))
         } else {
             self.render_view(window, cx)
         };
@@ -2304,24 +2359,29 @@ impl Render for Shell {
             // macOS reports no key-up while Cmd is down.
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
                 if !event.modifiers.platform {
-                    this.let_go(|how| how != Leave::Back);
+                    this.cmd_up();
                 }
             }))
             // Nor is a click in the menu told, but the pointer passes on its way.
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
                 if !event.modifiers.platform {
-                    this.let_go(|how| how != Leave::Back);
+                    this.cmd_up();
                 }
             }))
             .bg(background)
             .text_color(foreground)
             .child(
                 div()
+                    .flex_none()
                     .px_3()
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(status_line(&self.session)),
+                    .child(target_text(
+                        "shell-target",
+                        rems(5.),
+                        status_line(&self.session),
+                    )),
             )
             .child(
                 // Text inputs must stay outside this context so `:` reaches them.

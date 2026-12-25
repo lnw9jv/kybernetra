@@ -41,6 +41,7 @@ fn main() -> std::io::Result<()> {
                     title: Some("Kybernetra".into()),
                     ..Default::default()
                 }),
+                window_min_size: Some(kybernetra_app::MIN_WINDOW),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

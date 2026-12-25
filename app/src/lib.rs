@@ -7,10 +7,17 @@ pub mod yaml;
 
 use std::sync::Arc;
 
-use gpui_kit::{App, KeyBinding, Menu, MenuItem};
+use gpui_kit::{App, KeyBinding, Menu, MenuItem, Pixels, Size, px};
 use kybernetra_cluster::kube::Io;
 
 gpui_kit::actions!(kybernetra, [Quit]);
+
+/// In a smaller window the longest names could push a difference out of sight,
+/// where it could be approved unseen.
+pub const MIN_WINDOW: Size<Pixels> = Size {
+    width: px(800.),
+    height: px(600.),
+};
 
 /// Call once at startup, before opening any window.
 pub fn init(cx: &mut App) {

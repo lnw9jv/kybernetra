@@ -45,6 +45,25 @@ pub enum DraftError {
     Read(TopologyError),
 }
 
+/// Why an apply did not end with the object as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyError {
+    /// Nothing was written.
+    Draft(DraftError),
+    /// It was sent, and no answer said whether it was stored. `now` is the
+    /// object read afterwards.
+    Lost {
+        why: DraftError,
+        now: Option<Manifest>,
+    },
+}
+
+impl<E: Into<DraftError>> From<E> for ApplyError {
+    fn from(error: E) -> Self {
+        ApplyError::Draft(error.into())
+    }
+}
+
 impl From<TopologyError> for DraftError {
     fn from(error: TopologyError) -> Self {
         DraftError::Read(error)

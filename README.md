@@ -7,7 +7,7 @@ Deployment to its Pods, inspect container logs, and review configuration changes
 The app runs locally and talks directly to the Kubernetes API, without
 requiring a hosted backend or an in-cluster agent.
 
-## Run the read-only macOS prototype
+## Run the macOS prototype
 
 Tested on macOS 27.3.1 (Apple silicon) with Xcode 27.3. Install full Xcode,
 select its developer directory and install Rust with rustup, which picks the
@@ -36,7 +36,7 @@ reconnects.
 
 ### Permissions it needs
 
-Kybernetra only reads. This Role covers the whole path from a Deployment to its
+Browsing only reads. This Role covers the whole path from a Deployment to its
 container logs in one namespace:
 
 ```yaml
@@ -62,6 +62,21 @@ list needs `list` and `watch`, through a ClusterRole if it is cluster-scoped.
 Finding out which kinds exist uses API discovery, which Kubernetes allows every
 signed-in user by default. A kind you may not read says "Access denied"; the
 rest keeps working.
+
+Changing an object as YAML needs `get` and `update` on its kind. Grant it
+separately, and only where you mean to edit. For ConfigMaps:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kybernetra-editor
+  namespace: payments
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, update]
+```
 
 Tables ask for names and metadata only, so listing Secrets does not download
 their values.
@@ -106,7 +121,7 @@ You can also click a suggestion. Inside a terminal, YAML editor, or text field,
 
 ## Investigate a failing rollout
 
-Suppose a Pod starts crashing after a configuration change. The prototype supports the first two steps. Writes are planned.
+Suppose a Pod starts crashing after a configuration change. The prototype supports all three steps.
 
 1. **Trace the workload.** Follow ownership from the Deployment through its
    ReplicaSet to the Pod. In the staging demo, use Down and Enter to open
@@ -118,8 +133,8 @@ Suppose a Pod starts crashing after a configuration change. The prototype suppor
    previous run, which ends in the crash. A terminal is planned.
 3. **Review a fix.** Edit a YAML draft, compare it with the live object, and
    run a server-side dry run. Check the cluster, namespace, kind, and name
-   before confirming the apply. If a conflict occurs, the editor will keep
-   your draft for review.
+   before confirming the apply. If a conflict occurs, the editor keeps your
+   draft for review.
 
 ## Read container logs
 
@@ -165,18 +180,31 @@ its `status` and the metadata the server sets are left out.
 Reading an object needs `get` on its kind. A Secret's values are downloaded when
 its YAML is opened, shown as base64, and never logged.
 
-### Try out a change
+### Change an object
 
 In a draft, `Cmd-Enter` sends a server-side dry run and shows how the object
-would differ, defaults and webhook changes included. **Nothing is saved: applying
-a change is not built yet.** `Esc` goes back one step. Leaving a changed draft
+would differ, defaults and webhook changes included. Nothing is saved yet. The
+review names the target; `Cmd-Enter` again, after letting go of Cmd, or the Apply
+button **writes to the cluster**. You then see the object as stored. There is no
+undo. A Deployment replaces its Pods only when its `.spec.template` changes.
+Pods may need a restart to see a changed ConfigMap or Secret.
+
+`Esc` goes back one step. Leaving a changed draft
 warns first; the same key again discards it, once released. Drafts are never
 written to disk. Quitting from the Dock, logging out and shutting down do not
 warn yet, and lose the draft.
 
 If someone changed the object meanwhile, you see what they did, and `n` goes on
 with your draft. It is not merged, so the next review shows whether it would undo
-their change. A dry run needs `update` on the kind, the same as a real change.
+their change. That also holds between the review and the apply: nothing is written
+over a change you have not seen. A dry run needs `update` on the kind, the same as
+a real change.
+
+An apply is sent again by itself only when the server refused it because the
+object's version moved, and its text is still what you reviewed against: at most
+3 times. If the connection fails or the answer is unclear, the object is read
+again, and the view says whether your change is there. If Helm, a GitOps tool or
+a controller manages the object, the review warns that it may undo the edit.
 
 ## Technical direction
 

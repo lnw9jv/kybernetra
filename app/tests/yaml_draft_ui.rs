@@ -2,15 +2,17 @@ mod common;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::diff::DiffFile;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-use kybernetra::manifest::DraftError;
-use kybernetra::session::Failure;
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
+use kybernetra::session::{Failure, Row};
 use kybernetra::topology::TopologyError;
+use kybernetra_app::MIN_WINDOW;
 use kybernetra_app::shell::Shell;
 use kybernetra_app::yaml::{Stage, YamlSummary};
-use kybernetra_cluster::mock::MockCluster;
+use kybernetra_cluster::mock::{self, MockCluster};
 use serde_json::json;
 
 /// Presses and releases each key.
@@ -109,9 +111,9 @@ async fn cmd_enter_shows_what_the_server_would_store(cx: &mut TestAppContext) {
     assert!(diff.contains("-  a: one\n+  a: two\n"), "{diff}");
     assert!(shown.status.unwrap().contains("Nothing was saved"));
     assert_eq!(cluster.dry_runs(), 1);
-    // Enter, and Cmd-Enter held down, do nothing more.
-    keys(&mut cx, "cmd-enter enter cmd-enter");
-    assert_eq!(cluster.dry_runs(), 1);
+    // Enter alone does nothing more.
+    keys(&mut cx, "enter");
+    assert_eq!((cluster.dry_runs(), cluster.applies()), (1, 0));
     keys(&mut cx, "escape");
     let shown = view(&shell, &cx);
     assert_eq!(shown.stage, Stage::Edit);
@@ -164,7 +166,7 @@ async fn a_refusal_or_failure_returns_to_the_draft(cx: &mut TestAppContext) {
             "Cannot reach cluster: HTTP 503",
         ),
     ] {
-        cluster.fail_next_dry_run(error);
+        cluster.answer_next_dry_run(Err(error));
         keys(&mut cx, "cmd-enter");
         assert_eq!(status(&shell, &cx), expected);
         let shown = view(&shell, &cx);
@@ -255,7 +257,7 @@ async fn a_warning_does_not_outlast_its_step(cx: &mut TestAppContext) {
         ),
     ] {
         if let Some(error) = error {
-            cluster.fail_next_dry_run(error);
+            cluster.answer_next_dry_run(Err(error));
         }
         let gate = cluster.hold_manifest();
         keys(&mut cx, "cmd-enter cmd-k");
@@ -600,4 +602,500 @@ async fn a_large_rewrite_is_compared_in_bounded_time(cx: &mut TestAppContext) {
         assert_eq!(lines.count(), 24_000);
     }
     assert!(took.as_secs() < 8, "{took:?}");
+}
+
+/// What is stored, read again.
+fn stored(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+    keys(cx, "r");
+    view(shell, cx).text
+}
+
+fn manifest(text: String) -> Manifest {
+    Manifest { text, masked: None }
+}
+
+#[gpui_kit::test]
+async fn a_second_cmd_enter_applies_what_was_reviewed(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    let status_text = status(&shell, &cx);
+    for part in ["ConfigMap checkout-config", "staging", "/ payments"] {
+        assert!(status_text.contains(part), "{status_text}");
+    }
+    keys(&mut cx, "cmd-enter");
+    let shown = view(&shell, &cx);
+    assert_eq!(shown.stage, Stage::View);
+    assert!(shown.text.contains("a: two"));
+    let status_text = shown.status.unwrap();
+    assert!(status_text.starts_with("Applied. "), "{status_text}");
+    assert!(status_text.contains("Pods may need a restart"));
+    assert_eq!((cluster.dry_runs(), cluster.applies()), (1, 1));
+    // The keys are the view's again, and it holds nothing to lose.
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+    assert!(stored(&shell, &mut cx).contains("a: two"));
+    keys(&mut cx, "escape");
+    assert!(!open(&shell, &cx));
+}
+
+/// Neither held down, nor tapped twice without letting go of Cmd.
+#[gpui_kit::test]
+async fn the_cmd_enter_that_asked_does_not_approve(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let gate = cluster.hold_manifest();
+    cx.simulate_modifiers_change(gpui_kit::Modifiers::command());
+    cx.simulate_keystrokes("cmd-enter cmd-enter");
+    gate.release();
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-enter cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.applies(), 0);
+    release(&mut cx, "cmd-enter");
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+}
+
+/// Pressed again while the server is asked, and still down when it answers: that
+/// press came before there was anything to approve.
+#[gpui_kit::test]
+async fn a_cmd_enter_from_before_the_answer_does_not_approve(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter");
+    cx.simulate_modifiers_change(gpui_kit::Modifiers::command());
+    cx.simulate_keystrokes("cmd-enter");
+    gate.release();
+    cx.run_until_parked();
+    assert!(view(&shell, &cx).diff.is_some());
+    cx.simulate_keystrokes("cmd-enter cmd-enter");
+    assert_eq!(cluster.applies(), 0);
+    release(&mut cx, "cmd-enter");
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+}
+
+#[gpui_kit::test]
+async fn nothing_but_a_review_that_shows_a_change_can_be_applied(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = yaml(cx).await;
+    // No change.
+    keys(&mut cx, "e cmd-enter cmd-enter");
+    assert!(status(&shell, &cx).contains("change nothing"));
+    // Still being asked about, then left.
+    keys(&mut cx, "escape");
+    let text = view(&shell, &cx).text.replace("a: one", "a: two");
+    write(&mut cx, &text);
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter cmd-enter escape");
+    gate.release();
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    // Someone else's change.
+    set(&cluster, "ConfigMap", json!({"a": "theirs"}));
+    keys(&mut cx, "cmd-enter cmd-enter");
+    assert!(status(&shell, &cx).starts_with("Someone changed"));
+    // A refused draft.
+    keys(&mut cx, "n");
+    cluster.answer_next_dry_run(Err(DraftError::Rejected("no".into())));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(cluster.applies(), 0);
+}
+
+#[gpui_kit::test]
+async fn a_change_between_review_and_apply_withdraws_the_approval(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    set(&cluster, "ConfigMap", json!({"a": "one", "b": "theirs"}));
+    keys(&mut cx, "cmd-enter");
+    let shown = view(&shell, &cx);
+    assert!(shown.diff.unwrap().contains("+  b: theirs"));
+    assert!(shown.text.contains("a: two"), "the draft is kept");
+    // It takes a new review, and that shows what would be undone.
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+    keys(&mut cx, "n cmd-enter");
+    assert!(view(&shell, &cx).diff.unwrap().contains("-  b: theirs"));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 2);
+    assert!(status(&shell, &cx).starts_with("Applied. "));
+}
+
+#[gpui_kit::test]
+async fn a_failed_apply_says_what_is_known_and_keeps_the_draft(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let draft = view(&shell, &cx).text;
+    let before = draft.replace("a: two", "a: one");
+    let why = || DraftError::Read(Failure::Disconnected("timed out".into()).into());
+    let lost = |now: Option<&str>| ApplyError::Lost {
+        why: why(),
+        now: now.map(|text| manifest(text.into())),
+    };
+    for (error, stage, expected) in [
+        (
+            DraftError::Rejected("no".into()).into(),
+            Stage::Edit,
+            "The server refused it: no",
+        ),
+        (
+            lost(None),
+            Stage::Edit,
+            "It is unknown whether your change was saved",
+        ),
+        (lost(Some(&before)), Stage::Edit, "was not there when"),
+        (
+            lost(Some("a: other\n")),
+            Stage::Review,
+            "neither as before nor as reviewed",
+        ),
+    ] {
+        cluster.answer_next_apply(Err(error));
+        keys(&mut cx, "cmd-enter cmd-enter");
+        let shown = view(&shell, &cx);
+        let status = shown.status.unwrap();
+        assert!(status.contains(expected), "{expected}: {status}");
+        assert_eq!((shown.stage, shown.text), (stage, draft.clone()));
+        if stage == Stage::Review {
+            assert!(shown.diff.unwrap().contains("+a: other"));
+            keys(&mut cx, "escape");
+        }
+    }
+    // It was stored after all.
+    cluster.answer_next_apply(Err(lost(Some(&draft))));
+    keys(&mut cx, "cmd-enter cmd-enter");
+    let status = status(&shell, &cx);
+    assert!(
+        status.starts_with("Applied, though the answer was unclear"),
+        "{status}"
+    );
+    assert_eq!(view(&shell, &cx).stage, Stage::View);
+    assert_eq!(cluster.applies(), 5, "none was sent again");
+}
+
+/// The Cmd-Enter that applied may still be down when the apply fails. Its
+/// repeats must not ask for a new review, which would wipe out the reason.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn the_reason_an_apply_failed_stays_until_the_next_press(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let refuse = || cluster.answer_next_apply(Err(DraftError::Rejected("quota".into()).into()));
+    let refused = |cx: &VisualTestContext| {
+        assert_eq!(view(&shell, cx).stage, Stage::Edit);
+        assert_eq!(status(&shell, cx), "The server refused it: quota");
+    };
+    keys(&mut cx, "cmd-enter");
+    refuse();
+    cx.simulate_modifiers_change(gpui_kit::Modifiers::command());
+    // One at a time: the answer comes in between.
+    for _ in 0..3 {
+        cx.simulate_keystrokes("cmd-enter");
+        refused(&cx);
+    }
+    release(&mut cx, "cmd-enter");
+    refused(&cx);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+
+    // A click holds nothing down: the next press counts at once.
+    refuse();
+    let click = |cx: &mut VisualTestContext, selector, modifiers| {
+        let at = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(at, modifiers);
+        cx.run_until_parked();
+    };
+    click(&mut cx, "yaml-apply", gpui_kit::Modifiers::none());
+    refused(&cx);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+
+    // And is not held up by a key that is still down.
+    refuse();
+    let command = gpui_kit::Modifiers::command();
+    cx.simulate_modifiers_change(command);
+    cx.simulate_keystrokes("cmd-enter");
+    refused(&cx);
+    click(&mut cx, "yaml-review", command);
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.applies(), 3);
+}
+
+/// An error that leaves the result open is not called a refusal.
+#[gpui_kit::test]
+async fn an_unclear_answer_is_not_called_a_refusal(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let draft = view(&shell, &cx).text;
+    let before = draft.replace("a: two", "a: one");
+    for now in [None, Some(before), Some("a: other\n".into()), Some(draft)] {
+        cluster.answer_next_apply(Err(ApplyError::Lost {
+            why: DraftError::Rejected("HTTP 500".into()),
+            now: now.map(manifest),
+        }));
+        keys(&mut cx, "cmd-enter cmd-enter");
+        let status = status(&shell, &cx);
+        assert!(status.contains("The server answered: HTTP 500"), "{status}");
+        assert!(!status.contains("refused"), "{status}");
+        if view(&shell, &cx).stage == Stage::Review {
+            keys(&mut cx, "escape");
+        }
+    }
+    assert_eq!(view(&shell, &cx).stage, Stage::View, "the last was stored");
+}
+
+#[gpui_kit::test]
+async fn an_object_stored_otherwise_than_reviewed_is_pointed_out(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    cluster.answer_next_apply(Ok(manifest("a: webhook\n".into())));
+    keys(&mut cx, "cmd-enter cmd-enter");
+    let shown = view(&shell, &cx);
+    assert_eq!(shown.text, "a: webhook\n");
+    let status = shown.status.unwrap();
+    assert!(
+        status.contains("something else than the review"),
+        "{status}"
+    );
+}
+
+/// Once sent it cannot be called back, so leaving is warned about, and Esc
+/// does not pretend to cancel.
+#[gpui_kit::test]
+async fn an_apply_under_way_is_not_left_unseen(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter cmd-enter escape escape n");
+    assert!(status(&shell, &cx).starts_with("Applying to staging"));
+    keys(&mut cx, "cmd-k");
+    assert!(status(&shell, &cx).starts_with("The change is being sent. Cmd-K again"));
+    gate.release();
+    cx.run_until_parked();
+    assert!(status(&shell, &cx).starts_with("Applied. "));
+    assert_eq!(cluster.applies(), 1);
+}
+
+/// A webhook may change an object whose text the user left alone.
+#[gpui_kit::test]
+async fn an_apply_of_an_unchanged_draft_is_not_left_unseen(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = yaml(cx).await;
+    let after = view(&shell, &cx).text.replace("a: one", "a: webhook");
+    cluster.answer_next_dry_run(Ok(Review {
+        after: manifest(after),
+        notes: vec![],
+    }));
+    keys(&mut cx, "e cmd-enter");
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter");
+    for (key, name) in [("cmd-k", "Cmd-K"), ("cmd-r", "Cmd-R"), ("cmd-q", "Cmd-Q")] {
+        keys(&mut cx, key);
+        assert!(open(&shell, &cx), "{key}");
+        let warning = format!("The change is being sent. {name}");
+        assert!(status(&shell, &cx).starts_with(&warning), "{key}");
+    }
+    assert_eq!(cluster.applies(), 1);
+    // With the answer there is nothing left to lose.
+    gate.release();
+    cx.run_until_parked();
+    keys(&mut cx, "cmd-k");
+    assert!(!open(&shell, &cx));
+}
+
+#[gpui_kit::test]
+async fn an_approval_does_not_outlive_its_context(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    keys(&mut cx, "cmd-enter cmd-k cmd-k enter");
+    assert!(!open(&shell, &cx));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 0);
+}
+
+#[gpui_kit::test]
+async fn an_applied_secret_is_hidden_again(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = yaml(cx).await;
+    set(&cluster, "Secret", json!({"a": "aHVudGVyMg=="}));
+    keys(&mut cx, "r v e");
+    let text = view(&shell, &cx).text;
+    write(&mut cx, &text.replace("aHVudGVyMg==", "aHVudGVyMw=="));
+    keys(&mut cx, "cmd-enter cmd-enter");
+    let shown = view(&shell, &cx);
+    assert!(shown.text.contains("<hidden, 7 bytes>"), "{}", shown.text);
+    assert!(shown.status.unwrap().starts_with("Applied. "));
+    keys(&mut cx, "v");
+    assert!(view(&shell, &cx).text.contains("aHVudGVyMw=="));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_double_click_on_review_does_not_apply(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let none = gpui_kit::Modifiers::none();
+    let review = cx.debug_bounds("yaml-review").unwrap().center();
+    cx.simulate_click(review, none);
+    cx.run_until_parked();
+    cx.simulate_click(review, none);
+    cx.run_until_parked();
+    assert_eq!(
+        (view(&shell, &cx).stage, cluster.applies()),
+        (Stage::Review, 0)
+    );
+    // The button applies at once, with no key to let go of.
+    let apply = cx.debug_bounds("yaml-apply").unwrap().center();
+    cx.simulate_click(apply, none);
+    cx.run_until_parked();
+    assert_eq!(cluster.applies(), 1);
+    assert_eq!(view(&shell, &cx).stage, Stage::View);
+}
+
+/// Cloud providers make long context names, and an object's may have 253
+/// characters. A kubeconfig sets no limit at all. In the smallest window they
+/// must not push the difference off the window, where it could be approved unseen.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_long_context_name_leaves_room_for_the_difference(cx: &mut TestAppContext) {
+    let endless = "production-cluster-".repeat(200);
+    for name in [
+        "arn:aws:eks:ap-southeast-1:123456789012:cluster/payments-production",
+        "gke_my-company-production_asia-southeast1_payments-production-cluster-01",
+        &endless,
+    ] {
+        let (mut contexts, demo) = mock::demo();
+        let cluster = demo.cluster(&contexts[0]).unwrap();
+        contexts[0].name = name.into();
+        cluster.set_rows(
+            "apps",
+            "deployments",
+            vec![Row {
+                name: "long-name".repeat(28) + "x",
+                namespace: Some("payments".into()),
+                uid: "u-long".into(),
+            }],
+        );
+        let mut connector = mock::MockConnector::new();
+        connector.add(&contexts[0], cluster.clone());
+        let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+        cx.simulate_resize(MIN_WINDOW);
+        shell.update_in(&mut cx, |shell, window, cx| {
+            shell.choose_context(0, window, cx)
+        });
+        cx.run_until_parked();
+        keys(&mut cx, "down y e");
+        let text = view(&shell, &cx).text;
+        let text = text + "x: 1\n";
+        write(&mut cx, &text);
+        let warning = "Also managed by helm, which may undo the edit.";
+        cluster.answer_next_dry_run(Ok(Review {
+            after: manifest(text),
+            notes: vec![warning.into()],
+        }));
+        keys(&mut cx, "cmd-enter");
+        let shown = view(&shell, &cx);
+        assert_eq!(shown.stage, Stage::Review);
+        let text = shown.status.unwrap();
+        assert!(text.contains(name), "the target is named");
+        assert!(text.starts_with(warning), "names must not push it down");
+        // The difference begins where the status ends, with room for some lines.
+        let status = cx.debug_bounds("yaml-status").unwrap();
+        assert!(
+            status.bottom() < MIN_WINDOW.height - gpui_kit::px(120.),
+            "{name}: {status:?}"
+        );
+        let apply = cx.debug_bounds("yaml-apply").unwrap();
+        assert!(apply.right() <= MIN_WINDOW.width, "{name}: {apply:?}");
+        assert!(apply.bottom() < status.top(), "{name}: {apply:?}");
+        if name != endless {
+            continue;
+        }
+        // What does not fit can be scrolled to, up to its end.
+        for (area, text) in [
+            ("shell-target", "shell-target-text"),
+            ("yaml-target", "yaml-target-text"),
+        ] {
+            let shown = cx.debug_bounds(area).unwrap();
+            assert!(cx.debug_bounds(text).unwrap().bottom() > shown.bottom());
+            cx.simulate_event(gpui_kit::ScrollEvent {
+                position: shown.center(),
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                    gpui_kit::px(0.),
+                    gpui_kit::px(-100_000.),
+                )),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let end = cx.debug_bounds(text).unwrap().bottom();
+            assert!(end <= shown.bottom() + gpui_kit::px(1.), "{area}: {end:?}");
+        }
+    }
+}
+
+/// Nor may a long warning, all of which can still be scrolled to.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_long_warning_leaves_room_for_the_difference(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let bottom = |cx: &mut VisualTestContext| cx.debug_bounds("yaml-status").unwrap().bottom();
+    let after = view(&shell, &cx).text;
+    for (width, height) in [(800., 600.), (1536., 1000.)] {
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+        cluster.answer_next_dry_run(Ok(Review {
+            after: manifest(after.clone()),
+            notes: vec!["some-operator-controller, ".repeat(200)],
+        }));
+        keys(&mut cx, "cmd-enter");
+        assert!(view(&shell, &cx).diff.is_some());
+        let long = bottom(&mut cx);
+        assert!(long < gpui_kit::px(height / 2.), "{width}: {long:?}");
+        keys(&mut cx, "escape");
+        let short = bottom(&mut cx);
+        assert!(
+            short < long,
+            "{width}: a short text takes no more than it needs"
+        );
+    }
+}
+
+/// A click is no key held down, and is not stopped by one.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn keys_and_clicks_can_be_mixed(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let command = gpui_kit::Modifiers::command();
+    cx.simulate_modifiers_change(command);
+    cx.simulate_keystrokes("cmd-enter");
+    let apply = cx.debug_bounds("yaml-apply").unwrap().center();
+    cx.simulate_click(apply, command);
+    cx.run_until_parked();
+    assert_eq!(cluster.applies(), 1);
+    release(&mut cx, "cmd-enter");
+
+    keys(&mut cx, "e");
+    let text = view(&shell, &cx).text.replace("a: two", "a: three");
+    write(&mut cx, &text);
+    let review = cx.debug_bounds("yaml-review").unwrap().center();
+    cx.simulate_click(review, gpui_kit::Modifiers::none());
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 2);
+}
+
+/// A click in the difference must not take the keys away.
+#[gpui_kit::test]
+async fn cmd_enter_applies_after_a_click_in_the_difference(cx: &mut TestAppContext) {
+    let (_, mut cx, cluster) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    let size = cx.update(|window, _| window.bounds().size);
+    let text = gpui_kit::point(size.width / 2., size.height / 6.);
+    cx.simulate_click(text, gpui_kit::Modifiers::none());
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
 }
