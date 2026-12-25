@@ -3,14 +3,19 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::{Arc, Weak};
 
 use crate::ffi::*;
+
+/// DEC private mode 2027, grapheme clustering.
+const MODE_GRAPHEMES: GhosttyMode = 2027;
 
 // style.h flag macros are casts, which bindgen cannot evaluate.
 const STYLE_BOLD: u16 = 1 << 0;
 const STYLE_ITALIC: u16 = 1 << 1;
+const STYLE_FAINT: u16 = 1 << 2;
 const STYLE_INVERSE: u16 = 1 << 4;
+const STYLE_INVISIBLE: u16 = 1 << 5;
+const STYLE_STRIKETHROUGH: u16 = 1 << 6;
 const STYLE_UNDERLINE_MASK: u16 = 0x7 << 8;
 
 /// Pixel size of one cell, passed to libghostty for size reports.
@@ -39,8 +44,12 @@ pub struct Cell {
     pub bg: Option<Rgb>,
     pub bold: bool,
     pub italic: bool,
+    pub faint: bool,
     pub underline: bool,
+    pub strikethrough: bool,
     pub inverse: bool,
+    /// Written so as not to be seen.
+    pub invisible: bool,
 }
 
 impl Cell {
@@ -57,6 +66,8 @@ impl Cell {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub cells: Vec<Cell>,
+    /// First and last selected column.
+    pub selected: Option<(u16, u16)>,
 }
 
 impl Row {
@@ -82,6 +93,26 @@ pub struct Screen {
     pub cursor_visible: bool,
 }
 
+/// A cell counted from the oldest line kept, so it stays put when the view
+/// scrolls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub x: u16,
+    pub y: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scroll {
+    /// Lines, back when negative.
+    Lines(isize),
+    /// To the newest line, where output shows.
+    End,
+}
+
+/// How much scrollback is kept: whichever limit is reached first.
+const SCROLLBACK_LINES: usize = 10_000;
+const SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// One libghostty terminal. Raw pointers keep it `!Send`.
 pub struct Terminal {
     pub(crate) raw: GhosttyTerminal,
@@ -93,7 +124,6 @@ pub struct Terminal {
     /// Bytes the terminal wants to send to the pty, appended by `on_write_pty`.
     /// Owned through a raw pointer so the callback's alias stays valid.
     replies: *mut Vec<u8>,
-    alive: Arc<()>,
 }
 
 fn check(result: GhosttyResult) -> Result<(), VtError> {
@@ -133,7 +163,6 @@ impl Terminal {
             row_iter: ptr::null_mut(),
             row_cells: ptr::null_mut(),
             replies: Box::into_raw(Box::default()),
-            alive: Arc::new(()),
         };
         unsafe {
             check(ghostty_terminal_new(
@@ -164,6 +193,35 @@ impl Terminal {
                 GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                 write_pty.map_or(ptr::null(), |f| f as *const c_void),
             ))?;
+            for (option, limit) in [
+                (GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, SCROLLBACK_LINES),
+                (GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, SCROLLBACK_BYTES),
+            ] {
+                check(ghostty_terminal_set(
+                    terminal.raw,
+                    option,
+                    (&raw const limit).cast(),
+                ))?;
+            }
+            // Joined emoji are one character, as in Ghostty itself.
+            let graphemes = GhosttyTerminalModeConfig {
+                mode: MODE_GRAPHEMES,
+                value: true,
+            };
+            check(ghostty_terminal_set(
+                terminal.raw,
+                GHOSTTY_TERMINAL_OPT_MODE_DEFAULT,
+                (&raw const graphemes).cast(),
+            ))?;
+            // Pictures are not drawn, so none are kept. A library built
+            // without them refuses the option, which is as good.
+            let none: u64 = 0;
+            ghostty_terminal_set(
+                terminal.raw,
+                GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&raw const none).cast(),
+            );
+            // No clipboard, title or link callback is set: output asks in vain.
         }
         Ok(terminal)
     }
@@ -196,55 +254,153 @@ impl Terminal {
         unsafe { std::mem::take(&mut *self.replies) }
     }
 
-    /// What a line editor echoes to erase the character before the cursor.
-    ///
-    /// Normally that is BS SP BS per column (two for a wide character). After a
-    /// full row the cursor still sits on the last cell with a pending wrap, so the
-    /// character to erase is *under* the cursor: erase it in place with EL, which
-    /// also clears the pending wrap.
-    // shortcut: no reverse wrap, so a backspace at column 0 of a soft-wrapped row
-    // stops there; a real line editor (M5 exec) redraws the line itself.
-    pub fn backspace_echo(&mut self) -> Vec<u8> {
-        let screen = self.snapshot();
-        let Some((x, y)) = screen.cursor else {
-            return b"\x08 \x08".to_vec();
-        };
-        let tail = |x: u16| {
-            screen
-                .rows
-                .get(y as usize)
-                .and_then(|row| row.cells.get(x as usize))
-                .is_some_and(|cell| cell.wide_tail)
-        };
-        if self.pending_wrap() {
-            return if tail(x) {
-                b"\x08\x1b[K".to_vec()
-            } else {
-                b"\x1b[K".to_vec()
-            };
+    pub fn scroll(&mut self, to: Scroll) {
+        let mut behavior = GhosttyTerminalScrollViewport::default();
+        match to {
+            Scroll::Lines(delta) => {
+                behavior.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
+                behavior.value.delta = delta;
+            }
+            Scroll::End => behavior.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
         }
-        if x > 0 && tail(x - 1) {
-            b"\x08\x08  \x08\x08".to_vec()
-        } else {
-            b"\x08 \x08".to_vec()
-        }
+        unsafe { ghostty_terminal_scroll_viewport(self.raw, behavior) };
     }
 
-    fn pending_wrap(&self) -> bool {
-        let mut pending = false;
-        // SAFETY: raw is a live terminal; PENDING_WRAP writes one bool.
-        let result = unsafe {
+    fn scrollbar(&self) -> GhosttyTerminalScrollbar {
+        let mut bar = GhosttyTerminalScrollbar::default();
+        unsafe {
             ghostty_terminal_get(
                 self.raw,
-                GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP,
-                (&raw mut pending).cast(),
+                GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&raw mut bar).cast(),
             )
         };
-        result == GHOSTTY_SUCCESS && pending
+        bar
     }
 
-    pub fn alive(&self) -> Weak<()> {
-        Arc::downgrade(&self.alive)
+    /// How many lines the view is above the newest.
+    pub fn scrolled_back(&self) -> u64 {
+        let bar = self.scrollbar();
+        bar.total.saturating_sub(bar.offset + bar.len)
+    }
+
+    /// The cell at a place in the view.
+    pub fn point(&self, x: u16, y: u16) -> Point {
+        let y = self.scrollbar().offset.saturating_add(y.into());
+        Point {
+            x,
+            y: u32::try_from(y).unwrap_or(u32::MAX),
+        }
+    }
+
+    fn grid_ref(&self, point: Point) -> Option<GhosttyGridRef> {
+        let at = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_SCREEN,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x: point.x,
+                    y: point.y,
+                },
+            },
+        };
+        let mut found = GhosttyGridRef::default();
+        let result = unsafe { ghostty_terminal_grid_ref(self.raw, at, &mut found) };
+        (result == GHOSTTY_SUCCESS).then_some(found)
+    }
+
+    fn set_selection(&mut self, selection: Option<&GhosttySelection>) {
+        let value = selection.map_or(ptr::null(), |s| ptr::from_ref(s).cast());
+        // SAFETY: the selection was made from this terminal as it is now, and
+        // the library copies it.
+        unsafe { ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_SELECTION, value) };
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.set_selection(None);
+    }
+
+    /// Selects from one cell to another, both included.
+    pub fn select(&mut self, from: Point, to: Point) {
+        if let (Some(start), Some(end)) = (self.grid_ref(from), self.grid_ref(to)) {
+            self.set_selection(Some(&GhosttySelection {
+                start,
+                end,
+                rectangle: false,
+            }));
+        }
+    }
+
+    pub fn select_word(&mut self, at: Point) {
+        let Some(found) = self.grid_ref(at) else {
+            return;
+        };
+        let options = GhosttyTerminalSelectWordOptions {
+            size: size_of::<GhosttyTerminalSelectWordOptions>(),
+            ref_: found,
+            ..Default::default()
+        };
+        let mut selection = GhosttySelection::default();
+        let result = unsafe { ghostty_terminal_select_word(self.raw, &options, &mut selection) };
+        self.set_selection((result == GHOSTTY_SUCCESS).then_some(&selection));
+    }
+
+    pub fn select_line(&mut self, at: Point) {
+        let Some(found) = self.grid_ref(at) else {
+            return;
+        };
+        let options = GhosttyTerminalSelectLineOptions {
+            size: size_of::<GhosttyTerminalSelectLineOptions>(),
+            ref_: found,
+            ..Default::default()
+        };
+        let mut selection = GhosttySelection::default();
+        let result = unsafe { ghostty_terminal_select_line(self.raw, &options, &mut selection) };
+        self.set_selection((result == GHOSTTY_SUCCESS).then_some(&selection));
+    }
+
+    /// The selected text, with lines the terminal wrapped joined again.
+    pub fn selected_text(&self) -> Option<String> {
+        let mut selection = GhosttySelection::default();
+        let mut formatter: GhosttyFormatter = ptr::null_mut();
+        let join = true;
+        let mut bytes = Vec::new();
+        unsafe {
+            if ghostty_terminal_get(
+                self.raw,
+                GHOSTTY_TERMINAL_DATA_SELECTION,
+                (&raw mut selection).cast(),
+            ) != GHOSTTY_SUCCESS
+                || ghostty_formatter_terminal_new(ptr::null(), &mut formatter, self.raw)
+                    != GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            let mut len = 0;
+            // Without its selection it would give the whole screen.
+            let ready = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_SELECTION,
+                (&raw const selection).cast(),
+            ) == GHOSTTY_SUCCESS
+                && ghostty_formatter_set(
+                    formatter,
+                    GHOSTTY_FORMATTER_OPT_UNWRAP,
+                    (&raw const join).cast(),
+                ) == GHOSTTY_SUCCESS;
+            if ready {
+                ghostty_formatter_format_buf(formatter, ptr::null_mut(), 0, &mut len);
+                bytes.resize(len, 0);
+                if ghostty_formatter_format_buf(formatter, bytes.as_mut_ptr(), len, &mut len)
+                    != GHOSTTY_SUCCESS
+                {
+                    len = 0;
+                }
+                bytes.truncate(len);
+            }
+            ghostty_formatter_free(formatter);
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        (!text.is_empty()).then_some(text)
     }
 
     /// Full copy of the visible screen.
@@ -294,6 +450,18 @@ impl Terminal {
                     while ghostty_render_state_row_cells_next(self.row_cells) {
                         row.cells.push(read_cell(self.row_cells));
                     }
+                }
+                let mut selected = GhosttyRenderStateRowSelection {
+                    size: size_of::<GhosttyRenderStateRowSelection>(),
+                    ..Default::default()
+                };
+                if ghostty_render_state_row_get(
+                    self.row_iter,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION,
+                    (&raw mut selected).cast(),
+                ) == GHOSTTY_SUCCESS
+                {
+                    row.selected = Some((selected.start_x, selected.end_x));
                 }
                 screen.rows.push(row);
             }
@@ -356,6 +524,9 @@ unsafe fn read_cell(cells: GhosttyRenderStateRowCells) -> Cell {
     {
         cell.bold = style.flags & STYLE_BOLD != 0;
         cell.italic = style.flags & STYLE_ITALIC != 0;
+        cell.faint = style.flags & STYLE_FAINT != 0;
+        cell.strikethrough = style.flags & STYLE_STRIKETHROUGH != 0;
+        cell.invisible = style.flags & STYLE_INVISIBLE != 0;
         cell.inverse = style.flags & STYLE_INVERSE != 0;
         cell.underline = style.flags & STYLE_UNDERLINE_MASK != 0;
     }

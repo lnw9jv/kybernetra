@@ -6,15 +6,16 @@ use std::ops::Range;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement as _, IntoElement as _,
-    ListHorizontalSizingBehavior, ParentElement as _, Pixels, ScrollEvent, ScrollHandle,
-    ScrollStrategy, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle,
-    Window, div, point, px, uniform_list,
+    Context, Div, InteractiveElement as _, IntoElement as _, ListHorizontalSizingBehavior,
+    ParentElement as _, Pixels, ScrollEvent, ScrollHandle, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, div,
+    point, px, uniform_list,
 };
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogEvent};
-use kybernetra::topology::{ContainerKind, ObjectRef};
+use kybernetra::topology::ObjectRef;
 
-use crate::shell::{LogsClose, Shell, failure_message, mark, outlined_button};
+use crate::chooser;
+use crate::shell::{LogsClose, Shell, failure_message, outlined_button};
 
 /// Every log line has this height, so dropped lines can be scrolled past exactly.
 const LOG_ROW: Pixels = px(18.);
@@ -199,7 +200,7 @@ impl LogPane {
             header: self.header(),
             choosing: self
                 .choosing
-                .map(|_| self.containers.iter().map(label).collect()),
+                .map(|_| self.containers.iter().map(chooser::label).collect()),
             lines: self.reading.as_ref().map_or_else(Vec::new, |reading| {
                 (0..reading.buffer.len())
                     .filter_map(|i| reading.buffer.line(i))
@@ -259,39 +260,20 @@ impl LogPane {
             .collect()
     }
 
-    fn chooser(&self, highlight: usize, cx: &mut Context<Shell>) -> AnyElement {
-        let hover = cx.theme().list_hover;
-        v_flex()
-            .id("log-containers")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.chooser_scroll)
-            .children(self.containers.iter().enumerate().map(|(ix, container)| {
-                let row = div()
-                    .id(("log-container", ix))
-                    .debug_selector(move || format!("log-container-{ix}"))
-                    .px_3()
-                    .py_1()
-                    .border_l_2()
-                    .child(label(container))
-                    .on_click(cx.listener(move |this, _, _, cx| this.read_log(ix, false, cx)));
-                if ix == highlight {
-                    mark(row, true, cx)
-                } else {
-                    row.hover(|row| row.bg(hover))
-                }
-            }))
-            .into_any_element()
-    }
-
     pub fn render(&self, window: &Window, cx: &mut Context<Shell>) -> Div {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let close = outlined_button("logs-close", "Close", border, cx.theme().list_hover)
             .on_click(cx.listener(|this, _, window, cx| this.logs_close(&LogsClose, window, cx)));
         let body = match (self.choosing, &self.reading) {
-            (Some(highlight), _) => self.chooser(highlight, cx),
+            (Some(highlight), _) => chooser::rows(
+                "log-container",
+                &self.containers,
+                highlight,
+                &self.chooser_scroll,
+                |this, ix, _, cx| this.read_log(ix, false, cx),
+                cx,
+            ),
             (None, Some(reading)) => {
                 if reading.following && !reading.buffer.is_empty() {
                     self.scroll
@@ -350,25 +332,6 @@ impl LogPane {
             }))
             .child(body)
     }
-}
-
-/// `app, restarted 2 times`, `migrate (init)`.
-fn label(container: &Container) -> String {
-    let mut label = container.name.clone();
-    match container.kind {
-        ContainerKind::Regular => {}
-        ContainerKind::Init => label += " (init)",
-        ContainerKind::Ephemeral => label += " (ephemeral)",
-    }
-    match container.restarts {
-        0 => {}
-        1 => label += ", restarted 1 time",
-        n => label += &format!(", restarted {n} times"),
-    }
-    if let Some(reason) = &container.waiting {
-        label += &format!(", waiting: {reason}");
-    }
-    label
 }
 
 pub(crate) fn end_text(end: &LogEnd) -> String {

@@ -8,11 +8,11 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let prefix = env::var_os("GHOSTTY_VT_PREFIX")
         .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("../../target/libghostty-vt/1.1.0"));
+        .unwrap_or_else(|| manifest.join("../target/libghostty-vt/1.1.0"));
     let pkgconfig = prefix.join("lib/pkgconfig");
     assert!(
         pkgconfig.is_dir(),
-        "libghostty-vt not found at {}; run experiments/terminal/scripts/build-libghostty-vt.sh first",
+        "libghostty-vt not found at {}; run terminal/scripts/build-libghostty-vt.sh first",
         prefix.display()
     );
 

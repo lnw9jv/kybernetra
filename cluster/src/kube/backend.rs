@@ -18,6 +18,7 @@ use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt};
 use k8s_openapi::jiff::Timestamp;
 use kybernetra::catalog::Resource;
+use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, WatchUpdate};
@@ -362,6 +363,16 @@ impl Backend for KubeBackend {
                 lines => lines,
             })
             .boxed()
+    }
+
+    fn exec(
+        &self,
+        _: ExecRequest,
+        _: futures::channel::mpsc::Receiver<ExecInput>,
+    ) -> BoxStream<'static, ExecEvent> {
+        let text = "terminals work only in the demo contexts so far";
+        let end = ExecEnd::Failed(Failure::Unavailable(text.into()));
+        stream::iter([ExecEvent::Ended(end)]).boxed()
     }
 
     fn active_requests(&self) -> usize {

@@ -15,12 +15,11 @@ below describe intended behavior. Implement only the slice requested.
 - Prefer Rust and native UI. Keep ordinary workflows local to the desktop and
   Kubernetes API, without requiring a hosted backend or in-cluster agent.
 - Use GPUI and GPUI Kit in the app crate. Use kube-rs and Tokio for
-  cluster access. Evaluate Tree-sitter for YAML highlighting and libghostty
-  for terminal support. Verify APIs, licenses, and build requirements
+  cluster access, Tree-sitter for YAML highlighting and libghostty-vt for the
+  terminal. All `unsafe` code stays in `terminal/`, around libghostty. Verify APIs, licenses, and build requirements
   against the actual versions before committing to them.
 - macOS is the first test platform. Keep platform bindings outside the
-  application core. Prototype terminal rendering, input, and resize together
-  before making the UI depend on a particular Ghostty integration.
+  application core.
 
 ## Resource navigation
 
@@ -77,7 +76,14 @@ Treat command mode and live completion as one feature.
   force ownership.
 - **Terminal and logs** — Identify the cluster, namespace, Pod, and container
   for each session. Never silently retarget an open session. Close streams
-  and release resources when the session ends.
+  and release resources when the session ends. A terminal opens with `t` in a
+  Pod's details, so far only in demo contexts. Every key goes to the container
+  except Cmd keys: `cmd-c`, `cmd-v`, `cmd-up`/`cmd-down` to scroll, `cmd-w` to
+  close. Closing and quitting warn first, `ctrl-d` and `exit` just close; any
+  other end keeps the screen and says why. Cmd-K and Cmd-R do nothing there. Send
+  nothing before the session opens. Output may not reach the clipboard, and typed
+  or printed text never goes to a log, error or Debug output. Draw each
+  non-ASCII cell at its own column, or the text after it drifts.
 
 ## Safe development and verification
 
@@ -86,7 +92,9 @@ developer's current kubeconfig context implicitly for tests. Run live checks
 only against an explicitly designated test cluster. Keep credentials, Secret
 values, and terminal contents out of logs, snapshots, and commits.
 
-On macOS, install full Xcode and select its developer directory. From the
+On macOS, install full Xcode and select its developer directory. Run
+`terminal/scripts/build-libghostty-vt.sh` once (needs Zig 0.17); without the
+library under `target/`, or in `$GHOSTTY_VT_PREFIX`, nothing builds. From the
 workspace root, run `env -u KUBECONFIG cargo run -p kybernetra-app` for the
 offline demo. Use an English input source for `:cm`.
 

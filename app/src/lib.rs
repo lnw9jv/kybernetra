@@ -1,7 +1,9 @@
 //! Native GPUI window for Kybernetra. All GPUI types live in this crate.
 
+mod chooser;
 pub mod logs;
 pub mod shell;
+pub mod terminal;
 pub mod topology;
 pub mod yaml;
 
@@ -23,6 +25,7 @@ pub const MIN_WINDOW: Size<Pixels> = Size {
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     shell::bind_keys(cx);
+    terminal::bind_keys(cx);
     // macOS gives an app no Quit of its own. Bound first: the menu shows the key.
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     cx.on_action(|_: &Quit, cx| cx.quit());

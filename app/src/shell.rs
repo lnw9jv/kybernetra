@@ -27,6 +27,7 @@ use kybernetra::topology::{Kind, ObjectRef};
 use kybernetra_cluster::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
 
 use crate::logs::{LogPane, LogSummary, Reading, end_text};
+use crate::terminal::{ContainerPick, TerminalClosed, TerminalView};
 use crate::topology::{self as view, Item, SNAPSHOT_NOTE};
 use crate::yaml::{Leave, Stage, YamlPane, YamlSummary};
 
@@ -49,6 +50,11 @@ actions!(
         DetailsBack,
         DetailsRefresh,
         OpenLogs,
+        OpenTerminal,
+        PickUp,
+        PickDown,
+        PickConfirm,
+        PickCancel,
         LogsClose,
         LogsConfirm,
         LogsUp,
@@ -100,6 +106,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", DetailsBack, Some("Details")),
         KeyBinding::new("r", DetailsRefresh, Some("Details")),
         KeyBinding::new("l", OpenLogs, Some("Details")),
+        KeyBinding::new("t", OpenTerminal, Some("Details")),
+        KeyBinding::new("up", PickUp, Some("ContainerPick")),
+        KeyBinding::new("down", PickDown, Some("ContainerPick")),
+        KeyBinding::new("enter", PickConfirm, Some("ContainerPick")),
+        KeyBinding::new("escape", PickCancel, Some("ContainerPick")),
         KeyBinding::new("escape", LogsClose, Some("Logs")),
         KeyBinding::new("enter", LogsConfirm, Some("Logs")),
         KeyBinding::new("up", LogsUp, Some("Logs")),
@@ -302,6 +313,11 @@ pub struct Shell {
     /// The open YAML view, which takes their place too.
     yaml: Option<YamlPane>,
     yaml_focus: FocusHandle,
+    /// The question which container to open a terminal in.
+    picking: Option<ContainerPick>,
+    pick_focus: FocusHandle,
+    /// The open terminal, which takes their place as well.
+    terminal: Option<(Entity<TerminalView>, Subscription)>,
     selector_focus: FocusHandle,
     table_focus: FocusHandle,
     details_focus: FocusHandle,
@@ -388,7 +404,7 @@ impl Shell {
             shell
                 .update(cx, |shell, cx| {
                     let leave = shell.may_leave(Leave::Quit, cx);
-                    shell.let_go(|how| how == Leave::Quit); // a click holds nothing down
+                    shell.let_go(|how| how == Leave::Quit, cx); // a click holds nothing down
                     leave
                 })
                 .unwrap_or(true)
@@ -424,6 +440,9 @@ impl Shell {
             logs_focus: cx.focus_handle(),
             yaml: None,
             yaml_focus: cx.focus_handle(),
+            picking: None,
+            pick_focus: cx.focus_handle(),
+            terminal: None,
             selector_focus,
             table_focus,
             details_focus,
@@ -510,7 +529,11 @@ impl Shell {
         // The picker, the log and the YAML view go away with the old connection;
         // a focus left inside one would leave every key dead. `render` does the same
         // for the panel.
-        let lost_focus = self.picker.is_some() || self.logs.is_some() || self.yaml.is_some();
+        let lost_focus = self.picker.is_some()
+            || self.logs.is_some()
+            || self.yaml.is_some()
+            || self.picking.is_some()
+            || self.terminal.is_some();
         self.connect(entry, ticket, cx);
         if lost_focus {
             self.table_focus.focus(window, cx);
@@ -534,6 +557,8 @@ impl Shell {
         self.catalog_task = None;
         self.logs = None;
         self.yaml = None;
+        self.picking = None;
+        self.terminal = None;
         self.backend = None;
         self.picker = None;
         self.clear_highlights();
@@ -992,7 +1017,7 @@ impl Shell {
 
     fn open_picker(&mut self, _: &OpenPicker, window: &mut Window, cx: &mut Context<Self>) {
         // The log view is left with Escape, not by going to another kind.
-        if self.logs.is_some() {
+        if self.logs.is_some() || self.picking.is_some() || self.terminal.is_some() {
             return;
         }
         // So is the YAML view, whose search field also takes a colon as text.
@@ -1186,6 +1211,103 @@ impl Shell {
             }
         }));
         cx.notify();
+    }
+
+    /// Asks which container of the Pod in the panel to open a terminal in.
+    fn open_terminal(&mut self, _: &OpenTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(backend), Some(pod)) = (self.backend.clone(), self.panel_pod().cloned()) else {
+            return;
+        };
+        let context = self
+            .session
+            .target()
+            .map_or_else(String::new, |target| target.context.clone());
+        let containers = backend.containers(pod.clone());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let found = containers.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(pick) = &mut this.picking else {
+                    return;
+                };
+                pick.listed(found);
+                if pick.is_only_one() {
+                    this.start_terminal(0, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.picking = Some(ContainerPick::new(context, pod, task));
+        self.pick_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn start_terminal(
+        &mut self,
+        container: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(backend), Some(pick)) = (self.backend.clone(), &self.picking) else {
+            return;
+        };
+        let Some(request) = pick.request(container) else {
+            return;
+        };
+        let context = pick.context.clone();
+        let view = cx.new(|cx| TerminalView::new(context, request, backend, window, cx));
+        let closed = cx.subscribe_in(&view, window, |this, _, _: &TerminalClosed, window, cx| {
+            this.terminal = None;
+            // Or an Enter still held from `exit` would follow the link.
+            this.link_highlight = None;
+            this.details_focus.focus(window, cx);
+            cx.notify();
+        });
+        view.focus_handle(cx).focus(window, cx);
+        self.picking = None;
+        self.terminal = Some((view, closed));
+        cx.notify();
+    }
+
+    fn pick_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if let Some(pick) = &mut self.picking {
+            pick.highlight(Self::step(pick.highlighted(), pick.containers.len(), down));
+            cx.notify();
+        }
+    }
+
+    fn pick_up(&mut self, _: &PickUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.pick_step(false, cx);
+    }
+
+    fn pick_down(&mut self, _: &PickDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.pick_step(true, cx);
+    }
+
+    fn pick_confirm(&mut self, _: &PickConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(container) = self.picking.as_ref().and_then(ContainerPick::highlighted) {
+            self.start_terminal(container, window, cx);
+        }
+    }
+
+    pub(crate) fn pick_cancel(
+        &mut self,
+        _: &PickCancel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picking = None;
+        self.details_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn terminal(&self) -> Option<Entity<TerminalView>> {
+        self.terminal.as_ref().map(|(view, _)| view.clone())
+    }
+
+    /// The containers to choose from and what is said about them, while choosing.
+    pub fn picking(&self) -> Option<(Vec<String>, Option<String>)> {
+        self.picking.as_ref().map(ContainerPick::summary)
     }
 
     pub(crate) fn log_rows(&self, range: Range<usize>) -> Vec<Div> {
@@ -1451,21 +1573,30 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the YAML view lets go. If not, it now says why.
+    /// Whether the YAML view or the terminal lets go. If not, it now says why.
     pub(crate) fn may_leave(&mut self, how: Leave, cx: &mut Context<Self>) -> bool {
         cx.notify();
+        if let Some((terminal, _)) = &self.terminal {
+            return terminal.update(cx, |terminal, cx| terminal.may_leave(how, cx));
+        }
         self.yaml
             .as_mut()
             .is_none_or(|pane| pane.may_leave(how, cx))
     }
 
-    pub(crate) fn let_go(&mut self, of: impl Fn(Leave) -> bool) {
+    pub(crate) fn let_go(&mut self, of: impl Fn(Leave) -> bool, cx: &mut Context<Self>) {
+        if let Some((terminal, _)) = &self.terminal {
+            terminal.update(cx, |terminal, _| terminal.let_go(&of));
+        }
         if let Some(pane) = &mut self.yaml {
             pane.let_go(of);
         }
     }
 
-    pub(crate) fn cmd_up(&mut self) {
+    pub(crate) fn cmd_up(&mut self, cx: &mut Context<Self>) {
+        if let Some((terminal, _)) = &self.terminal {
+            terminal.update(cx, |terminal, _| terminal.cmd_up());
+        }
         if let Some(pane) = &mut self.yaml {
             pane.cmd_up();
         }
@@ -1614,7 +1745,7 @@ impl Shell {
     }
 
     fn retry_action(&mut self, _: &Retry, window: &mut Window, cx: &mut Context<Self>) {
-        if self.may_leave(Leave::Reconnect, cx) {
+        if self.terminal.is_none() && self.may_leave(Leave::Reconnect, cx) {
             self.retry(window, cx);
         }
     }
@@ -1625,7 +1756,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.may_leave(Leave::SwitchContext, cx) {
+        if self.terminal.is_none() && self.may_leave(Leave::SwitchContext, cx) {
             self.switch_context(window, cx);
         }
     }
@@ -2196,6 +2327,7 @@ impl Shell {
             .on_action(cx.listener(Self::details_back))
             .on_action(cx.listener(Self::details_refresh))
             .on_action(cx.listener(Self::open_logs))
+            .on_action(cx.listener(Self::open_terminal))
             .on_action(cx.listener(Self::details_yaml))
             .debug_selector(|| "details".into())
             .w(px(380.))
@@ -2206,6 +2338,7 @@ impl Shell {
             .border_color(border)
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .p_2()
                     .child(button("details-back", "Back").on_click(cx.listener(
@@ -2234,6 +2367,15 @@ impl Shell {
                             |this, _, window, cx| {
                                 if !this.swallowed_click() {
                                     this.open_logs(&OpenLogs, window, cx);
+                                }
+                            },
+                        ))
+                    }))
+                    .children(self.panel_pod().map(|_| {
+                        button("details-terminal", "Terminal").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                if !this.swallowed_click() {
+                                    this.open_terminal(&OpenTerminal, window, cx);
                                 }
                             },
                         ))
@@ -2322,6 +2464,16 @@ impl Render for Shell {
                 .on_action(cx.listener(Self::logs_end))
                 .on_action(cx.listener(Self::logs_left))
                 .on_action(cx.listener(Self::logs_right))
+        } else if let Some((terminal, _)) = &self.terminal {
+            div().size_full().child(terminal.clone())
+        } else if let Some(pick) = &self.picking {
+            pick.render(cx)
+                .key_context("ContainerPick")
+                .track_focus(&self.pick_focus)
+                .on_action(cx.listener(Self::pick_up))
+                .on_action(cx.listener(Self::pick_down))
+                .on_action(cx.listener(Self::pick_confirm))
+                .on_action(cx.listener(Self::pick_cancel))
         } else if let Some(pane) = &self.yaml {
             pane.render(cx)
                 .key_context(match pane.stage() {
@@ -2351,21 +2503,21 @@ impl Render for Shell {
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
                 this.swallow_click = false; // each press starts clean
             }))
-            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    this.let_go(|how| how == Leave::Back);
+                    this.let_go(|how| how == Leave::Back, cx);
                 }
             }))
             // macOS reports no key-up while Cmd is down.
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 if !event.modifiers.platform {
-                    this.cmd_up();
+                    this.cmd_up(cx);
                 }
             }))
             // Nor is a click in the menu told, but the pointer passes on its way.
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if !event.modifiers.platform {
-                    this.cmd_up();
+                    this.cmd_up(cx);
                 }
             }))
             .bg(background)

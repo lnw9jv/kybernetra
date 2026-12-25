@@ -1,6 +1,6 @@
 use std::ptr;
 
-use kybernetra_terminal_lab::{ffi, library_version};
+use kybernetra_terminal::{ffi, library_version};
 
 #[test]
 fn links_libghostty_vt_1_1_0() {

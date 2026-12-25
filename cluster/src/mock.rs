@@ -12,6 +12,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
+use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
@@ -24,6 +25,8 @@ use kybernetra::topology::{
 
 use crate::manifest::{check, notes, render, whole};
 use crate::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
+
+mod shell;
 
 /// `(group, plural)`.
 type Key = (String, String);
@@ -72,9 +75,19 @@ struct State {
     previous_logs: HashMap<LogKey, Vec<String>>,
     log_streams: Vec<(LogKey, mpsc::UnboundedSender<LogEvent>)>,
     log_requests: Vec<LogRequest>,
+    execs: Vec<Exec>,
+    record_exec_input: bool,
+    exec_hold: Option<oneshot::Receiver<()>>,
     watches: Vec<(String, Option<String>)>,
     delay: Option<Duration>,
     connects: usize,
+}
+
+/// One shell opened so far.
+struct Exec {
+    request: ExecRequest,
+    script: mpsc::UnboundedSender<ExecEvent>,
+    received: Option<Arc<Mutex<Vec<ExecInput>>>>,
 }
 
 /// Counts a pending request for as long as it lives.
@@ -346,6 +359,45 @@ impl MockCluster {
     /// Every log stream opened so far, in order.
     pub fn log_requests(&self) -> Vec<LogRequest> {
         self.state().log_requests.clone()
+    }
+
+    /// The next shell opens once the gate is released or dropped.
+    pub fn hold_exec(&self) -> Gate {
+        let (tx, rx) = oneshot::channel();
+        self.state().exec_hold = Some(rx);
+        Gate { tx }
+    }
+
+    /// Every shell asked for so far, in order.
+    pub fn exec_requests(&self) -> Vec<ExecRequest> {
+        self.state()
+            .execs
+            .iter()
+            .map(|e| e.request.clone())
+            .collect()
+    }
+
+    /// Keeps what shells opened from now on are sent. Off in the demo, where
+    /// typed text must not outlive its session.
+    pub fn record_exec_input(&self) {
+        self.state().record_exec_input = true;
+    }
+
+    /// What the `index`th shell was sent. `None` if that was not recorded.
+    pub fn exec_input(&self, index: usize) -> Option<Vec<ExecInput>> {
+        let state = self.state();
+        let received = state.execs[index].received.as_ref()?;
+        Some(received.lock().expect("received").clone())
+    }
+
+    /// Ends the `index`th shell without a word, as a connection may.
+    pub fn exec_hang_up(&self, index: usize) {
+        self.state().execs[index].script.close_channel();
+    }
+
+    /// Makes the `index`th shell say `event`, even before it has opened.
+    pub fn exec_say(&self, index: usize, event: ExecEvent) {
+        let _ = self.state().execs[index].script.unbounded_send(event);
     }
 
     /// Every `discover` waits this long. For the demo.
@@ -723,6 +775,39 @@ impl Backend for MockCluster {
             state.log_streams.push((key, tx));
         }
         rx.boxed()
+    }
+
+    fn exec(
+        &self,
+        request: ExecRequest,
+        input: mpsc::Receiver<ExecInput>,
+    ) -> BoxStream<'static, ExecEvent> {
+        let mut state = self.state();
+        let out = match check_pod(&state, &request.pod) {
+            Ok(()) => shell::Shell::greeting(),
+            Err(LogEnd::Replaced) => [ExecEvent::Ended(ExecEnd::Replaced)].into(),
+            Err(_) => [ExecEvent::Ended(ExecEnd::Gone)].into(),
+        };
+        let (script, said) = mpsc::unbounded();
+        let received = state.record_exec_input.then(Arc::default);
+        state.execs.push(Exec {
+            request,
+            script,
+            received: received.clone(),
+        });
+        shell::Shell {
+            hold: state.exec_hold.take(),
+            out,
+            script: said,
+            input,
+            received,
+            line: Vec::new(),
+            size: (0, 0),
+            flood: 0,
+            ended: false,
+            _pending: Pending::new(&self.pending),
+        }
+        .boxed()
     }
 
     fn active_requests(&self) -> usize {

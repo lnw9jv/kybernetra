@@ -11,8 +11,17 @@ requiring a hosted backend or an in-cluster agent.
 
 Tested on macOS 27.3.1 (Apple silicon) with Xcode 27.3. Install full Xcode,
 select its developer directory and install Rust with rustup, which picks the
-version in `rust-toolchain.toml`. There is no packaged app yet. From the
-repository root, start the offline demo with:
+version in `rust-toolchain.toml`. There is no packaged app yet.
+
+The terminal uses libghostty-vt, which has to be built once. This takes
+[Zig 0.17](https://ziglang.org/download/), the network and a few minutes, and
+puts it under `target/`, so `cargo clean` removes it:
+
+```sh
+terminal/scripts/build-libghostty-vt.sh
+```
+
+From the repository root, start the offline demo with:
 
 ```sh
 env -u KUBECONFIG cargo run --locked -p kybernetra-app
@@ -130,7 +139,7 @@ Suppose a Pod starts crashing after a configuration change. The prototype suppor
    a name or UID stay visible but cannot open details.
 2. **Read the container's log.** From the Pod's details press `l`; with more
    than one container, pick one. In the staging demo, `p` shows checkout's
-   previous run, which ends in the crash. A terminal is planned.
+   previous run, which ends in the crash. A terminal works in the demo so far.
 3. **Review a fix.** Edit a YAML draft, compare it with the live object, and
    run a server-side dry run. Check the cluster, namespace, kind, and name
    before confirming the apply. If a conflict occurs, the editor keeps your
@@ -161,6 +170,35 @@ is in the current log, and `p` may say that the previous run is no longer kept.
 Not yet supported: several logs at once, search, saving, timestamps, and
 selecting text to copy. A network that dies silently while a log is followed
 looks like a quiet container.
+
+## Open a terminal in a container
+
+**So far only in the demo contexts, where the shell is synthetic.** In a real
+cluster the view says that it is not available yet.
+
+Press `t` in a Pod's details, or click Terminal; with more than one container,
+pick one. Every key then goes to the container, `Esc`, `Tab` and `:` included,
+except these:
+
+| Key | Action |
+| --- | --- |
+| `Cmd-C` | Copy what was selected with the mouse |
+| `Cmd-V` | Paste |
+| `Cmd-↑` `Cmd-↓` | Scroll by a page; the mouse wheel scrolls too |
+| `Cmd-W` | Close the terminal (or click Close) |
+
+`Cmd-W` and `Cmd-Q` warn while a session is open; the same key again, once
+released, ends it. `Ctrl-D` or `exit` leaves the shell and closes the terminal
+without asking. If a session ends in any other way, its last screen stays with
+the reason, and `Enter` opens a new one. That includes an `exit` right after a
+command was killed (code 137 or 143), which looks the same as a killed shell.
+
+Text of several lines, which would run as it is pasted, takes `Cmd-V` twice
+unless the program can tell pasted text from typed.
+
+About 10,000 lines can be scrolled back to, or fewer if they are long and
+colourful: at most 16 MiB is kept. Programs in the container cannot reach the
+clipboard. They get no mouse events.
 
 ## View an object as YAML
 
@@ -209,18 +247,15 @@ a controller manages the object, the review warns that it may undo the edit.
 ## Technical direction
 
 The macOS prototype uses Rust, GPUI, GPUI Kit, kube-rs and Tokio.
-Interactive exec is deferred.
 
 | Area | Technology (status) |
 | --- | --- |
 | Application and native UI | Rust, GPUI, GPUI Kit |
 | Kubernetes client and async runtime | kube-rs, Tokio |
 | YAML text and highlighting | serde-saphyr, Tree-sitter |
-| Terminal integration | libghostty (exec deferred) |
-
-A libghostty terminal experiment found that CJK and emoji markers drifted and
-that native Japanese input was unverified, so interactive exec is deferred.
+| Terminal integration | libghostty-vt (demo only so far) |
 
 ## License
 
-Kybernetra is licensed under the [MIT License](LICENSE).
+Kybernetra is licensed under the [MIT License](LICENSE). It links libghostty-vt
+and code that comes with it, under [their own licenses](terminal/THIRD-PARTY-LICENSES).

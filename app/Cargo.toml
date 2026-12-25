@@ -10,6 +10,7 @@ rust-version = "1.100"
 [dependencies]
 kybernetra = { path = ".." }
 kybernetra-cluster = { path = "../cluster" }
+kybernetra-terminal = { path = "../terminal" }
 futures = "0.3"
 gpui-kit = { version = "=1.0.0", features = ["tree-sitter-yaml"] }
 # The version gpui-kit already builds.

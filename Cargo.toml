@@ -7,5 +7,4 @@ license = "MIT"
 [dependencies]
 
 [workspace]
-members = ["app", "cluster"]
-exclude = ["experiments/terminal"]
+members = ["app", "cluster", "terminal"]

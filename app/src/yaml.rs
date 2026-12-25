@@ -591,7 +591,7 @@ impl YamlPane {
         let close = outlined_button("yaml-close", "Close", border, hover).on_click(cx.listener(
             |this, _, window, cx| {
                 this.yaml_close(&YamlClose, window, cx);
-                this.let_go(|how| how == Leave::Close); // a click holds nothing down
+                this.let_go(|how| how == Leave::Close, cx); // a click holds nothing down
             },
         ));
         let button = |id, label| outlined_button(id, label, border, hover);
@@ -604,9 +604,9 @@ impl YamlPane {
             }),
             (Stage::Edit, _) => Some(button("yaml-review", "Review").on_click(cx.listener(
                 |this, _, window, cx| {
-                    this.cmd_up(); // a click is no held key
+                    this.cmd_up(cx); // a click is no held key
                     this.yaml_review(&YamlReview, window, cx);
-                    this.cmd_up(); // and holds nothing down
+                    this.cmd_up(cx); // and holds nothing down
                 },
             ))),
             (Stage::Review, Some(Reviewing::Changed { .. })) => Some(
@@ -622,9 +622,9 @@ impl YamlPane {
         let apply = matches!(review, Some(Reviewing::Done { diff: Some(_), .. })).then(|| {
             outlined_button("yaml-apply", "Apply", border, hover).on_click(cx.listener(
                 |this, _, window, cx| {
-                    this.cmd_up(); // a click is no held key
+                    this.cmd_up(cx); // a click is no held key
                     this.yaml_apply(&YamlApply, window, cx);
-                    this.cmd_up();
+                    this.cmd_up(cx);
                 },
             ))
         });
@@ -636,7 +636,7 @@ impl YamlPane {
             };
             button("yaml-back", label).on_click(cx.listener(|this, _, window, cx| {
                 this.yaml_back(&YamlBack, window, cx);
-                this.let_go(|how| how == Leave::Back);
+                this.let_go(|how| how == Leave::Back, cx);
             }))
         });
         let secret = match &self.result {

@@ -2,9 +2,12 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use futures::channel::mpsc;
 use futures::executor::block_on;
+use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use kybernetra::catalog::Resource;
+use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::{LogEnd, LogEvent, LogRequest};
 use kybernetra::session::{Failure, Row, WatchUpdate};
 use kybernetra::topology::{ContainerKind, ObjectRef};
@@ -540,4 +543,80 @@ fn the_demo_checkout_pod_has_two_containers() {
     let mut wrong = pod_ref(&backend, CHECKOUT);
     wrong.uid = "another".into();
     assert_eq!(block_on(backend.containers(wrong)), Err(LogEnd::Replaced));
+}
+
+fn shell(
+    backend: &Arc<dyn Backend>,
+    pod: ObjectRef,
+) -> (mpsc::Sender<ExecInput>, BoxStream<'static, ExecEvent>) {
+    let (tx, rx) = mpsc::channel(16);
+    let container = "app".into();
+    (tx, backend.exec(ExecRequest { pod, container }, rx))
+}
+
+/// All it prints until it waits, and how it ended.
+fn printed(events: &mut BoxStream<'static, ExecEvent>) -> (String, Option<ExecEnd>) {
+    let mut text = Vec::new();
+    while let Some(Some(event)) = events.next().now_or_never() {
+        match event {
+            ExecEvent::Opened => {}
+            ExecEvent::Output(bytes) => text.extend(bytes),
+            ExecEvent::Ended(end) => return (String::from_utf8(text).unwrap(), Some(end)),
+        }
+    }
+    (String::from_utf8(text).unwrap(), None)
+}
+
+#[test]
+fn the_synthetic_shell_answers_and_exits() {
+    let (_, backend) = demo_backend(0);
+    let (mut keys, mut events) = shell(&backend, pod_ref(&backend, CHECKOUT));
+    assert!(printed(&mut events).0.contains("Try: help"));
+    assert_eq!(backend.active_requests(), 1);
+    let mut press = |bytes: &[u8]| keys.try_send(ExecInput::Bytes(bytes.into())).unwrap();
+    press("echo กx\x7fข\x1b[A\r".as_bytes());
+    assert!(printed(&mut events).0.contains("\r\nกข\r\n"));
+    press(b"exit 3\r");
+    assert_eq!(printed(&mut events).1, Some(ExecEnd::Exited(3)));
+    assert_eq!(events.next().now_or_never(), Some(None));
+    drop(events);
+    assert_eq!(backend.active_requests(), 0);
+}
+
+#[test]
+fn a_shell_opens_only_in_the_pod_asked_for() {
+    let (_, backend) = demo_backend(0);
+    let pod = pod_ref(&backend, CHECKOUT);
+    let other = ObjectRef {
+        uid: "other".into(),
+        ..pod.clone()
+    };
+    let missing = ObjectRef {
+        name: "missing".into(),
+        ..pod
+    };
+    for (pod, end) in [(other, ExecEnd::Replaced), (missing, ExecEnd::Gone)] {
+        let (_keys, mut events) = shell(&backend, pod);
+        assert_eq!(
+            events.next().now_or_never(),
+            Some(Some(ExecEvent::Ended(end)))
+        );
+    }
+}
+
+#[test]
+fn typed_text_is_kept_only_when_a_test_asks() {
+    let (contexts, connector) = demo();
+    let cluster = connector.cluster(&contexts[0]).unwrap();
+    let backend = block_on(connector.connect(&contexts[0])).unwrap();
+    for (index, recorded) in [(0, false), (1, true)] {
+        if recorded {
+            cluster.record_exec_input();
+        }
+        let (mut keys, mut events) = shell(&backend, pod_ref(&backend, CHECKOUT));
+        let input = ExecInput::Bytes(b"hunter2".into());
+        keys.try_send(input.clone()).unwrap();
+        assert!(printed(&mut events).0.contains("hunter2"), "it was read");
+        assert_eq!(cluster.exec_input(index), recorded.then(|| vec![input]));
+    }
 }

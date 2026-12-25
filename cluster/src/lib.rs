@@ -4,9 +4,11 @@
 
 use std::sync::Arc;
 
+use futures::channel::mpsc;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use kybernetra::catalog::Resource;
+use kybernetra::exec::{ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Skipped, WatchUpdate};
@@ -199,7 +201,17 @@ pub trait Backend: Send + Sync + 'static {
         draft: String,
     ) -> BoxFuture<'static, Result<Manifest, ApplyError>>;
 
-    /// Open watches and logs plus pending `discover`, `topology`, `containers`,
+    /// A shell in one container of a running Pod. Nothing of `input` is sent,
+    /// and nothing is printed, before the Pod is known to be `request.pod`.
+    /// Dropping the stream closes the connection, but Kubernetes may leave
+    /// running what the shell started.
+    fn exec(
+        &self,
+        request: ExecRequest,
+        input: mpsc::Receiver<ExecInput>,
+    ) -> BoxStream<'static, ExecEvent>;
+
+    /// Open watches, logs and shells plus pending `discover`, `topology`, `containers`,
     /// `manifest`, `dry_run` and `apply` futures.
     fn active_requests(&self) -> usize;
 }
