@@ -116,6 +116,7 @@ their values.
   snapshot; press `r` to read them again.
 - Credential plugins that need a terminal or a prompt are not supported. Cloud
   provider plugins and clusters with several nodes have not been tried yet.
+- Japanese input has not been tried in a terminal. Thai and English work.
 
 ## Switch resource kinds with `:`
 
@@ -193,9 +194,9 @@ looks like a quiet container.
 
 ## Open a terminal in a container
 
-In the demo contexts the shell is synthetic and touches nothing. Press `t` in a Pod's details, or click Terminal; with more than one container,
-pick one. Every key then goes to the container, `Esc`, `Tab` and `:` included,
-except these:
+In the demo contexts the shell is synthetic and touches nothing. Press `t` in a
+Pod's details, or click Terminal; with more than one container, pick one. Every
+key then goes to the container, `Esc`, `Tab` and `:` included, except these:
 
 | Key | Action |
 | --- | --- |
@@ -213,11 +214,15 @@ at something else. After one closes you are back in Resources, never in another
 terminal.
 
 `Cmd-W` and `Cmd-Q` warn while a terminal is connecting or connected. Release
-the key and press it again to confirm. `Ctrl-D` or `exit` leaves the shell and
-closes the terminal without asking. If a session ends in any other way, its last screen stays with
-the reason, and `Enter` opens a new one. That includes an `exit` right after a
+the key and press it again to confirm. Quitting from the Dock, logging out and
+shutting down do not warn. `Ctrl-D` or `exit` leaves the shell and closes the
+terminal without asking.
+
+If a session ends in any other way, its last screen stays with the reason, and
+`Enter` opens a new one in the same Pod. That includes an `exit` right after a
 command was killed (code 137 or 143), which looks the same as a killed shell, and
-a shell that ended while its tab was not on screen.
+a shell that ended while its tab was not on screen. If the Pod was replaced
+meanwhile, `Enter` says so and the old screen stays.
 
 **Leave with `Ctrl-D` or `exit` where you can.** Closing a terminal, quitting the
 app or losing the connection ends only the connection: Kubernetes leaves the shell

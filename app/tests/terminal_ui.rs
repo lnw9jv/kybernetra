@@ -346,16 +346,31 @@ async fn an_ended_session_keeps_its_screen_and_can_be_opened_anew(cx: &mut TestA
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
     assert!(said(&shell, &mut cx).starts_with("Connected"));
-    assert!(
-        !lines(&shell, &mut cx)
-            .iter()
-            .any(|l| l.ends_with("sleep 9"))
-    );
+    assert!(!lines(&shell, &mut cx).iter().any(|l| l.contains("sleep 9")));
     // An ended one closes without a warning.
     cluster.exec_say(1, ExecEvent::Ended(ExecEnd::Lost));
     cx.run_until_parked();
     keys(&mut cx, "cmd-w");
     assert!(!is_shown(&shell, &cx));
+}
+
+/// The Pod may be another by now. What the old one said last must not go for that.
+#[gpui_kit::test]
+async fn a_session_that_does_not_open_leaves_the_last_screen(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = terminal(cx).await;
+    print(&cluster, &mut cx, "last words");
+    cluster.exec_say(0, ExecEvent::Ended(ExecEnd::Exited(137)));
+    cx.run_until_parked();
+    let before = lines(&shell, &mut cx);
+    assert!(before.concat().contains("last words"), "{before:?}");
+    let _gate = cluster.hold_exec();
+    keys(&mut cx, "enter");
+    assert!(said(&shell, &mut cx).starts_with("Connecting"));
+    assert_eq!(lines(&shell, &mut cx), before);
+    cluster.exec_say(1, ExecEvent::Ended(ExecEnd::Replaced));
+    cx.run_until_parked();
+    assert!(said(&shell, &mut cx).starts_with("Replaced"));
+    assert_eq!(lines(&shell, &mut cx), before);
 }
 
 /// As in any terminal. The code is that of the last command, so it says

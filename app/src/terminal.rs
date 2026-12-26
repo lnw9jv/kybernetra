@@ -298,12 +298,10 @@ impl TerminalView {
 
     /// Opens a session in the same container of the same Pod.
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let (columns, rows) = self.term.size();
-        self.term = new_terminal(columns, rows);
         self.state = State::Connecting;
         self.last_sent = None;
         (self.told, self.notice) = (None, None);
-        (self.asked, self.leaving, self.drag) = (None, None, None);
+        (self.asked, self.leaving) = (None, None);
         let (input, receiver) = mpsc::channel(INPUT_QUEUE);
         self.input = Some(input);
         let mut events = self.backend.exec(self.request.clone(), receiver);
@@ -350,6 +348,10 @@ impl TerminalView {
         for event in events {
             match event {
                 ExecEvent::Opened => {
+                    // Only now: a session that does not open leaves the last screen.
+                    let (columns, rows) = self.term.size();
+                    self.term = new_terminal(columns, rows);
+                    self.drag = None;
                     self.state = State::Open;
                     self.tell_size();
                 }
