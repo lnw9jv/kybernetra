@@ -185,13 +185,22 @@ except these:
 | `Cmd-C` | Copy what was selected with the mouse |
 | `Cmd-V` | Paste |
 | `Cmd-↑` `Cmd-↓` | Scroll by a page; the mouse wheel scrolls too |
-| `Cmd-W` | Close the terminal (or click Close) |
+| `Cmd-W` | Close the terminal (or click Close, or the cross of its tab) |
+| `Cmd-1` | Go to Resources, the rest of the app |
+| `Cmd-2` to `Cmd-9` | Go to that terminal |
+| `Cmd-Shift-[` `Cmd-Shift-]` | Go to the tab before or after |
+
+Each terminal has a tab of its own, up to 8. It stays on the cluster it was
+opened on, whatever context you choose in Resources, and goes on while you look
+at something else. After one closes you are back in Resources, never in another
+terminal.
 
 `Cmd-W` and `Cmd-Q` warn while a session is open; the same key again, once
 released, ends it. `Ctrl-D` or `exit` leaves the shell and closes the terminal
 without asking. If a session ends in any other way, its last screen stays with
 the reason, and `Enter` opens a new one. That includes an `exit` right after a
-command was killed (code 137 or 143), which looks the same as a killed shell.
+command was killed (code 137 or 143), which looks the same as a killed shell, and
+a shell that ended while its tab was not on screen.
 
 Text of several lines, which would run as it is pasted, takes `Cmd-V` twice
 unless the program can tell pasted text from typed.

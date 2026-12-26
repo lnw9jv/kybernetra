@@ -3,6 +3,7 @@
 mod chooser;
 pub mod logs;
 pub mod shell;
+pub mod tabs;
 pub mod terminal;
 pub mod topology;
 pub mod yaml;

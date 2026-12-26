@@ -237,18 +237,24 @@ impl YamlPane {
         }
     }
 
-    /// Whether `how` may go ahead: there is no changed draft and no apply under
-    /// way, or the user was just warned about leaving it this way.
-    pub fn may_leave(&mut self, how: Leave, cx: &App) -> bool {
-        let Some(shown) = self.shown() else {
-            return true;
+    /// Whether leaving would lose a changed draft, or the answer to an apply.
+    pub fn is_at_stake(&self, cx: &App) -> bool {
+        let Some(Ok(shown)) = &self.result else {
+            return false;
         };
-        let changed = shown.editor.read(cx).value().as_ref() != shown.manifest.text;
-        let Some(draft) = shown
-            .draft
-            .as_mut()
-            .filter(|draft| changed || matches!(draft.review, Some(Reviewing::Applying { .. })))
-        else {
+        shown.draft.as_ref().is_some_and(|draft| {
+            matches!(draft.review, Some(Reviewing::Applying { .. }))
+                || shown.editor.read(cx).value().as_ref() != shown.manifest.text
+        })
+    }
+
+    /// Whether `how` may go ahead: nothing is at stake, or the user was just
+    /// warned about leaving it this way.
+    pub fn may_leave(&mut self, how: Leave, cx: &App) -> bool {
+        if !self.is_at_stake(cx) {
+            return true;
+        }
+        let Some(draft) = self.shown().and_then(|shown| shown.draft.as_mut()) else {
             return true;
         };
         if draft.leaving == Some(how) {
@@ -591,7 +597,7 @@ impl YamlPane {
         let close = outlined_button("yaml-close", "Close", border, hover).on_click(cx.listener(
             |this, _, window, cx| {
                 this.yaml_close(&YamlClose, window, cx);
-                this.let_go(|how| how == Leave::Close, cx); // a click holds nothing down
+                this.let_go(|how| how == Leave::Close); // a click holds nothing down
             },
         ));
         let button = |id, label| outlined_button(id, label, border, hover);
@@ -636,7 +642,7 @@ impl YamlPane {
             };
             button("yaml-back", label).on_click(cx.listener(|this, _, window, cx| {
                 this.yaml_back(&YamlBack, window, cx);
-                this.let_go(|how| how == Leave::Back, cx);
+                this.let_go(|how| how == Leave::Back);
             }))
         });
         let secret = match &self.result {

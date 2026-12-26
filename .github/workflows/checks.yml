@@ -1,0 +1,36 @@
+name: Rust checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    runs-on: macos-latest
+    env:
+      ZIG: zig-aarch64-macos-0.17.1
+      ZIG_SHA256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore libghostty-vt
+        id: ghostty
+        uses: actions/cache@v4
+        with:
+          path: target/libghostty-vt/1.1.0
+          key: libghostty-vt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('terminal/scripts/build-libghostty-vt.sh') }}
+      - name: Build libghostty-vt
+        if: steps.ghostty.outputs.cache-hit != 'true'
+        run: |
+          curl --fail --location --output "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/0.17.1/$ZIG.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 -c -
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/$ZIG:$PATH" terminal/scripts/build-libghostty-vt.sh
+      - name: Check workspace with synthetic fixtures
+        run: |
+          unset KUBECONFIG
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace

@@ -225,8 +225,9 @@ async fn closing_warns_once_and_ends_only_that_session(cx: &mut TestAppContext) 
     cx.simulate_input("x");
     assert!(said(&shell, &mut cx).starts_with("Connected"));
     keys(&mut cx, "cmd-w cmd-q");
-    assert!(said(&shell, &mut cx).starts_with("A session is open. Cmd-Q"));
-    keys(&mut cx, "cmd-w cmd-w");
+    let quitting = shell.read_with(&cx, |shell, cx| shell.quit_warning(cx));
+    assert!(quitting.unwrap().contains("1 terminal is open"));
+    keys(&mut cx, "cmd-w");
     assert!(!is_shown(&shell, &cx));
     assert_eq!(cluster.active_requests(), before);
     // The keys are the panel's again.
@@ -342,8 +343,7 @@ async fn leaving_the_shell_closes_the_terminal(cx: &mut TestAppContext) {
             keys(&mut cx, leave);
         } else {
             cx.simulate_input(leave);
-            // Still held when the terminal is gone.
-            keys(&mut cx, "enter enter enter");
+            keys(&mut cx, "enter");
         }
         assert!(!is_shown(&shell, &cx), "{leave}");
         assert_eq!(cluster.active_requests(), before, "{leave}");
@@ -519,18 +519,16 @@ async fn several_lines_are_pasted_only_when_asked_twice(cx: &mut TestAppContext)
 async fn a_warning_that_replaces_another_takes_it_back(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster) = terminal(cx).await;
     cx.write_to_clipboard(ClipboardItem::new_string("one\ntwo".into()));
-    for close in ["cmd-w", "cmd-q"] {
-        keys(&mut cx, close);
-        assert!(said(&shell, &mut cx).contains("session is open"));
-        keys(&mut cx, "cmd-v");
-        assert!(said(&shell, &mut cx).starts_with("Not pasted yet"));
-        keys(&mut cx, close);
-        assert!(is_shown(&shell, &cx), "{close} was not warned about last");
-        assert!(said(&shell, &mut cx).contains("session is open"));
-        keys(&mut cx, "cmd-v");
-        assert!(said(&shell, &mut cx).starts_with("Not pasted yet"));
-        assert_eq!(typed(&cluster), b"");
-    }
+    keys(&mut cx, "cmd-w");
+    assert!(said(&shell, &mut cx).contains("session is open"));
+    keys(&mut cx, "cmd-v");
+    assert!(said(&shell, &mut cx).starts_with("Not pasted yet"));
+    keys(&mut cx, "cmd-w");
+    assert!(is_shown(&shell, &cx), "closing was not warned about last");
+    assert!(said(&shell, &mut cx).contains("session is open"));
+    keys(&mut cx, "cmd-v");
+    assert!(said(&shell, &mut cx).starts_with("Not pasted yet"));
+    assert_eq!(typed(&cluster), b"");
     keys(&mut cx, "cmd-v");
     assert_eq!(typed(&cluster), b"one\rtwo");
     keys(&mut cx, "cmd-w cmd-w");

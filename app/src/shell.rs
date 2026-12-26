@@ -8,12 +8,12 @@ use futures::StreamExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyUpEvent, ModifiersChangedEvent,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Rems, Render, ScrollHandle,
-    ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, actions, div, point, prelude::FluentBuilder as _, px, rems,
-    uniform_list,
+    Action, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent,
+    ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Rems,
+    Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription,
+    Task, UniformListScrollHandle, Window, actions, div, point, prelude::FluentBuilder as _, px,
+    rems, uniform_list,
 };
 use kybernetra::catalog::{Resource, display_label, display_labels, suggestion_labels};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
@@ -27,7 +27,8 @@ use kybernetra::topology::{Kind, ObjectRef};
 use kybernetra_cluster::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
 
 use crate::logs::{LogPane, LogSummary, Reading, end_text};
-use crate::terminal::{ContainerPick, TerminalClosed, TerminalView};
+use crate::tabs::{MAX_TERMINALS, Tabs};
+use crate::terminal::{ContainerPick, TerminalEvent, TerminalView};
 use crate::topology::{self as view, Item, SNAPSHOT_NOTE};
 use crate::yaml::{Leave, Stage, YamlPane, YamlSummary};
 
@@ -51,6 +52,8 @@ actions!(
         DetailsRefresh,
         OpenLogs,
         OpenTerminal,
+        NextTab,
+        PreviousTab,
         PickUp,
         PickDown,
         PickConfirm,
@@ -80,9 +83,19 @@ actions!(
     ]
 );
 
+/// Shows a tab, counted from Resources, which is 0.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = kybernetra, no_json)]
+struct ShowTab(usize);
+
 /// Register after `gpui_kit::init`: the picker keys sit at the same depth as
 /// the kit's `Input` bindings and win because they are added later.
 pub fn bind_keys(cx: &mut App) {
+    let numbers = [
+        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+    ];
+    let show = |(tab, key)| KeyBinding::new(key, ShowTab(tab), Some("Shell"));
+    cx.bind_keys(numbers.into_iter().enumerate().map(show));
     cx.bind_keys([
         KeyBinding::new(":", OpenPicker, Some("ResourceView")),
         KeyBinding::new("up", PickerUp, Some("Picker > Input")),
@@ -92,6 +105,9 @@ pub fn bind_keys(cx: &mut App) {
         // Not printable, so they work from anywhere; only `:` needs ResourceView.
         KeyBinding::new("cmd-k", SwitchContext, Some("Shell")),
         KeyBinding::new("cmd-r", Retry, Some("Shell")),
+        // Cmd-Shift-[ and Cmd-Shift-], as macOS reports them.
+        KeyBinding::new("cmd-{", PreviousTab, Some("Shell")),
+        KeyBinding::new("cmd-}", NextTab, Some("Shell")),
         KeyBinding::new("up", SelectorUp, Some("ContextSelector")),
         KeyBinding::new("down", SelectorDown, Some("ContextSelector")),
         KeyBinding::new("enter", SelectorConfirm, Some("ContextSelector")),
@@ -316,8 +332,15 @@ pub struct Shell {
     /// The question which container to open a terminal in.
     picking: Option<ContainerPick>,
     pick_focus: FocusHandle,
-    /// The open terminal, which takes their place as well.
-    terminal: Option<(Entity<TerminalView>, Subscription)>,
+    tabs: Tabs,
+    /// Whether the details panel had the keys when Resources was left.
+    panel_had_keys: bool,
+    /// Has the keys after a shell was left, so that its last key, still down,
+    /// does nothing in what comes into view.
+    landing_focus: FocusHandle,
+    /// Quitting was just warned about in a line of its own, and whether its key
+    /// was let go.
+    quitting: Option<bool>,
     selector_focus: FocusHandle,
     table_focus: FocusHandle,
     details_focus: FocusHandle,
@@ -400,11 +423,27 @@ impl Shell {
         })
         .detach();
         let shell = cx.weak_entity();
+        // Going on with something else takes a warning about quitting back. An
+        // element would not hear of keys that are bound to an action.
+        App::intercept_keystrokes(cx, move |event, _, cx| {
+            if event.keystroke.modifiers.platform {
+                return;
+            }
+            shell
+                .update(cx, |shell, cx| {
+                    if shell.quitting.take().is_some() {
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+        let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             shell
                 .update(cx, |shell, cx| {
-                    let leave = shell.may_leave(Leave::Quit, cx);
-                    shell.let_go(|how| how == Leave::Quit, cx); // a click holds nothing down
+                    let leave = shell.may_quit(cx);
+                    shell.let_go(|how| how == Leave::Quit); // a click holds nothing down
                     leave
                 })
                 .unwrap_or(true)
@@ -413,7 +452,7 @@ impl Shell {
         // an action on the window is skipped while the window is not active.
         let (shell, handle) = (cx.weak_entity(), window.window_handle());
         App::on_action(cx, move |_: &crate::Quit, cx| {
-            let ask = shell.update(cx, |shell, cx| shell.may_leave(Leave::Quit, cx));
+            let ask = shell.update(cx, |shell, cx| shell.may_quit(cx));
             if ask.unwrap_or(true) {
                 return cx.propagate();
             }
@@ -442,7 +481,10 @@ impl Shell {
             yaml_focus: cx.focus_handle(),
             picking: None,
             pick_focus: cx.focus_handle(),
-            terminal: None,
+            tabs: Tabs::default(),
+            panel_had_keys: false,
+            landing_focus: cx.focus_handle(),
+            quitting: None,
             selector_focus,
             table_focus,
             details_focus,
@@ -532,8 +574,7 @@ impl Shell {
         let lost_focus = self.picker.is_some()
             || self.logs.is_some()
             || self.yaml.is_some()
-            || self.picking.is_some()
-            || self.terminal.is_some();
+            || self.picking.is_some();
         self.connect(entry, ticket, cx);
         if lost_focus {
             self.table_focus.focus(window, cx);
@@ -558,7 +599,6 @@ impl Shell {
         self.logs = None;
         self.yaml = None;
         self.picking = None;
-        self.terminal = None;
         self.backend = None;
         self.picker = None;
         self.clear_highlights();
@@ -1017,7 +1057,7 @@ impl Shell {
 
     fn open_picker(&mut self, _: &OpenPicker, window: &mut Window, cx: &mut Context<Self>) {
         // The log view is left with Escape, not by going to another kind.
-        if self.logs.is_some() || self.picking.is_some() || self.terminal.is_some() {
+        if self.logs.is_some() || self.picking.is_some() || self.tabs.shown().is_some() {
             return;
         }
         // So is the YAML view, whose search field also takes a colon as text.
@@ -1222,6 +1262,17 @@ impl Shell {
             .session
             .target()
             .map_or_else(String::new, |target| target.context.clone());
+        self.pick_focus.focus(window, cx);
+        cx.notify();
+        if self.tabs.is_full() {
+            let text = format!("{MAX_TERMINALS} terminals are open, the most there can be.");
+            self.picking = Some(ContainerPick::refused(
+                context,
+                pod,
+                text + " Close one first.",
+            ));
+            return;
+        }
         let containers = backend.containers(pod.clone());
         let task = cx.spawn_in(window, async move |this, cx| {
             let found = containers.await;
@@ -1230,7 +1281,8 @@ impl Shell {
                     return;
                 };
                 pick.listed(found);
-                if pick.is_only_one() {
+                // Not from under another terminal, which has the keys.
+                if pick.is_only_one() && this.tabs.shown().is_none() {
                     this.start_terminal(0, window, cx);
                 }
                 cx.notify();
@@ -1238,8 +1290,6 @@ impl Shell {
             .ok();
         });
         self.picking = Some(ContainerPick::new(context, pod, task));
-        self.pick_focus.focus(window, cx);
-        cx.notify();
     }
 
     pub(crate) fn start_terminal(
@@ -1256,17 +1306,114 @@ impl Shell {
         };
         let context = pick.context.clone();
         let view = cx.new(|cx| TerminalView::new(context, request, backend, window, cx));
-        let closed = cx.subscribe_in(&view, window, |this, _, _: &TerminalClosed, window, cx| {
-            this.terminal = None;
-            // Or an Enter still held from `exit` would follow the link.
-            this.link_highlight = None;
-            this.details_focus.focus(window, cx);
-            cx.notify();
-        });
-        view.focus_handle(cx).focus(window, cx);
+        let events = cx.subscribe_in(&view, window, Self::terminal_event);
         self.picking = None;
-        self.terminal = Some((view, closed));
+        self.panel_had_keys = true; // `t` was pressed there
+        self.quitting = None;
+        view.focus_handle(cx).focus(window, cx);
+        self.tabs.add(view, events);
         cx.notify();
+    }
+
+    fn terminal_event(
+        &mut self,
+        view: &Entity<TerminalView>,
+        event: &TerminalEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Closing shows the tab first, so this one's shell ended by itself. What
+        // it said last has not been read, so it stays, and its tab says so.
+        if self.tabs.shown() != Some(view) {
+            return;
+        }
+        self.tabs.remove_shown();
+        // There is room now.
+        self.picking.take_if(|pick| pick.is_refusal);
+        match event {
+            TerminalEvent::Left => self.landing_focus.focus(window, cx),
+            TerminalEvent::Closed => self.focus_resources(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Shows a tab, counted from Resources, which is 0, and gives it the keys.
+    pub(crate) fn show_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let from_resources = self.tabs.shown().is_none();
+        if !self.tabs.show(tab) {
+            return;
+        }
+        self.quitting = None;
+        if from_resources {
+            if self.picker.take().is_some() {
+                self.restore_picker_focus(window, cx);
+            }
+            // Right after a shell was left, nothing in Resources has them yet.
+            if !self.landing_focus.is_focused(window) {
+                // The question about a container was asked from the panel.
+                self.panel_had_keys =
+                    self.picking.is_some() || self.details_focus.is_focused(window);
+            }
+        }
+        match self.tabs.shown() {
+            Some(view) => view.focus_handle(cx).focus(window, cx),
+            None => self.focus_resources(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Gives the keys back to what Resources shows.
+    fn focus_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = if self.session.target().is_none() {
+            &self.selector_focus
+        } else if self.logs.is_some() {
+            &self.logs_focus
+        } else if self.picking.is_some() {
+            &self.pick_focus
+        } else if self.yaml.is_some() {
+            &self.yaml_focus
+        } else if self.panel_had_keys && self.session.detail().is_some() {
+            &self.details_focus
+        } else {
+            &self.table_focus
+        };
+        focus.focus(window, cx);
+        self.focus_yaml(window, cx);
+    }
+
+    /// A key while nothing has them. One still down does nothing; any other
+    /// goes where it would have gone.
+    fn landing_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if event.is_held {
+            return;
+        }
+        self.focus_resources(window, cx);
+        let keystroke = event.keystroke.clone();
+        // Not from within the key it repeats.
+        window.defer(cx, move |window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        });
+    }
+
+    fn show_tab_action(&mut self, tab: &ShowTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(tab.0, window, cx);
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(self.tabs.next(true), window, cx);
+    }
+
+    fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(self.tabs.next(false), window, cx);
+    }
+
+    /// Its cross. It is shown first, for the warning is there.
+    pub(crate) fn close_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(tab, window, cx);
+        if let Some(view) = self.tabs.shown().cloned() {
+            view.update(cx, |view, cx| view.close_click(window, cx));
+        }
     }
 
     fn pick_step(&mut self, down: bool, cx: &mut Context<Self>) {
@@ -1301,8 +1448,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// The terminal on screen.
     pub fn terminal(&self) -> Option<Entity<TerminalView>> {
-        self.terminal.as_ref().map(|(view, _)| view.clone())
+        self.tabs.shown().cloned()
+    }
+
+    /// What the tabs say, and which is on screen.
+    pub fn tabs(&self, cx: &App) -> (Vec<String>, usize) {
+        self.tabs.summary(cx)
     }
 
     /// The containers to choose from and what is said about them, while choosing.
@@ -1573,20 +1726,54 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the YAML view or the terminal lets go. If not, it now says why.
+    /// Whether the YAML view lets go. If not, it now says why.
     pub(crate) fn may_leave(&mut self, how: Leave, cx: &mut Context<Self>) -> bool {
         cx.notify();
-        if let Some((terminal, _)) = &self.terminal {
-            return terminal.update(cx, |terminal, cx| terminal.may_leave(how, cx));
-        }
         self.yaml
             .as_mut()
             .is_none_or(|pane| pane.may_leave(how, cx))
     }
 
-    pub(crate) fn let_go(&mut self, of: impl Fn(Leave) -> bool, cx: &mut Context<Self>) {
-        if let Some((terminal, _)) = &self.terminal {
-            terminal.update(cx, |terminal, _| terminal.let_go(&of));
+    /// Whether to quit. If not, a warning is now on screen, one for all tabs.
+    fn may_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.quit_warning(cx).is_none() {
+            self.quitting = None;
+            // Only its own view is concerned, and on screen.
+            return self.may_leave(Leave::Quit, cx);
+        }
+        cx.notify();
+        *self.quitting.get_or_insert(false)
+    }
+
+    /// What quitting would end, unless the YAML view is all there is to it and
+    /// can say so itself.
+    pub fn quit_warning(&self, cx: &App) -> Option<String> {
+        let sessions = self.tabs.sessions(cx);
+        let draft = self.yaml.as_ref().is_some_and(|pane| pane.is_at_stake(cx));
+        if sessions == 0 && (!draft || self.tabs.shown().is_none()) {
+            return None;
+        }
+        let terminals = match sessions {
+            0 => None,
+            1 => Some("1 terminal is open".to_owned()),
+            n => Some(format!("{n} terminals are open")),
+        };
+        let draft = draft.then(|| "the YAML view in Resources has a change".to_owned());
+        let parts: Vec<_> = terminals.into_iter().chain(draft).collect();
+        let text = parts.join(", and ");
+        Some(format!(
+            "Not quit yet: {text}. Cmd-Q or closing the window again quits all the same."
+        ))
+    }
+
+    /// Whether [`Self::quit_warning`] is on screen.
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.is_some()
+    }
+
+    pub(crate) fn let_go(&mut self, of: impl Fn(Leave) -> bool) {
+        if let Some(let_go) = &mut self.quitting {
+            *let_go |= of(Leave::Quit);
         }
         if let Some(pane) = &mut self.yaml {
             pane.let_go(of);
@@ -1594,7 +1781,10 @@ impl Shell {
     }
 
     pub(crate) fn cmd_up(&mut self, cx: &mut Context<Self>) {
-        if let Some((terminal, _)) = &self.terminal {
+        if let Some(let_go) = &mut self.quitting {
+            *let_go = true;
+        }
+        if let Some(terminal) = self.tabs.shown() {
             terminal.update(cx, |terminal, _| terminal.cmd_up());
         }
         if let Some(pane) = &mut self.yaml {
@@ -1745,7 +1935,7 @@ impl Shell {
     }
 
     fn retry_action(&mut self, _: &Retry, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal.is_none() && self.may_leave(Leave::Reconnect, cx) {
+        if self.tabs.shown().is_none() && self.may_leave(Leave::Reconnect, cx) {
             self.retry(window, cx);
         }
     }
@@ -1756,7 +1946,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.terminal.is_none() && self.may_leave(Leave::SwitchContext, cx) {
+        if self.tabs.shown().is_none() && self.may_leave(Leave::SwitchContext, cx) {
             self.switch_context(window, cx);
         }
     }
@@ -2445,7 +2635,13 @@ impl Render for Shell {
             .picker
             .as_ref()
             .map(|ui| self.render_picker(ui, window, cx));
-        let main = if self.session.target().is_none() {
+        let terminal = self.tabs.shown().cloned();
+        let on_terminal = terminal.is_some();
+        let tabs = self.tabs.render(cx);
+        let quitting = self.quitting.and_then(|_| self.quit_warning(cx));
+        let main = if let Some(terminal) = terminal {
+            div().size_full().child(terminal)
+        } else if self.session.target().is_none() {
             self.render_selector(cx)
         } else if let Some(pane) = &self.logs {
             pane.render(window, cx)
@@ -2464,8 +2660,6 @@ impl Render for Shell {
                 .on_action(cx.listener(Self::logs_end))
                 .on_action(cx.listener(Self::logs_left))
                 .on_action(cx.listener(Self::logs_right))
-        } else if let Some((terminal, _)) = &self.terminal {
-            div().size_full().child(terminal.clone())
         } else if let Some(pick) = &self.picking {
             pick.render(cx)
                 .key_context("ContainerPick")
@@ -2498,14 +2692,17 @@ impl Render for Shell {
             .key_context("Shell")
             .on_action(cx.listener(Self::switch_context_action))
             .on_action(cx.listener(Self::retry_action))
+            .on_action(cx.listener(Self::show_tab_action))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::previous_tab))
             .relative()
             .size_full()
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
                 this.swallow_click = false; // each press starts clean
             }))
-            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 if event.keystroke.key == "escape" {
-                    this.let_go(|how| how == Leave::Back, cx);
+                    this.let_go(|how| how == Leave::Back);
                 }
             }))
             // macOS reports no key-up while Cmd is down.
@@ -2522,18 +2719,44 @@ impl Render for Shell {
             }))
             .bg(background)
             .text_color(foreground)
-            .child(
+            .children(tabs)
+            .children(quitting.map(|warning| {
                 div()
+                    .debug_selector(|| "quit-warning".into())
                     .flex_none()
                     .px_3()
-                    .py_2()
+                    .py_1()
                     .border_b_1()
                     .border_color(border)
-                    .child(target_text(
-                        "shell-target",
-                        rems(5.),
-                        status_line(&self.session),
-                    )),
+                    .child(warning)
+            }))
+            // A terminal names its own cluster, which may be another one.
+            .when(!on_terminal, |shell| {
+                shell.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(target_text(
+                            "shell-target",
+                            rems(5.),
+                            status_line(&self.session),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .track_focus(&self.landing_focus)
+                    .on_key_down(cx.listener(Self::landing_key))
+                    .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                        // The Enter of `exit`, or Ctrl-D. One typed before it
+                        // may come up while that is still down.
+                        if matches!(event.keystroke.key.as_str(), "enter" | "d") {
+                            this.focus_resources(window, cx);
+                        }
+                    })),
             )
             .child(
                 // Text inputs must stay outside this context so `:` reaches them.

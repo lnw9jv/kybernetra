@@ -26,7 +26,6 @@ use kybernetra_terminal::{Cell, CellPx, Key, Mods, Point, Rgb, Row, Screen, Scro
 use crate::chooser;
 use crate::logs::end_text as pod_text;
 use crate::shell::{PickCancel, Shell, failure_message, outlined_button, target_text};
-use crate::yaml::Leave;
 
 actions!(
     terminal,
@@ -81,8 +80,10 @@ pub(crate) struct ContainerPick {
     pub containers: Vec<Container>,
     highlight: usize,
     scroll: ScrollHandle,
-    /// Why the containers could not be read.
-    failed: Option<LogEnd>,
+    /// It was not asked, for want of room for another terminal.
+    pub is_refusal: bool,
+    /// Why there is nothing to choose.
+    failed: Option<String>,
     /// Dropping it cancels the read.
     _task: Task<()>,
 }
@@ -95,15 +96,25 @@ impl ContainerPick {
             containers: Vec::new(),
             highlight: 0,
             scroll: ScrollHandle::new(),
+            is_refusal: false,
             failed: None,
             _task: task,
+        }
+    }
+
+    /// Says `reason` instead of asking.
+    pub fn refused(context: String, pod: ObjectRef, reason: String) -> Self {
+        ContainerPick {
+            is_refusal: true,
+            failed: Some(reason),
+            ..Self::new(context, pod, Task::ready(()))
         }
     }
 
     pub fn listed(&mut self, found: Result<Vec<Container>, LogEnd>) {
         match found {
             Ok(found) => self.containers = found,
-            Err(end) => self.failed = Some(end),
+            Err(end) => self.failed = Some(pod_text(&end)),
         }
     }
 
@@ -131,7 +142,7 @@ impl ContainerPick {
 
     fn status(&self) -> Option<String> {
         match &self.failed {
-            Some(end) => Some(pod_text(end)),
+            Some(reason) => Some(reason.clone()),
             None if self.containers.is_empty() => Some("Loading\u{2026}".into()),
             None => Some("Which container?".into()),
         }
@@ -183,8 +194,12 @@ impl ContainerPick {
     }
 }
 
-/// The user closed the view, or left the shell.
-pub struct TerminalClosed;
+pub enum TerminalEvent {
+    /// The user closed the view.
+    Closed,
+    /// The user left the shell, as with `exit`. A key may still be down.
+    Left,
+}
 
 /// What a terminal says, readable without a window.
 #[derive(Clone, PartialEq, Eq)]
@@ -219,8 +234,8 @@ pub struct TerminalView {
     notice: Option<String>,
     /// Several lines waiting for a second Cmd-V, and whether Cmd was let go.
     asked: Option<(String, bool)>,
-    /// The way out that was just warned about, and whether its key was let go.
-    leaving: Option<(Leave, bool)>,
+    /// Closing was just warned about, and whether its key was let go.
+    leaving: Option<bool>,
     focus: FocusHandle,
     cell: Size<Pixels>,
     /// Where the cells were last drawn.
@@ -234,7 +249,7 @@ pub struct TerminalView {
     cursor: Option<(u16, u16)>,
 }
 
-impl EventEmitter<TerminalClosed> for TerminalView {}
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -354,7 +369,7 @@ impl TerminalView {
                         _ => false,
                     };
                     if left {
-                        cx.emit(TerminalClosed);
+                        cx.emit(TerminalEvent::Left);
                     }
                     self.state = State::Ended(end);
                     self.input = None;
@@ -366,7 +381,7 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         matches!(self.state, State::Open)
     }
 
@@ -543,43 +558,32 @@ impl TerminalView {
         }
     }
 
-    /// Whether `how` may go ahead: no session is open, or the user was just
-    /// warned about leaving it this way.
-    pub(crate) fn may_leave(&mut self, how: Leave, cx: &mut Context<Self>) -> bool {
-        cx.notify();
-        if !self.is_open() {
-            return true;
-        }
-        if let Some((warned, let_go)) = self.leaving
-            && warned == how
-        {
-            return let_go;
-        }
-        self.leaving = Some((how, false));
-        (self.notice, self.asked) = (None, None);
-        false
-    }
-
-    /// The key was released that asks for the ways out in `of`.
-    pub(crate) fn let_go(&mut self, of: impl Fn(Leave) -> bool) {
-        if let Some((how, let_go)) = &mut self.leaving
-            && of(*how)
-        {
-            *let_go = true;
-        }
-    }
-
     /// Cmd is up, so its next press is a new one.
     pub(crate) fn cmd_up(&mut self) {
-        self.let_go(|_| true);
+        if let Some(let_go) = &mut self.leaving {
+            *let_go = true;
+        }
         if let Some((_, let_go)) = &mut self.asked {
             *let_go = true;
         }
     }
 
+    /// Closes unless a session is open that was not just warned about.
     fn close(&mut self, _: &TerminalClose, _: &mut Window, cx: &mut Context<Self>) {
-        if self.may_leave(Leave::Close, cx) {
-            cx.emit(TerminalClosed);
+        if !self.is_open() || self.leaving == Some(true) {
+            cx.emit(TerminalEvent::Closed);
+        } else if self.leaving.is_none() {
+            self.leaving = Some(false);
+            (self.notice, self.asked) = (None, None);
+        }
+        cx.notify();
+    }
+
+    /// The same by mouse, which holds nothing down.
+    pub(crate) fn close_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(&TerminalClose, window, cx);
+        if let Some(let_go) = &mut self.leaving {
+            *let_go = true;
         }
     }
 
@@ -602,7 +606,18 @@ impl TerminalView {
         self.tell_size();
     }
 
-    fn header(&self) -> String {
+    /// The name of its tab, and the line below. The Pod comes first: many
+    /// containers are called `app`, and a narrow tab cuts off the rest.
+    pub(crate) fn tab(&self) -> (String, String) {
+        let ended = match self.state {
+            State::Ended(_) => "ended, ",
+            _ => "",
+        };
+        let place = format!("{ended}{}, {}", self.request.container, self.context);
+        (self.request.pod.name.clone(), place)
+    }
+
+    pub(crate) fn header(&self) -> String {
         let pod = &self.request.pod;
         format!(
             "Cluster {}   Namespace {}   Pod {}   Container {}",
@@ -611,12 +626,8 @@ impl TerminalView {
     }
 
     fn status(&self) -> String {
-        match self.leaving {
-            Some((Leave::Quit, _)) => {
-                return "A session is open. Cmd-Q or closing the window again ends it.".into();
-            }
-            Some(_) => return "This session is open. Cmd-W or Close again ends it.".into(),
-            None => {}
+        if self.leaving.is_some() {
+            return "This session is open. Cmd-W or Close again ends it.".into();
         }
         if let Some(notice) = &self.notice {
             return notice.clone();
@@ -837,8 +848,7 @@ impl Render for TerminalView {
         let (muted, border, hover) = (theme.muted_foreground, theme.border, theme.list_hover);
         let close = outlined_button("terminal-close", "Close", border, hover).on_click(
             cx.listener(|this, _, window, cx| {
-                this.close(&TerminalClose, window, cx);
-                this.let_go(|how| how == Leave::Close); // a click holds nothing down
+                this.close_click(window, cx);
             }),
         );
 
