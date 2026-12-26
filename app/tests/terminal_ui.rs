@@ -211,6 +211,35 @@ async fn a_connection_that_just_ends_is_reported(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn closing_while_connecting_warns(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = pod_panel(cx, 2).await;
+    let before = cluster.active_requests();
+    let _gate = cluster.hold_exec();
+    keys(&mut cx, "t");
+    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_keystrokes("cmd-w cmd-w");
+    assert!(is_shown(&shell, &cx));
+    assert!(said(&shell, &mut cx).contains("shell may"));
+    cx.simulate_modifiers_change(Modifiers::none());
+    keys(&mut cx, "cmd-w");
+    assert!(!is_shown(&shell, &cx));
+    assert_eq!(cluster.active_requests(), before);
+}
+
+#[gpui_kit::test]
+async fn quitting_while_connecting_warns(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = pod_panel(cx, 2).await;
+    let _gate = cluster.hold_exec();
+    keys(&mut cx, "t cmd-1");
+    cx.simulate_modifiers_change(Modifiers::command());
+    cx.simulate_keystrokes("cmd-q cmd-q");
+    assert!(shell.read_with(&cx, |shell, _| shell.is_quitting()));
+    assert!(!cx.simulate_close());
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert!(cx.simulate_close());
+}
+
+#[gpui_kit::test]
 async fn closing_warns_once_and_ends_only_that_session(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster) = pod_panel(cx, 2).await;
     let before = cluster.active_requests();

@@ -4,6 +4,7 @@
 mod backend;
 mod contexts;
 mod discovery;
+mod exec;
 mod logs;
 mod manifest;
 mod topology;

@@ -87,6 +87,25 @@ rules:
     verbs: [get, update]
 ```
 
+Opening a terminal needs `get` on `pods`, and both `get` and `create` on
+`pods/exec`. Whoever has these can do in the container whatever its own user can,
+and read its Secrets:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kybernetra-terminal
+  namespace: payments
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [get, create]
+```
+
 Tables ask for names and metadata only, so listing Secrets does not download
 their values.
 
@@ -139,7 +158,8 @@ Suppose a Pod starts crashing after a configuration change. The prototype suppor
    a name or UID stay visible but cannot open details.
 2. **Read the container's log.** From the Pod's details press `l`; with more
    than one container, pick one. In the staging demo, `p` shows checkout's
-   previous run, which ends in the crash. A terminal works in the demo so far.
+   previous run, which ends in the crash. Press `t` for a
+   terminal in the container.
 3. **Review a fix.** Edit a YAML draft, compare it with the live object, and
    run a server-side dry run. Check the cluster, namespace, kind, and name
    before confirming the apply. If a conflict occurs, the editor keeps your
@@ -173,10 +193,7 @@ looks like a quiet container.
 
 ## Open a terminal in a container
 
-**So far only in the demo contexts, where the shell is synthetic.** In a real
-cluster the view says that it is not available yet.
-
-Press `t` in a Pod's details, or click Terminal; with more than one container,
+In the demo contexts the shell is synthetic and touches nothing. Press `t` in a Pod's details, or click Terminal; with more than one container,
 pick one. Every key then goes to the container, `Esc`, `Tab` and `:` included,
 except these:
 
@@ -195,12 +212,23 @@ opened on, whatever context you choose in Resources, and goes on while you look
 at something else. After one closes you are back in Resources, never in another
 terminal.
 
-`Cmd-W` and `Cmd-Q` warn while a session is open; the same key again, once
-released, ends it. `Ctrl-D` or `exit` leaves the shell and closes the terminal
-without asking. If a session ends in any other way, its last screen stays with
+`Cmd-W` and `Cmd-Q` warn while a terminal is connecting or connected. Release
+the key and press it again to confirm. `Ctrl-D` or `exit` leaves the shell and
+closes the terminal without asking. If a session ends in any other way, its last screen stays with
 the reason, and `Enter` opens a new one. That includes an `exit` right after a
 command was killed (code 137 or 143), which looks the same as a killed shell, and
 a shell that ended while its tab was not on screen.
+
+**Leave with `Ctrl-D` or `exit` where you can.** Closing a terminal, quitting the
+app or losing the connection ends only the connection: Kubernetes leaves the shell
+and what it runs in the container until the container stops. `kubectl exec` does the
+same.
+
+The app checks that the Pod is still the one you chose, before the shell opens and
+again after, and never opens one again by itself. It starts `bash` where the image
+has it, otherwise `sh`; an image without either has no terminal. In an image that
+sets no `LANG`, `bash` may show Thai as codes while you type; it is sent correctly.
+A network that dies silently is noticed after a minute.
 
 Text of several lines, which would run as it is pasted, takes `Cmd-V` twice
 unless the program can tell pasted text from typed.
@@ -262,7 +290,7 @@ The macOS prototype uses Rust, GPUI, GPUI Kit, kube-rs and Tokio.
 | Application and native UI | Rust, GPUI, GPUI Kit |
 | Kubernetes client and async runtime | kube-rs, Tokio |
 | YAML text and highlighting | serde-saphyr, Tree-sitter |
-| Terminal integration | libghostty-vt (demo only so far) |
+| Terminal integration | libghostty-vt |
 
 ## License
 

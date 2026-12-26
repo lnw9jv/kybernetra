@@ -381,7 +381,12 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    // The shell may already be running while we check the Pod UID again.
+    pub(crate) fn has_ended(&self) -> bool {
+        matches!(self.state, State::Ended(_))
+    }
+
+    fn is_open(&self) -> bool {
         matches!(self.state, State::Open)
     }
 
@@ -434,7 +439,7 @@ impl TerminalView {
         if stroke.modifiers.platform || self.preedit.is_some() {
             return;
         }
-        if let State::Ended(_) = self.state {
+        if self.has_ended() {
             // Not the Enter that ended it, still held.
             if stroke.key == "enter" && !event.is_held {
                 cx.stop_propagation();
@@ -568,9 +573,9 @@ impl TerminalView {
         }
     }
 
-    /// Closes unless a session is open that was not just warned about.
+    /// Warn once even if the connection is still opening.
     fn close(&mut self, _: &TerminalClose, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_open() || self.leaving == Some(true) {
+        if self.has_ended() || self.leaving == Some(true) {
             cx.emit(TerminalEvent::Closed);
         } else if self.leaving.is_none() {
             self.leaving = Some(false);
@@ -627,7 +632,12 @@ impl TerminalView {
 
     fn status(&self) -> String {
         if self.leaving.is_some() {
-            return "This session is open. Cmd-W or Close again ends it.".into();
+            if matches!(self.state, State::Connecting) {
+                return "Connecting… Cmd-W again closes this tab. A shell may keep running in the container.".into();
+            }
+            return "This session is open. Cmd-W again leaves its shell running in the container; \
+                    Ctrl-D ends it."
+                .into();
         }
         if let Some(notice) = &self.notice {
             return notice.clone();

@@ -1755,8 +1755,12 @@ impl Shell {
         }
         let terminals = match sessions {
             0 => None,
-            1 => Some("1 terminal is open".to_owned()),
-            n => Some(format!("{n} terminals are open")),
+            1 => Some(
+                "1 terminal is open and its shell may keep running in the container".to_owned(),
+            ),
+            n => Some(format!(
+                "{n} terminals are open and their shells may keep running in the containers"
+            )),
         };
         let draft = draft.then(|| "the YAML view in Resources has a change".to_owned());
         let parts: Vec<_> = terminals.into_iter().chain(draft).collect();

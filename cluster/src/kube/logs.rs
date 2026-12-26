@@ -19,7 +19,7 @@ use super::{classify, plain_reason};
 
 /// The longest a Pod read, or a wait for a previous run's log, may take. As long as
 /// the topology source read, because kube refreshes an expired token inside it.
-const LIMIT: Duration = Duration::from_secs(30);
+pub(super) const LIMIT: Duration = Duration::from_secs(30);
 const TIMEOUT_TEXT: &str = "request timed out";
 /// How often, and how far apart, a Pod that still reads as running is read
 /// again after its log ended: the kubelet reports that a little later.
@@ -30,7 +30,7 @@ const REMOVED: &str = "unable to retrieve container logs for ";
 /// No limit in practice, for the wait that only the user ends.
 const UNLIMITED: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
-async fn get(api: &Api<Pod>, pod: &ObjectRef) -> Result<Pod, LogEnd> {
+pub(super) async fn get(api: &Api<Pod>, pod: &ObjectRef) -> Result<Pod, LogEnd> {
     let action = format!("read pods in {}", pod.namespace);
     let request = || api.get_opt(&pod.name);
     let found = match retried(Instant::now() + LIMIT, request).await {
@@ -75,7 +75,7 @@ fn list(pod: &Pod) -> Vec<Container> {
         .collect()
 }
 
-fn status_of<'a>(pod: &'a Pod, container: &str) -> Option<&'a ContainerStatus> {
+pub(super) fn status_of<'a>(pod: &'a Pod, container: &str) -> Option<&'a ContainerStatus> {
     let status = pod.status.as_ref()?;
     [
         &status.container_statuses,

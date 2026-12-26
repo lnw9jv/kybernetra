@@ -424,6 +424,7 @@ async fn quitting_warns_once_for_all(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("cmd-q cmd-q");
         let text = warning(&shell, &cx).unwrap();
         assert!(text.contains("2 terminals are open"), "{text}");
+        assert!(text.contains("shells may keep running"), "{text}");
         cx.simulate_modifiers_change(Modifiers::none());
     }
     // Typing takes it back.

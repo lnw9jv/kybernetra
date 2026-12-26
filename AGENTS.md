@@ -77,10 +77,13 @@ Treat command mode and live completion as one feature.
 - **Terminal and logs** — Identify the cluster, namespace, Pod, and container
   for each session. Never silently retarget an open session. Close streams
   and release resources when the session ends. A terminal opens with `t` in a
-  Pod's details, so far only in demo contexts. Every key goes to the container
+  Pod's details; `kube::exec` checks the Pod's UID before opening and before the
+  first key. Closing leaves the shell running in the container, as `kubectl` does;
+  say so rather than typing into it to end it. Every key goes to the container
   except Cmd keys: `cmd-c`, `cmd-v`, `cmd-up`/`cmd-down` to scroll, `cmd-w` to
-  close. Closing and quitting warn first, `ctrl-d` and `exit` just close; any
-  other end keeps the screen and says why. Cmd-K and Cmd-R do nothing there.
+  close. Closing and quitting warn even while connecting.
+  `ctrl-d` and `exit` just close. Any other end keeps the screen and says why.
+  Cmd-K and Cmd-R do nothing there.
   Each is a tab with its own connection (`cmd-1` Resources, `cmd-2` to `cmd-9`,
   `cmd-shift-[` and `]`), which nothing in Resources may touch. When one goes
   away, show Resources, never another terminal: a key still down would reach it.

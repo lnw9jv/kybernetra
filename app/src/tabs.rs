@@ -33,7 +33,7 @@ impl Tabs {
 
     /// How many terminals have a session that closing them would end.
     pub fn sessions(&self, cx: &App) -> usize {
-        let open = |(view, _): &&(Entity<TerminalView>, _)| view.read(cx).is_open();
+        let open = |(view, _): &&(Entity<TerminalView>, _)| !view.read(cx).has_ended();
         self.terminals.iter().filter(open).count()
     }
 

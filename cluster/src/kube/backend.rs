@@ -367,12 +367,26 @@ impl Backend for KubeBackend {
 
     fn exec(
         &self,
-        _: ExecRequest,
-        _: futures::channel::mpsc::Receiver<ExecInput>,
+        request: ExecRequest,
+        input: futures::channel::mpsc::Receiver<ExecInput>,
     ) -> BoxStream<'static, ExecEvent> {
-        let text = "terminals work only in the demo contexts so far";
-        let end = ExecEnd::Failed(Failure::Unavailable(text.into()));
-        stream::iter([ExecEvent::Ended(end)]).boxed()
+        let client = self.client.clone();
+        let expires = *client.valid_until();
+        let (tx, mut rx) = mpsc::channel(1);
+        let active = Active::new(&self.active);
+        self.runtime.spawn(async move {
+            let _active = active;
+            super::exec::run(client, request, input, tx).await;
+        });
+        // Dropping this stream drops `rx`, which ends the task above.
+        stream::poll_fn(move |cx| rx.poll_recv(cx))
+            .map(move |event| match event {
+                ExecEvent::Ended(ExecEnd::Failed(failure)) => {
+                    ExecEvent::Ended(ExecEnd::Failed(unless_expired(failure, expires)))
+                }
+                event => event,
+            })
+            .boxed()
     }
 
     fn active_requests(&self) -> usize {
