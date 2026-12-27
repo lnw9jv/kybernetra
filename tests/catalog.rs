@@ -3,7 +3,8 @@ mod common;
 use std::sync::LazyLock;
 
 use kybernetra::catalog::{
-    Resource, display_label, display_labels, suggest, suggest_indices, suggestion_labels,
+    Resource, display_label, display_labels, kind_name, kind_title, suggest, suggest_indices,
+    suggestion_labels,
 };
 
 static ITEMS: LazyLock<Vec<Resource>> = LazyLock::new(common::fixtures);
@@ -196,4 +197,34 @@ fn display_labels_match_display_label_for_every_item() {
         one_by_one.iter().any(|l| l.contains('(')),
         "the fixtures include a shared plural"
     );
+}
+
+#[test]
+fn kind_names_take_the_casing_of_the_kind() {
+    for (kind, plural, name) in [
+        ("ConfigMap", "configmaps", "ConfigMaps"),
+        ("NetworkPolicy", "networkpolicies", "NetworkPolicies"),
+        ("Endpoints", "endpoints", "Endpoints"),
+        ("Ingress", "ingresses", "Ingresses"),
+    ] {
+        assert_eq!(
+            kind_name(&common::resource("", kind, plural, &[], true)),
+            name
+        );
+    }
+}
+
+#[test]
+fn a_title_names_the_group_only_when_needed() {
+    let items = [
+        common::resource("", "Pod", "pods", &[], true),
+        common::resource("a.example", "Widget", "widgets", &[], true),
+        common::resource("b.example", "Widget", "widgets", &[], true),
+        common::resource("", "Event", "events", &[], true),
+        common::resource("events.k8s.io", "Event", "events", &[], true),
+    ];
+    let title = |ix: usize| kind_title(&items[ix], &items);
+    assert_eq!(title(0), "Pods");
+    assert_eq!(title(1), "Widgets (a.example)");
+    assert_eq!(title(3), "Events (core)");
 }

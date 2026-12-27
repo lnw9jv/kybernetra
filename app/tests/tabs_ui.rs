@@ -144,11 +144,11 @@ async fn each_terminal_shows_and_reaches_only_its_own(cx: &mut TestAppContext) {
 async fn a_terminal_outlives_what_happens_in_resources(cx: &mut TestAppContext) {
     let (shell, mut cx, [staging, slow]) = two(cx).await;
     let before = tabs(&shell, &cx).0;
-    // Reconnect, leave the context, come back to the other one.
-    keys(&mut cx, "cmd-1 cmd-r cmd-k up enter cmd-r cmd-k");
+    // Reconnect, and go to the other context.
+    keys(&mut cx, "cmd-1 cmd-r cmd-k up enter cmd-r");
     assert_eq!(tabs(&shell, &cx), (before, 0));
-    // Only the terminals are left, one on each.
-    assert_eq!((staging.active_requests(), slow.active_requests()), (1, 1));
+    // A terminal on each, and the table on `staging`.
+    assert_eq!((staging.active_requests(), slow.active_requests()), (2, 1));
     keys(&mut cx, "cmd-2");
     cx.simulate_input("a");
     // In a terminal these do nothing.
@@ -179,7 +179,8 @@ async fn closing_a_tab_ends_only_its_session(cx: &mut TestAppContext) {
     keys(&mut cx, "cmd-w");
     // Not on to the other terminal, where more keys would do harm.
     assert_eq!((count(&shell, &cx), shown(&shell, &cx)), (1, 0));
-    assert_eq!((staging.active_requests(), slow.active_requests()), (1, 0));
+    // One terminal, and the table of the context in Resources.
+    assert_eq!((staging.active_requests(), slow.active_requests()), (1, 1));
     // Cmd-W does nothing in Resources.
     keys(&mut cx, "cmd-w cmd-w");
     assert_eq!(count(&shell, &cx), 1);
@@ -524,9 +525,9 @@ async fn nine_tabs_fit_the_smallest_window(cx: &mut TestAppContext) {
     for _ in 0..8 {
         keys(&mut cx, "t cmd-1");
     }
-    assert!(cx.debug_bounds("shell-target").is_some());
+    assert!(cx.debug_bounds("title-state").is_some());
     keys(&mut cx, "cmd-9 cmd-q");
-    assert!(cx.debug_bounds("shell-target").is_none());
+    assert!(cx.debug_bounds("title-state").is_none());
     for ix in 1..=8 {
         let name = format!("tab-close-{ix}").leak();
         let close = cx.debug_bounds(name).unwrap();
@@ -551,4 +552,47 @@ async fn a_flood_in_a_hidden_tab_leaves_the_shown_one_usable(cx: &mut TestAppCon
     assert_eq!(typed(&staging, 0), "size\r");
     keys(&mut cx, "cmd-3 cmd-w cmd-w");
     assert_eq!((count(&shell, &cx), slow.exec_requests().len()), (1, 1));
+}
+
+/// The Cmd-W that closed a terminal must not go on to close the panel.
+#[gpui_kit::test]
+async fn a_held_cmd_w_closes_only_the_terminal(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = open(cx).await;
+    go_to_pod(&mut cx, 2);
+    keys(&mut cx, "t cmd-w");
+    cx.simulate_modifiers_change(gpui_kit::Modifiers::command());
+    let press = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+    };
+    let panel = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.session().detail().is_some());
+    for _ in 0..4 {
+        press(&mut cx);
+    }
+    assert_eq!(count(&shell, &cx), 0);
+    assert!(panel(&cx));
+    cx.simulate_modifiers_change(gpui_kit::Modifiers::none());
+    press(&mut cx);
+    assert!(!panel(&cx));
+}
+
+/// A click holds no key down, so the next Cmd-W is a new one.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn after_closing_by_mouse_cmd_w_counts(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = open(cx).await;
+    go_to_pod(&mut cx, 2);
+    keys(&mut cx, "t");
+    for _ in 0..2 {
+        let close = cx.debug_bounds("terminal-close").unwrap().center();
+        cx.simulate_click(close, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+    assert_eq!(count(&shell, &cx), 0);
+    assert!(shell.read_with(&cx, |s, _| s.session().detail().is_some()));
+    keys(&mut cx, "cmd-w");
+    assert!(shell.read_with(&cx, |s, _| s.session().detail().is_none()));
 }

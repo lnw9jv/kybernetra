@@ -71,6 +71,25 @@ pub fn display_labels(items: &[Resource]) -> Vec<String> {
         .collect()
 }
 
+/// `ConfigMaps`: the casing of the kind with the ending of the plural.
+pub fn kind_name(resource: &Resource) -> String {
+    let same = resource
+        .kind
+        .chars()
+        .zip(resource.plural.chars())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let head = resource.kind.chars().take(same);
+    head.chain(resource.plural.chars().skip(same)).collect()
+}
+
+/// [`kind_name`], plus the API group when [`display_label`] would add it.
+pub fn kind_title(resource: &Resource, items: &[Resource]) -> String {
+    let label = display_label(resource, items);
+    let group = label.strip_prefix(&resource.plural).unwrap_or_default();
+    format!("{}{group}", kind_name(resource))
+}
+
 fn with_group(resource: &Resource) -> String {
     let group = if resource.group.is_empty() {
         "core"

@@ -1,14 +1,23 @@
 //! Native GPUI window for Kybernetra. All GPUI types live in this crate.
 
 mod chooser;
+pub mod chrome;
+pub mod context_menu;
+mod icons;
 pub mod logs;
 pub mod shell;
+mod sidebar;
+pub mod table;
 pub mod tabs;
 pub mod terminal;
+pub mod theme;
 pub mod topology;
+mod ui;
 pub mod yaml;
 
 use std::sync::Arc;
+
+pub use icons::Assets;
 
 use gpui_kit::{App, KeyBinding, Menu, MenuItem, Pixels, Size, px};
 use kybernetra_cluster::kube::Io;
@@ -25,6 +34,7 @@ pub const MIN_WINDOW: Size<Pixels> = Size {
 /// Call once at startup, before opening any window.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
+    theme::init(cx);
     shell::bind_keys(cx);
     terminal::bind_keys(cx);
     // macOS gives an app no Quit of its own. Bound first: the menu shows the key.

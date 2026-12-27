@@ -34,12 +34,18 @@ KUBECONFIG=/path/to/test.kubeconfig cargo run --locked -p kybernetra-app
 ```
 
 The app lists contexts and connects when you choose one. It never loads
-`~/.kube/config` implicitly. Press Cmd-K to switch contexts or Cmd-R to
-retry. Cmd-R reads the kubeconfig again, but if the context now points at
-another server or CA, as a recreated local cluster does, or its proxy or TLS
+`~/.kube/config` implicitly. Press Cmd-K, or click the context in the sidebar,
+to switch to another one. Nothing changes until you choose it, and open terminals
+stay connected. Press Cmd-R to retry. Cmd-R reads the kubeconfig again, but if
+the context now points at another server or CA, as a recreated local cluster does, or its proxy or TLS
 settings changed, restart the app. Tab and Shift-Tab move between the list and
 the details panel; only the side that has the keys shows an accented
-highlight. Cmd-Q quits. Lists update as resources change. If a
+highlight. Escape in the panel goes back one step and Cmd-W closes it. Cmd-Q quits.
+Press `?` (Shift-/) to see the keys that work where you are; they fade after five
+seconds, or at once when you press it again. In a terminal or where you type text,
+click the `?` in the title bar instead. Pointing at a button tells its key too. Click a heading in the sidebar to open or close its group; custom resources start
+closed. Deployments, ReplicaSets and Pods show how many replicas or containers are
+ready and what is wrong. Lists update as resources change. If a
 disconnect is detected, the last known rows stay visible while the app
 reconnects.
 
@@ -106,11 +112,33 @@ rules:
     verbs: [get, create]
 ```
 
-Tables ask for names and metadata only, so listing Secrets does not download
-their values.
+Nodes are cluster-wide, so their table needs a ClusterRole. The Pods column also
+needs to list Pods in all namespaces, and shows a dash without it:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kybernetra-nodes
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+```
+
+Tables have the columns of `kubectl get`, custom resources' too. The server prints
+them, so listing Secrets shows their type and number of values without downloading
+the values. Deployments, ReplicaSets, Pods and Nodes are read whole, to tell how they
+are.
 
 ### Known limits
 
+- Columns that `kubectl get` shows only with `-o wide` are left out. In a narrow
+  window, so are those there is no room for.
+- The Pods of a node are counted every 30 seconds, without those that have finished.
 - One namespace at a time: the context's own, or `default`.
 - Relationships are read for Deployments, ReplicaSets and Pods. They are a
   snapshot; press `r` to read them again.
@@ -125,14 +153,15 @@ find ConfigMaps, then press Enter to open the list in the same namespace and
 cluster.
 
 ```text
-Cluster staging (demo)   Namespace payments   View deployments
+payments › Deployments
 
 :cm
   ▸ configmaps      cm      v1
 ```
 
-The selector shows the original context name beside a source badge. The status
-line and details append `(demo)` or `(kubeconfig)` to the full name.
+Contexts are listed under Kubeconfig or Demo by their original name. The title bar,
+the log, YAML and terminal views and the Apply button append `(demo)` or
+`(kubeconfig)` to it.
 
 The picker uses Kubernetes API discovery to suggest resources available
 on the active cluster, including custom resources. Suggestions update

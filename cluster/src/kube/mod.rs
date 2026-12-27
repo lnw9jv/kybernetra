@@ -7,6 +7,9 @@ mod discovery;
 mod exec;
 mod logs;
 mod manifest;
+mod nodes;
+mod status;
+mod table;
 mod topology;
 mod watch;
 
@@ -25,6 +28,8 @@ pub use contexts::contexts;
 pub use discovery::{REQUEST_TIMEOUT, discover, discover_within, resources_from_list};
 pub use logs::{containers, follow};
 pub use manifest::{apply, dry_run, manifest};
+pub use nodes::{COUNT_EVERY, with_pod_counts};
+pub use status::RowSource;
 pub use topology::{READ_DEADLINE, read_within};
 pub use watch::{RESTART_DELAY, Rows, classify_watch, forward_latest, restarting, update_for};
 

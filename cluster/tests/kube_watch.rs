@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream};
+use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::Error;
 use kube::api::DynamicObject;
@@ -12,6 +13,7 @@ use kube::config::Kubeconfig;
 use kube::core::Status;
 use kube::runtime::watcher::{self, Event};
 use kybernetra::catalog::Resource;
+use kybernetra::health::{Health, Level};
 use kybernetra::logs::{LogEnd, LogEvent, LogRequest};
 use kybernetra::session::{Failure, Row, WatchUpdate};
 use kybernetra::topology::{ObjectRef, TopologyError};
@@ -55,6 +57,7 @@ fn row(name: &str) -> Row {
         name: name.into(),
         namespace: Some("ns".into()),
         uid: format!("u{name}"),
+        ..Default::default()
     }
 }
 
@@ -847,12 +850,17 @@ async fn watch_lists_then_streams_snapshot() {
     assert_eq!(names(&second), ["x", "y", "z"]);
 }
 
-/// A table needs names and UIDs, so a watch must ask for metadata only: a
-/// Secrets or CRD table would otherwise download every value and every status.
-#[tokio::test]
-async fn a_watch_asks_for_metadata_only() {
+/// Lists `body` for `resource` and says whether each request, the list and then
+/// the watch, asked for less than whole objects. Also the query of the list.
+async fn watched(
+    resource: &Resource,
+    body: Value,
+    expected: usize,
+) -> (Vec<Row>, Vec<bool>, String) {
     let (client, mut handle) = client_and_handle();
-    let accepts = Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
+    let accepts = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let listed = Arc::new(std::sync::Mutex::new(String::new()));
+    let query = listed.clone();
     let seen = accepts.clone();
     tokio::spawn(async move {
         let mut held = Vec::new();
@@ -865,39 +873,123 @@ async fn a_watch_asks_for_metadata_only() {
                 .headers()
                 .get(http::header::ACCEPT)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            seen.lock().unwrap().push((is_watch, accept));
+                .unwrap_or("");
+            seen.lock()
+                .unwrap()
+                .push(accept.contains("PartialObjectMetadata") || accept.contains("as=Table"));
             if is_watch {
                 held.push(send);
             } else {
-                send.send_response(json_response(200, &list_body(&["x"])));
+                *query.lock().unwrap() = request.uri().query().unwrap_or_default().into();
+                send.send_response(json_response(200, &body));
             }
         }
     });
-    let mut stream = backend(client).watch(&configmaps(), Some("ns"));
-    assert!(matches!(
-        next(&mut stream).await,
-        Some(WatchUpdate::Snapshot(_))
-    ));
+    let mut stream = backend(client).watch(resource, Some("ns"));
+    let Some(WatchUpdate::Snapshot(rows)) = next(&mut stream).await else {
+        panic!("expected the listed rows");
+    };
     tokio::time::timeout(Duration::from_secs(2), async {
-        while accepts.lock().unwrap().len() < 2 {
+        while accepts.lock().unwrap().len() < expected {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the list and the watch were both requested");
+    let accepts = accepts.lock().unwrap().clone();
+    let listed = listed.lock().unwrap().clone();
+    (rows, accepts, listed)
+}
 
-    let accepts = accepts.lock().unwrap();
-    assert!(accepts.iter().any(|(watch, _)| !watch), "a list");
-    assert!(accepts.iter().any(|(watch, _)| *watch), "a watch");
-    for (watch, accept) in accepts.iter() {
-        assert!(
-            accept.contains("PartialObjectMetadata"),
-            "{} asked for {accept:?}",
-            if *watch { "the watch" } else { "the list" }
-        );
+fn pods() -> Resource {
+    Resource {
+        kind: "Pod".into(),
+        singular: "pod".into(),
+        plural: "pods".into(),
+        short_names: vec!["po".into()],
+        ..configmaps()
     }
+}
+
+fn ready_pod() -> Value {
+    json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "a", "namespace": "ns", "uid": "ua", "resourceVersion": "1",
+            "creationTimestamp": "2023-11-14T22:13:20Z"},
+        "spec": {"containers": [
+            {"name": "app", "env": [{"name": "TOKEN", "value": "SYNTHETIC-SECRET"}]}]},
+        "status": {"phase": "Running", "message": "SYNTHETIC-MESSAGE", "containerStatuses": [
+            {"name": "app", "ready": true, "restartCount": 0, "image": "", "imageID": "",
+                "state": {"running": {}}}]}})
+}
+
+/// A Secrets or custom resources table must not download every value, but how a
+/// Pod is doing is only in the whole object.
+#[tokio::test]
+async fn pods_are_watched_whole_and_other_kinds_are_not() {
+    let list = json!({"apiVersion": "v1", "kind": "PodList",
+        "metadata": {"resourceVersion": "5"}, "items": [ready_pod()]});
+    let (rows, partial, query) = watched(&pods(), list, 2).await;
+    assert!(query.contains("limit=100"), "{query}");
+    assert_eq!(partial, [false, false]);
+    assert_eq!(rows[0].created, Some(1_700_000_000));
+    assert_eq!(
+        rows[0].health,
+        Some(Health {
+            ready: 1,
+            desired: 1,
+            status: "Running".into(),
+            level: Level::Good
+        })
+    );
+    assert!(!format!("{rows:?}").contains("SYNTHETIC"));
+
+    let secrets = Resource {
+        kind: "Secret".into(),
+        singular: "secret".into(),
+        plural: "secrets".into(),
+        ..configmaps()
+    };
+    let (rows, partial, query) = watched(&secrets, list_body(&["x"]), 3).await;
+    // This server cannot print a table, so it is asked again.
+    assert_eq!(partial, [true, true, true]);
+    assert!(query.contains("limit=500"), "{query}");
+    assert_eq!(rows[0].health, None);
+}
+
+#[tokio::test]
+async fn an_object_without_spec_or_status_does_not_break_the_list() {
+    let bare = json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "bare", "namespace": "ns", "uid": "ub"}});
+    let list = json!({"apiVersion": "v1", "kind": "PodList",
+        "metadata": {"resourceVersion": "5"}, "items": [ready_pod(), bare]});
+    let (rows, _, _) = watched(&pods(), list, 2).await;
+    assert_eq!(names(&rows), ["a", "bare"]);
+}
+
+#[test]
+fn only_a_change_that_shows_sends_a_snapshot() {
+    let pod = |edit: &dyn Fn(&mut Value)| -> Pod {
+        let mut pod = ready_pod();
+        edit(&mut pod);
+        serde_json::from_value(pod).unwrap()
+    };
+    let mut rows = Rows::default();
+    rows.fold(Event::Apply(pod(&|_| {})));
+    let unseen = pod(&|pod| {
+        pod["metadata"]["resourceVersion"] = json!("2");
+        pod["metadata"]["annotations"] = json!({"a": "b"});
+    });
+    assert_eq!(rows.fold(Event::Apply(unseen)), None);
+    let crashed = pod(&|pod| {
+        let status = &mut pod["status"]["containerStatuses"][0];
+        status["ready"] = json!(false);
+        status["state"] = json!({"waiting": {"reason": "CrashLoopBackOff"}});
+    });
+    let snapshot = rows.fold(Event::Apply(crashed)).expect("a snapshot");
+    assert_eq!(
+        snapshot[0].health.as_ref().unwrap().status,
+        "CrashLoopBackOff"
+    );
 }
 
 #[tokio::test]

@@ -2,23 +2,30 @@
 
 use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
 use gpui_kit::{
-    Action, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent,
-    ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Rems,
-    Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription,
-    Task, UniformListScrollHandle, Window, actions, div, point, prelude::FluentBuilder as _, px,
-    rems, uniform_list,
+    Action, Animation, AnimationExt as _, App, AppContext as _, Bounds, ClickEvent, Context, Div,
+    Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    KeyBinding, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Rems, Render, ScrollHandle, ScrollStrategy,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, actions, canvas, div, point, prelude::FluentBuilder as _, px, rgb,
+    uniform_list,
 };
-use kybernetra::catalog::{Resource, display_label, display_labels, suggestion_labels};
+use kybernetra::catalog::{Resource, suggestion_labels};
+use kybernetra::health::{Level, age};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
 use kybernetra::navigation::Navigation;
 use kybernetra::picker::{Event as PickerEvent, Picker};
+use kybernetra::sections::Group;
 use kybernetra::session::{
     Back, CatalogState, DetailState, DetailTicket, Failure, ListState, Row, Session, Skipped,
     Ticket,
@@ -26,10 +33,16 @@ use kybernetra::session::{
 use kybernetra::topology::{Kind, ObjectRef};
 use kybernetra_cluster::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
 
+use crate::chrome::{self, list_state, place, surface};
+use crate::context_menu::{self, ContextMenu, MenuSummary};
 use crate::logs::{LogPane, LogSummary, Reading, end_text};
+use crate::sidebar::{self, Groups, Line};
+use crate::table::{self, Layout, ROW, cells, heading, layout, now};
 use crate::tabs::{MAX_TERMINALS, Tabs};
 use crate::terminal::{ContainerPick, TerminalEvent, TerminalView};
+use crate::theme::{palette, selected};
 use crate::topology::{self as view, Item, SNAPSHOT_NOTE};
+use crate::ui::{SMALL, TEXT, button, icon_button, keep_end, note, once, symbol};
 use crate::yaml::{Leave, Stage, YamlPane, YamlSummary};
 
 actions!(
@@ -42,14 +55,20 @@ actions!(
         PickerCancel,
         Retry,
         SwitchContext,
+        ToggleKeyHints,
         SelectorUp,
         SelectorDown,
         SelectorConfirm,
+        MenuUp,
+        MenuDown,
+        MenuConfirm,
+        MenuCancel,
         ListUp,
         ListDown,
         ListConfirm,
         DetailsBack,
         DetailsRefresh,
+        DetailsClose,
         OpenLogs,
         OpenTerminal,
         NextTab,
@@ -103,6 +122,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", PickerConfirm, Some("Picker > Input")),
         KeyBinding::new("escape", PickerCancel, Some("Picker > Input")),
         // Not printable, so they work from anywhere; only `:` needs ResourceView.
+        KeyBinding::new("?", ToggleKeyHints, Some("Shell")),
+        // There it is text, as in a terminal.
+        KeyBinding::new("?", gpui_kit::NoAction, Some("Picker")),
+        KeyBinding::new("?", gpui_kit::NoAction, Some("YamlDraft")),
+        KeyBinding::new("?", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
         KeyBinding::new("cmd-k", SwitchContext, Some("Shell")),
         KeyBinding::new("cmd-r", Retry, Some("Shell")),
         // Cmd-Shift-[ and Cmd-Shift-], as macOS reports them.
@@ -111,6 +135,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectorUp, Some("ContextSelector")),
         KeyBinding::new("down", SelectorDown, Some("ContextSelector")),
         KeyBinding::new("enter", SelectorConfirm, Some("ContextSelector")),
+        KeyBinding::new("up", MenuUp, Some("ContextMenu")),
+        KeyBinding::new("down", MenuDown, Some("ContextMenu")),
+        KeyBinding::new("enter", MenuConfirm, Some("ContextMenu")),
+        KeyBinding::new("escape", MenuCancel, Some("ContextMenu")),
         // The table and the details panel are separate contexts, so each
         // keeps its own highlight. The picker's input sits outside both.
         KeyBinding::new("up", ListUp, Some("ResourceTable")),
@@ -121,6 +149,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", ListConfirm, Some("Details")),
         KeyBinding::new("escape", DetailsBack, Some("Details")),
         KeyBinding::new("r", DetailsRefresh, Some("Details")),
+        KeyBinding::new("cmd-w", DetailsClose, Some("Details")),
+        KeyBinding::new("cmd-w", DetailsClose, Some("ResourceTable")),
         KeyBinding::new("l", OpenLogs, Some("Details")),
         KeyBinding::new("t", OpenTerminal, Some("Details")),
         KeyBinding::new("up", PickUp, Some("ContainerPick")),
@@ -161,34 +191,6 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// `Cluster <context or —>   Namespace <ns or —>   View <label or —>`. Once a
-/// context is chosen the namespace is the one being connected to, even before
-/// the catalog loads or when it fails. It is `—` for cluster-scoped kinds and
-/// before any choice.
-pub fn status_line(session: &Session) -> String {
-    const NONE: &str = "\u{2014}";
-    let items: &[Resource] = match session.catalog() {
-        CatalogState::Ready(items) => items,
-        _ => &[],
-    };
-    let context = session
-        .target()
-        .map_or(NONE, |target| target.context.as_str());
-    let (namespace, view) = match session.navigation() {
-        Some(nav) => (
-            nav.request_namespace().unwrap_or(NONE).to_string(),
-            display_label(&nav.selected, items),
-        ),
-        None => {
-            let namespace = session
-                .target()
-                .map_or(NONE, |target| target.namespace.as_str());
-            (namespace.to_string(), NONE.to_string())
-        }
-    };
-    format!("Cluster {context}   Namespace {namespace}   View {view}")
-}
-
 /// The text a failure carries, from fixed strings, never server text.
 pub fn failure_message(failure: &Failure) -> String {
     match failure {
@@ -198,24 +200,6 @@ pub fn failure_message(failure: &Failure) -> String {
         Failure::Config(text) => format!("Configuration error: {text}"),
         Failure::Unavailable(text) => format!("Not available: {text}"),
     }
-}
-
-pub(crate) fn outlined_button(
-    id: &'static str,
-    label: &'static str,
-    border: gpui_kit::Hsla,
-    hover: gpui_kit::Hsla,
-) -> gpui_kit::Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .px_3()
-        .py_1()
-        .border_1()
-        .border_color(border)
-        .rounded_md()
-        .hover(move |button| button.bg(hover))
-        .child(label)
 }
 
 /// Text that names the target. Names have no limit, so it scrolls rather than
@@ -308,6 +292,20 @@ struct PickerUi {
     _focus_out: Subscription,
 }
 
+/// The keys on screen, until they were there long enough to be read.
+struct KeyHints {
+    /// Fading out.
+    leaving: bool,
+    /// Tells one showing from the next, so that each fades in anew.
+    showing: usize,
+    /// Dropped with a showing, so that it cannot end a later one.
+    _task: Task<()>,
+}
+
+const HINTS_STAY: Duration = Duration::from_secs(5);
+const HINTS_FADE_IN: Duration = Duration::from_millis(150);
+const HINTS_FADE_OUT: Duration = Duration::from_millis(500);
+
 pub struct Shell {
     session: Session,
     contexts: Vec<ContextEntry>,
@@ -375,13 +373,28 @@ pub struct Shell {
     /// `$KUBECONFIG` that could not be loaded.
     notice: Option<String>,
     picker: Option<PickerUi>,
+    /// Draws again each minute, for ages move without an update.
+    _tick: Task<()>,
+    /// No glass: a plain background instead.
+    opaque: bool,
+    context_menu: Option<ContextMenu>,
+    /// Where what opens the menu was last drawn.
+    menu_anchor: Rc<Cell<Bounds<Pixels>>>,
+    groups: Groups,
+    /// The key of the Cmd shortcut that did something and may still be down, so
+    /// that it does nothing more.
+    held: Option<char>,
+    /// The same for the Escape that closed the menu of contexts.
+    escape_held: bool,
+    key_hints: Option<KeyHints>,
+    /// The key that asked for them is still down.
+    ask_held: bool,
 }
 
-/// Distance of the picker from the window top, and what its own query line,
-/// padding and border take besides the list.
-const PICKER_TOP: f32 = 44.;
-const PICKER_CHROME: f32 = 72.;
-const PICKER_LEFT: f32 = 240.;
+/// What the picker's own query line, padding and border take besides the list,
+/// and about how high one of its rows is.
+const PICKER_CHROME: f32 = 54.;
+const PICKER_ROW: f32 = 29.;
 const PICKER_WIDTH: f32 = 440.;
 const PICKER_MARGIN: f32 = 8.;
 
@@ -390,8 +403,7 @@ const PICKER_MARGIN: f32 = 8.;
 pub(crate) fn mark<E: Styled>(row: E, has_keys: bool, cx: &App) -> E {
     let theme = cx.theme();
     if has_keys {
-        row.bg(theme.list_active)
-            .border_color(theme.list_active_border)
+        row.bg(selected(cx)).border_color(theme.list_active_border)
     } else {
         row.bg(theme.muted)
     }
@@ -429,13 +441,20 @@ impl Shell {
             if event.keystroke.modifiers.platform {
                 return;
             }
-            shell
-                .update(cx, |shell, cx| {
-                    if shell.quitting.take().is_some() {
-                        cx.notify();
-                    }
-                })
-                .ok();
+            let escape = event.keystroke.key == "escape";
+            let asks = event.keystroke.key == "?" || event.keystroke.key == "/";
+            let held = shell.update(cx, |shell, cx| {
+                if shell.quitting.take().is_some() {
+                    cx.notify();
+                }
+                shell.held = None; // Cmd is up
+                shell.escape_held &= escape;
+                shell.ask_held &= asks;
+                shell.escape_held
+            });
+            if held.unwrap_or(false) {
+                cx.stop_propagation(); // or it would go on to close what is behind
+            }
         })
         .detach();
         let shell = cx.weak_entity();
@@ -464,6 +483,28 @@ impl Shell {
                     .update(cx, |_, window, _| window.activate_window())
                     .ok();
             });
+        });
+        let opaque = chrome::reduce_transparency();
+        set_background(opaque, window);
+        // The setting has no event of its own, but changing it takes going to
+        // another app and back.
+        cx.observe_window_activation(window, |shell, window, cx| {
+            // Whatever was held may have come up elsewhere.
+            (shell.held, shell.escape_held, shell.ask_held) = (None, false, false);
+            if window.is_window_active() {
+                shell.set_opaque(chrome::reduce_transparency(), window, cx);
+            }
+        })
+        .detach();
+        let tick = cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                if shell.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
         });
         Shell {
             session: Session::default(),
@@ -503,6 +544,15 @@ impl Shell {
             last_highlight: Cell::new(None),
             notice: None,
             picker: None,
+            _tick: tick,
+            opaque,
+            context_menu: None,
+            menu_anchor: Rc::default(),
+            groups: Groups::default(),
+            held: None,
+            escape_held: false,
+            key_hints: None,
+            ask_held: false,
         }
     }
 
@@ -511,6 +561,167 @@ impl Shell {
     pub fn with_notice(mut self, text: impl Into<String>) -> Self {
         self.notice = Some(text.into());
         self
+    }
+
+    /// Puts a plain background in the place of the glass, or takes it away.
+    pub fn set_opaque(&mut self, opaque: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opaque != opaque {
+            self.opaque = opaque;
+            set_background(opaque, window);
+            cx.notify();
+        }
+    }
+
+    /// Shows the keys of the view for a while, or lets them go early.
+    pub(crate) fn toggle_key_hints(&mut self, cx: &mut Context<Self>) {
+        let showing = self.key_hints.as_ref().map_or(0, |hints| hints.showing);
+        let leaving = self.key_hints.as_ref().is_some_and(|hints| !hints.leaving);
+        let task = cx.spawn(async move |this, cx| {
+            let clock = cx.background_executor().clone();
+            if !leaving {
+                clock.timer(HINTS_STAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(hints) = &mut this.key_hints {
+                        hints.leaving = true;
+                    }
+                    cx.notify();
+                });
+            }
+            clock.timer(HINTS_FADE_OUT).await;
+            let _ = this.update(cx, |this, cx| {
+                this.key_hints = None;
+                cx.notify();
+            });
+        });
+        self.key_hints = Some(KeyHints {
+            leaving,
+            showing: showing + usize::from(!leaving),
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    fn toggle_key_hints_action(
+        &mut self,
+        _: &ToggleKeyHints,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !std::mem::replace(&mut self.ask_held, true) {
+            self.toggle_key_hints(cx);
+        }
+    }
+
+    /// Whether the keys on screen are on their way out.
+    pub fn key_hints_leave(&self) -> bool {
+        self.key_hints.as_ref().is_some_and(|hints| hints.leaving)
+    }
+
+    /// What can be pressed in the view on screen, and what it does.
+    pub fn key_bar(&self, window: &Window, cx: &App) -> Vec<(&'static str, &'static str)> {
+        const MOVE: (&str, &str) = ("\u{2191}\u{2193}", "Move");
+        const SCROLL: (&str, &str) = ("\u{2191}\u{2193}", "Scroll");
+        const ENTER: &str = "\u{21b5}";
+        const CANCEL: (&str, &str) = ("esc", "Cancel");
+        const CLOSE: (&str, &str) = ("\u{2318}W", "Close");
+        const CHOOSE: [(&str, &str); 3] = [MOVE, (ENTER, "Choose"), CANCEL];
+        if let Some(terminal) = self.tabs.shown() {
+            let terminal = terminal.read(cx);
+            let mut keys = vec![("\u{2318}C", "Copy")];
+            if terminal.is_open() {
+                keys.push(("\u{2318}V", "Paste"));
+            }
+            if terminal.has_ended() {
+                keys.push((ENTER, "New session"));
+            }
+            keys.extend([
+                ("\u{2318}\u{2191}\u{2193}", "Scroll"),
+                CLOSE,
+                ("\u{2318}1", "Resources"),
+            ]);
+            if self.tabs.count() > 1 {
+                keys.push(("\u{2318}\u{21e7}[ ]", "Other tabs"));
+            }
+            return keys;
+        }
+        if self.session.target().is_none() {
+            return vec![MOVE, (ENTER, "Connect"), ("\u{2318}Q", "Quit")];
+        }
+        if self.context_menu.is_some() {
+            return vec![MOVE, (ENTER, "Connect"), CANCEL];
+        }
+        if self.picker.is_some() {
+            return vec![MOVE, (ENTER, "Open"), CANCEL];
+        }
+        let mut keys = Vec::new();
+        if let Some(pane) = &self.logs {
+            if pane.choosing.is_some() {
+                return CHOOSE.into();
+            }
+            if pane.reading.is_some() {
+                keys.extend([
+                    SCROLL,
+                    ("\u{21de}\u{21df}", "Page"),
+                    ("\u{2190}\u{2192}", "Sideways"),
+                    ("End", "Latest"),
+                    ("f", "Follow"),
+                    ("p", "Previous run"),
+                    ("c", "Container"),
+                    ("r", "Reopen"),
+                ]);
+            } else if pane.failed.is_some() {
+                keys.push(("r", "Try again"));
+            }
+            keys.push(("esc", "Close"));
+        } else if let Some(pick) = &self.picking {
+            return match pick.highlighted() {
+                Some(_) => CHOOSE.into(),
+                None => vec![CANCEL],
+            };
+        } else if let Some(pane) = &self.yaml {
+            keys = pane.keys();
+        } else if self.details_focus.contains_focused(window, cx) {
+            if !self.current_links().is_empty() {
+                keys.push(MOVE);
+            }
+            if self.highlighted_link().is_some() {
+                keys.push((ENTER, "Follow"));
+            }
+            if self.panel_pod().is_some() {
+                keys.extend([("l", "Logs"), ("t", "Terminal")]);
+            }
+            keys.extend([
+                ("y", "YAML"),
+                ("r", "Refresh"),
+                ("esc", "Back"),
+                CLOSE,
+                ("\u{21e5}", "Table"),
+                (":", "Go to kind"),
+            ]);
+        } else {
+            if !self.rows().is_empty() {
+                keys.push(MOVE);
+            }
+            let row = self.highlighted_row();
+            if row.is_some() && self.opens_rows() {
+                keys.push((ENTER, "Open"));
+            }
+            if row.is_some() {
+                keys.push(("y", "YAML"));
+            }
+            if self.session.detail().is_some() {
+                keys.extend([("\u{21e5}", "Details"), ("\u{2318}W", "Close details")]);
+            }
+            if self.session.navigation().is_some() {
+                keys.push((":", "Go to kind"));
+            }
+        }
+        // Whatever Resources shows.
+        keys.extend([("\u{2318}K", "Switch context"), ("\u{2318}R", "Reconnect")]);
+        if self.tabs.count() > 0 {
+            keys.push(("\u{2318}2\u{2013}9", "Terminals"));
+        }
+        keys
     }
 
     pub fn session(&self) -> &Session {
@@ -572,6 +783,7 @@ impl Shell {
         // a focus left inside one would leave every key dead. `render` does the same
         // for the panel.
         let lost_focus = self.picker.is_some()
+            || self.context_menu.is_some()
             || self.logs.is_some()
             || self.yaml.is_some()
             || self.picking.is_some();
@@ -581,14 +793,179 @@ impl Shell {
         }
     }
 
-    /// Back to the selector. Nothing connects, and everything running for the
-    /// context just left is released. The highlight stays on that context.
-    pub fn switch_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.session.leave();
-        self.selected = None;
-        self.release_context();
-        self.selector_focus.focus(window, cx);
+    /// Which entry is in use, by identity: two may share a name.
+    fn context_in_use(&self) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        self.contexts.iter().position(|entry| entry.id() == *id)
+    }
+
+    /// Opens the menu of contexts. Nothing changes until one is chosen there.
+    pub fn open_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.target().is_none() || self.tabs.shown().is_some() {
+            return;
+        }
+        if self.picker.take().is_some() {
+            self.restore_picker_focus(window, cx);
+        }
+        let from = window.focused(cx);
+        let focus = cx.focus_handle();
+        let focus_out = cx.on_focus_out(&focus, window, |_, _, window, cx| {
+            // As for the picker: another app in front is no reason to close.
+            if window.is_window_active() {
+                cx.defer_in(window, |this, window, cx| {
+                    this.close_context_menu(window, cx)
+                });
+            }
+        });
+        focus.focus(window, cx);
+        let highlight = self.context_in_use().unwrap_or(0);
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(highlight);
+        self.context_menu = Some(ContextMenu {
+            highlight,
+            focus,
+            scroll,
+            from,
+            asked: None,
+            _focus_out: focus_out,
+        });
         cx.notify();
+    }
+
+    pub fn context_menu(&self) -> Option<MenuSummary> {
+        self.context_menu.as_ref().map(|menu| MenuSummary {
+            highlight: menu.highlight,
+            warning: self.menu_warning(),
+        })
+    }
+
+    fn menu_warning(&self) -> Option<String> {
+        self.context_menu.as_ref()?.asked?;
+        self.yaml.as_ref()?.switch_warning()
+    }
+
+    /// Closes the menu with nothing chosen, and a draft is as safe as before.
+    pub(crate) fn close_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        if menu.asked.is_some()
+            && let Some(pane) = &mut self.yaml
+        {
+            pane.stay();
+        }
+        // Unless something else was given the keys meanwhile.
+        if menu.focus.is_focused(window) {
+            let has_view = self.logs.is_some() || self.picking.is_some() || self.yaml.is_some();
+            match menu.from.filter(|_| !has_view) {
+                Some(from) => from.focus(window, cx),
+                None => self.focus_resources(window, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn menu_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.contexts.len();
+        let Some(menu) = &mut self.context_menu else {
+            return;
+        };
+        if let Some(to) = Self::step(Some(menu.highlight), count, down) {
+            menu.highlight = to;
+            menu.scroll.scroll_to_item(to);
+        }
+        if menu.asked.take().is_some()
+            && let Some(pane) = &mut self.yaml
+        {
+            pane.stay();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn menu_up(&mut self, _: &MenuUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu_step(false, cx);
+    }
+
+    pub(crate) fn menu_down(&mut self, _: &MenuDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu_step(true, cx);
+    }
+
+    pub(crate) fn menu_confirm(
+        &mut self,
+        _: &MenuConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(menu) = &self.context_menu {
+            self.choose_from_menu(menu.highlight, window, cx);
+        }
+    }
+
+    pub(crate) fn menu_cancel(
+        &mut self,
+        _: &MenuCancel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.escape_held = true;
+        self.close_context_menu(window, cx);
+    }
+
+    pub(crate) fn click_context(
+        &mut self,
+        ix: usize,
+        click: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The rest of a double click has not read what the first one brought up.
+        if click.click_count() > 1 && self.menu_warning().is_some() {
+            return;
+        }
+        // A click holds nothing down, neither now nor after its warning.
+        self.let_go(|how| how == Leave::SwitchContext);
+        self.choose_from_menu(ix, window, cx);
+        self.let_go(|how| how == Leave::SwitchContext);
+    }
+
+    fn choose_from_menu(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_in_use() == Some(ix) {
+            return self.close_context_menu(window, cx);
+        }
+        let Some(menu) = &mut self.context_menu else {
+            return;
+        };
+        menu.highlight = ix;
+        // A warning about one context is no leave to choose another.
+        if menu.asked.replace(ix) != Some(ix)
+            && let Some(pane) = &mut self.yaml
+        {
+            pane.stay();
+        }
+        if self.may_leave(Leave::SwitchContext, cx) {
+            self.choose_context(ix, window, cx);
+        }
+    }
+
+    pub(crate) fn toggle_group(&mut self, group: &Group, cx: &mut Context<Self>) {
+        self.groups.toggle(group);
+        cx.notify();
+    }
+
+    /// Shows the kind on screen in the sidebar, wherever it was chosen.
+    fn reveal_kind(&mut self) {
+        let Some(chosen) = self.session.navigation().map(|nav| nav.selected.clone()) else {
+            return;
+        };
+        self.groups.open(Group::of(&chosen));
+        let items = self.items();
+        let lines = sidebar::lines(&items, &self.groups, Some(&chosen));
+        let at = lines
+            .iter()
+            .position(|line| matches!(line, Line::Kind(ix, _) if items[*ix].same_kind(&chosen)));
+        if let Some(at) = at {
+            self.sidebar_scroll.scroll_to_item(at);
+        }
     }
 
     /// Cancels everything that ran for the previous choice.
@@ -601,6 +978,7 @@ impl Shell {
         self.picking = None;
         self.backend = None;
         self.picker = None;
+        self.context_menu = None;
         self.clear_highlights();
     }
 
@@ -671,10 +1049,6 @@ impl Shell {
         let (Some(backend), Some(nav)) = (self.backend.clone(), self.session.navigation()) else {
             return;
         };
-        // The picker, a link or Back can choose a kind the sidebar is not showing.
-        if let Some(ix) = self.items().iter().position(|r| r.same_kind(&nav.selected)) {
-            self.sidebar_scroll.scroll_to_item(ix);
-        }
         let namespace = nav.request_namespace().map(str::to_owned);
         let mut updates = backend.watch(&nav.selected, namespace.as_deref());
         self.list_task = Some(cx.spawn(async move |this, cx| {
@@ -713,6 +1087,7 @@ impl Shell {
             }
             self.start_list(ticket, cx);
         }
+        self.reveal_kind();
         cx.notify();
     }
 
@@ -751,6 +1126,7 @@ impl Shell {
         self.link_highlight = None;
         if let Some(list) = opened.list {
             self.start_list(list, cx);
+            self.reveal_kind();
         }
         self.scroll_details_to_top();
         self.start_detail(opened.detail, cx);
@@ -780,17 +1156,14 @@ impl Shell {
                 self.scroll_row.set(true);
                 if let Some(list) = opened.list {
                     self.start_list(list, cx);
+                    self.reveal_kind();
                 }
                 self.scroll_details_to_top();
                 self.start_detail(opened.detail, cx);
                 None
             }
             Back::Closed(object) => {
-                self.detail_task = None;
-                self.link_highlight = None;
-                self.row_highlight = Some(object.uid.clone());
-                self.scroll_row.set(true);
-                cx.notify();
+                self.left_details(&object, cx);
                 Some(object)
             }
         }
@@ -967,7 +1340,7 @@ impl Shell {
     }
 
     /// `true` once for the click that only dismissed the picker.
-    fn swallowed_click(&mut self) -> bool {
+    pub(crate) fn swallowed_click(&mut self) -> bool {
         std::mem::take(&mut self.swallow_click)
     }
 
@@ -1028,6 +1401,31 @@ impl Shell {
         }
     }
 
+    /// Closes the panel at once and leaves the table on the object it showed.
+    pub(crate) fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = self
+            .origin()
+            .and_then(|origin| self.session.close_detail(origin));
+        if let Some(object) = closed {
+            self.left_details(&object, cx);
+            self.table_focus.focus(window, cx);
+        }
+    }
+
+    fn left_details(&mut self, object: &ObjectRef, cx: &mut Context<Self>) {
+        self.detail_task = None;
+        self.link_highlight = None;
+        self.row_highlight = Some(object.uid.clone());
+        self.scroll_row.set(true);
+        cx.notify();
+    }
+
+    fn details_close(&mut self, _: &DetailsClose, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held.replace('w') != Some('w') {
+            self.close_details(window, cx);
+        }
+    }
+
     fn details_back(&mut self, _: &DetailsBack, window: &mut Window, cx: &mut Context<Self>) {
         self.go_back(self.origin(), window, cx);
     }
@@ -1057,7 +1455,11 @@ impl Shell {
 
     fn open_picker(&mut self, _: &OpenPicker, window: &mut Window, cx: &mut Context<Self>) {
         // The log view is left with Escape, not by going to another kind.
-        if self.logs.is_some() || self.picking.is_some() || self.tabs.shown().is_some() {
+        if self.context_menu.is_some()
+            || self.logs.is_some()
+            || self.picking.is_some()
+            || self.tabs.shown().is_some()
+        {
             return;
         }
         // So is the YAML view, whose search field also takes a colon as text.
@@ -1131,7 +1533,7 @@ impl Shell {
     }
 
     /// Closes the picker without navigating: focus left it, or a mouse-down
-    /// landed outside it (non-focusable areas such as the status line).
+    /// landed outside it (non-focusable areas such as a heading).
     fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ui) = self.picker.take() else {
             return;
@@ -1281,8 +1683,9 @@ impl Shell {
                     return;
                 };
                 pick.listed(found);
-                // Not from under another terminal, which has the keys.
-                if pick.is_only_one() && this.tabs.shown().is_none() {
+                // Not from under another terminal or the menu, which has the keys.
+                let hidden = this.tabs.shown().is_some() || this.context_menu.is_some();
+                if pick.is_only_one() && !hidden {
                     this.start_terminal(0, window, cx);
                 }
                 cx.notify();
@@ -1332,7 +1735,10 @@ impl Shell {
         self.picking.take_if(|pick| pick.is_refusal);
         match event {
             TerminalEvent::Left => self.landing_focus.focus(window, cx),
-            TerminalEvent::Closed => self.focus_resources(window, cx),
+            TerminalEvent::Closed { by_key } => {
+                self.held = by_key.then_some('w');
+                self.focus_resources(window, cx);
+            }
         }
         cx.notify();
     }
@@ -1348,6 +1754,7 @@ impl Shell {
             if self.picker.take().is_some() {
                 self.restore_picker_focus(window, cx);
             }
+            self.close_context_menu(window, cx);
             // Right after a shell was left, nothing in Resources has them yet.
             if !self.landing_focus.is_focused(window) {
                 // The question about a container was asked from the panel.
@@ -1412,7 +1819,7 @@ impl Shell {
     pub(crate) fn close_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.show_tab(tab, window, cx);
         if let Some(view) = self.tabs.shown().cloned() {
-            view.update(cx, |view, cx| view.close_click(window, cx));
+            view.update(cx, |view, cx| view.close_click(cx));
         }
     }
 
@@ -1529,7 +1936,7 @@ impl Shell {
         }
     }
 
-    fn logs_follow(&mut self, _: &LogsFollow, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn logs_follow(&mut self, _: &LogsFollow, _: &mut Window, cx: &mut Context<Self>) {
         self.set_following(|following| !following, cx);
     }
 
@@ -1564,7 +1971,12 @@ impl Shell {
     }
 
     /// The previous run, or back to the current one.
-    fn logs_previous(&mut self, _: &LogsPrevious, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn logs_previous(
+        &mut self,
+        _: &LogsPrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pane) = &mut self.logs else {
             return;
         };
@@ -1625,7 +2037,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn logs_containers(&mut self, _: &LogsContainers, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn logs_containers(
+        &mut self,
+        _: &LogsContainers,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pane) = &mut self.logs else {
             return;
         };
@@ -1785,6 +2202,7 @@ impl Shell {
     }
 
     pub(crate) fn cmd_up(&mut self, cx: &mut Context<Self>) {
+        self.held = None;
         if let Some(let_go) = &mut self.quitting {
             *let_go = true;
         }
@@ -1950,8 +2368,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.shown().is_none() && self.may_leave(Leave::SwitchContext, cx) {
-            self.switch_context(window, cx);
+        if self.held.replace('k') == Some('k') {
+            return;
+        }
+        if self.context_menu.is_some() {
+            self.close_context_menu(window, cx);
+        } else {
+            self.open_context_menu(window, cx);
         }
     }
 
@@ -1988,28 +2411,28 @@ impl Shell {
     fn render_picker(&self, ui: &PickerUi, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (background, border, active, hover, muted) = (
-            theme.background,
+            theme.popover,
             theme.border,
-            theme.list_active,
+            selected(cx),
             theme.list_hover,
             theme.muted_foreground,
         );
-        // The list must end inside the window: what is above it (offset, query
-        // line, padding) is subtracted from the height that is left.
-        let room = (window.viewport_size().height - px(PICKER_TOP + PICKER_CHROME))
-            .clamp(px(40.), px(320.));
-        // Beside the sidebar when there is room; in a narrow window it moves
-        // left and shrinks so its right edge stays on screen.
-        let window_width = window.viewport_size().width;
-        let width = px(PICKER_WIDTH).min(window_width - px(2. * PICKER_MARGIN));
-        let left = px(PICKER_LEFT).min(window_width - width - px(PICKER_MARGIN));
+        // The list must end inside the window, whatever its size.
+        let size = window.viewport_size();
+        let room = (size.height - px(2. * PICKER_MARGIN + PICKER_CHROME)).clamp(px(40.), px(320.));
+        let width = px(PICKER_WIDTH).min(size.width - px(2. * PICKER_MARGIN));
+        let left = (size.width - width) / 2.;
+        // In the middle with every kind listed. Centring what is left of them
+        // would move the query with each letter typed.
+        let items = self.items();
+        let list = room.min(px(PICKER_ROW) * items.len() as f32);
+        let top = ((size.height - px(PICKER_CHROME) - list) / 2.).max(px(PICKER_MARGIN));
         let highlighted = ui.picker.highlighted_index();
         if self.picker_room.replace(room) != room
             && let Some(ix) = highlighted
         {
             self.picker_scroll.scroll_to_item(ix);
         }
-        let items = self.items();
         let shown = ui.picker.matches();
         let labels = suggestion_labels(&items, &shown);
         let rows = shown.iter().copied().enumerate().map(|(ix, resource)| {
@@ -2083,7 +2506,7 @@ impl Shell {
             // The picker floats over the table; rows beneath must not take its clicks.
             .occlude()
             .absolute()
-            .top(px(PICKER_TOP))
+            .top(top)
             .left(left)
             .w(width)
             .p_2()
@@ -2091,7 +2514,7 @@ impl Shell {
             .bg(background)
             .border_1()
             .border_color(border)
-            .rounded_md()
+            .rounded(px(10.))
             .shadow_lg()
             .child(h_flex().gap_1().child(":").child(Input::new(&ui.input)))
             .when(highlighted.is_none(), |list| {
@@ -2122,60 +2545,15 @@ impl Shell {
 impl Shell {
     /// One row per context. Choosing a row is the only way to connect.
     fn render_selector(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (border, hover, muted, active) = (
-            theme.border,
-            theme.list_hover,
-            theme.muted_foreground,
-            theme.list_active,
+        let muted = cx.theme().muted_foreground;
+        let rows = context_menu::rows(
+            "context",
+            &self.contexts,
+            self.highlight,
+            None,
+            |this, ix, _, window, cx| this.choose_context(ix, window, cx),
+            cx,
         );
-        let highlighted = self.highlight;
-        let rows = self.contexts.iter().enumerate().map(|(ix, entry)| {
-            let badge = match entry.source {
-                Source::Demo => "Demo",
-                Source::Kubeconfig => "Kubeconfig",
-            };
-            h_flex()
-                .id(("context", ix))
-                .debug_selector(|| format!("context-{ix}"))
-                .gap_3()
-                .px_3()
-                .py_2()
-                .border_1()
-                .border_color(border)
-                .rounded_md()
-                .when(highlighted == Some(ix), |row| row.bg(active))
-                .when(highlighted != Some(ix), |row| {
-                    row.hover(|row| row.bg(hover))
-                })
-                .child(
-                    div()
-                        .debug_selector(|| format!("context-name-{ix}"))
-                        .flex_1()
-                        .min_w_0()
-                        .child(entry.name.clone()),
-                )
-                .child(div().flex_shrink_0().text_color(muted).child(badge))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(muted)
-                        .child(entry.cluster.clone()),
-                )
-                .when(entry.current, |row| {
-                    row.child(
-                        div()
-                            .debug_selector(|| format!("context-current-{ix}"))
-                            .flex_shrink_0()
-                            .text_color(muted)
-                            .child("(current)"),
-                    )
-                })
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.choose_context(ix, window, cx)),
-                )
-        });
         v_flex()
             .key_context("ContextSelector")
             .track_focus(&self.selector_focus)
@@ -2186,15 +2564,29 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .h_full()
-            .p_4()
+            .w_full()
+            .max_w(px(560.))
+            .mx_auto()
+            .px_4()
+            .pt(px(40.))
             .gap_2()
-            .child(div().text_color(muted).child("Choose a context to connect"))
-            .children(self.notice.clone().map(|text| {
+            .child(
                 div()
-                    .debug_selector(|| "selector-notice".into())
+                    .text_size(px(19.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Choose a context"),
+            )
+            .child(
+                div()
                     .text_color(muted)
-                    .child(text)
-            }))
+                    .pb_2()
+                    .child("Nothing connects until you open one."),
+            )
+            .children(
+                self.notice
+                    .clone()
+                    .map(|text| note("selector-notice", Level::Warning, text, cx)),
+            )
             .when(self.contexts.is_empty(), |list| {
                 list.child(div().text_color(muted).child("No contexts available"))
             })
@@ -2204,7 +2596,7 @@ impl Shell {
                     .debug_selector(|| "contexts".into())
                     .flex_1()
                     .min_h_0()
-                    .gap_2()
+                    .gap(px(2.))
                     .overflow_y_scroll()
                     .track_scroll(&self.selector_scroll)
                     .children(rows),
@@ -2212,51 +2604,75 @@ impl Shell {
     }
 
     fn render_view(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (active, hover, muted, border) = (
-            theme.list_active,
-            theme.list_hover,
-            theme.muted_foreground,
-            theme.border,
-        );
         let items = self.items();
-        let selected = self.session.navigation().map(|nav| nav.selected.clone());
-        let kind_labels = display_labels(&items);
-
+        let chosen = self.session.navigation().map(|nav| nav.selected.clone());
+        let lines = sidebar::lines(&items, &self.groups, chosen.as_ref()).into_iter();
+        let lines: Vec<_> = lines
+            .map(|line| match line {
+                Line::Heading {
+                    group,
+                    count,
+                    open,
+                    hides_chosen,
+                } => sidebar::heading(group, count, open, hides_chosen, cx).into_any_element(),
+                Line::Kind(ix, name) => {
+                    let target = items[ix].clone();
+                    let is_chosen = chosen.as_ref().is_some_and(|kind| target.same_kind(kind));
+                    let selector = match Group::of(&target) {
+                        Group::Api(group) => format!("kind-{} ({group})", target.plural),
+                        _ => format!("kind-{}", target.plural),
+                    };
+                    sidebar::kind(ix, &target, name, is_chosen, selector, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !this.swallowed_click() {
+                                this.select(target.clone(), cx);
+                                // Choosing a kind moves to its list, also when
+                                // the keys were on the panel.
+                                this.table_focus.focus(window, cx);
+                            }
+                        }))
+                        .into_any_element()
+                }
+            })
+            .collect();
+        let context = self.context_in_use().map(|ix| {
+            let entry = &self.contexts[ix];
+            let cluster = match entry.source {
+                Source::Demo => "Demo".into(),
+                // Said once is enough.
+                Source::Kubeconfig if entry.cluster == entry.name => "Kubeconfig".into(),
+                Source::Kubeconfig => entry.cluster.clone(),
+            };
+            context_menu::opener(
+                "context-button",
+                format!("{}\n{}", entry.name, entry.cluster),
+                cx,
+            )
+            .relative()
+            .child(sidebar::context_label(
+                entry.name.clone(),
+                cluster,
+                self.context_menu.is_some(),
+                cx,
+            ))
+            .child(self.anchor())
+        });
         let sidebar = v_flex()
-            .id("sidebar")
-            .debug_selector(|| "sidebar".into())
-            .overflow_y_scroll()
-            .track_scroll(&self.sidebar_scroll)
-            .w(px(220.))
+            .flex_none()
+            .w(sidebar_width(window))
             .h_full()
-            .py_2()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(border)
-            .children(items.iter().enumerate().map(|(ix, resource)| {
-                let is_selected = selected
-                    .as_ref()
-                    .is_some_and(|kind| resource.same_kind(kind));
-                let target = resource.clone();
-                div()
-                    .id(("kind", ix))
-                    .px_3()
-                    .py_1()
-                    .when(is_selected, |row| row.bg(active))
-                    // Hover would replace the active tint, so a click would look undone.
-                    .when(!is_selected, |row| row.hover(|row| row.bg(hover)))
-                    .debug_selector(|| format!("kind-{}", kind_labels[ix]))
-                    .child(kind_labels[ix].clone())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if !this.swallowed_click() {
-                            this.select(target.clone(), cx);
-                            // Choosing a kind moves to its list, also when the
-                            // keys were on the panel.
-                            this.table_focus.focus(window, cx);
-                        }
-                    }))
-            }));
+            .px(px(8.))
+            .children(context.map(|context| div().flex_none().child(context)))
+            .child(
+                v_flex()
+                    .id("sidebar")
+                    .debug_selector(|| "sidebar".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
+                    .children(lines),
+            );
 
         let rows = self.rows();
         // Rows of the right kind are in once a list was read; a row that is not
@@ -2306,8 +2722,8 @@ impl Shell {
         let failed = matches!(self.session.catalog(), CatalogState::Failed(_))
             || matches!(self.session.list(), ListState::Failed(_));
         let banner = stale_banner(&self.session);
-        let button =
-            |id: &'static str, label: &'static str| outlined_button(id, label, border, hover);
+        let selected = chosen.as_ref();
+        let layout = Rc::new(layout(self.table_width(window), selected, rows));
         let table = v_flex()
             .debug_selector(|| "resource-table".into())
             .track_focus(&self.table_focus)
@@ -2316,55 +2732,59 @@ impl Shell {
             .on_action(cx.listener(Self::table_down))
             .on_action(cx.listener(Self::table_confirm))
             .on_action(cx.listener(Self::row_yaml))
+            .on_action(cx.listener(Self::details_close))
             .flex_1()
             .min_w(px(120.))
             .h_full()
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(border)
-                    .text_color(muted)
-                    .child("NAME"),
+            .children(selected.map(|kind| table::title(heading(kind, &items, rows), read, cx)))
+            .child(table::head(&layout, rows, cx))
+            .children(banner.map(|text| note("stale-banner", Level::Warning, text, cx)))
+            .children(
+                catalog_note(&self.session)
+                    .map(|text| note("catalog-note", Level::Warning, text, cx)),
             )
-            .children(banner.map(|text| {
-                div()
-                    .debug_selector(|| "stale-banner".into())
-                    .px_3()
-                    .py_1()
-                    .text_color(muted)
-                    .child(text)
+            .children(message.map(|text| {
+                let level = if failed { Level::Bad } else { Level::Neutral };
+                note("list-message", level, text, cx)
             }))
-            .children(catalog_note(&self.session).map(|text| {
-                div()
-                    .debug_selector(|| "catalog-note".into())
-                    .px_3()
-                    .py_1()
-                    .text_color(muted)
-                    .child(text)
-            }))
-            .children(message.map(|text| div().px_3().py_1().text_color(muted).child(text)))
             .when(failed, |table| {
                 table.child(
                     h_flex()
                         .gap_2()
-                        .px_3()
-                        .py_1()
-                        .child(button("retry-button", "Retry").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                if !this.swallowed_click() {
-                                    this.retry(window, cx);
-                                }
-                            },
-                        )))
-                        .child(button("switch-context-button", "Switch context").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                if !this.swallowed_click() {
-                                    this.switch_context(window, cx);
-                                }
-                            }),
-                        )),
+                        .px(px(14.))
+                        .py_2()
+                        .child(
+                            button(
+                                "retry-button",
+                                IconName::RefreshCw,
+                                "Retry",
+                                Some("\u{2318}R"),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    if !this.swallowed_click() {
+                                        this.retry(window, cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            button(
+                                "switch-context-button",
+                                IconName::ArrowLeftRight,
+                                "Switch context",
+                                Some("\u{2318}K"),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    if !this.swallowed_click() {
+                                        this.open_context_menu(window, cx);
+                                    }
+                                },
+                            )),
+                        ),
                 )
             })
             .child(
@@ -2373,7 +2793,7 @@ impl Shell {
                     rows.len(),
                     cx.processor(move |this, range, window, cx| {
                         let has_keys = this.table_focus.is_focused(window);
-                        this.render_rows(range, origin, opens, has_keys, cx)
+                        this.render_rows(range, origin, opens, &layout, has_keys, cx)
                     }),
                 )
                 .debug_selector(|| "rows".into())
@@ -2384,14 +2804,13 @@ impl Shell {
 
         let has_keys = self.details_focus.is_focused(window);
         let details = view::panel(&self.session)
-            .map(|panel| self.render_details(&panel, origin, has_keys, button, cx));
+            .map(|panel| self.render_details(&panel, origin, has_keys, window, cx));
         h_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(sidebar)
-            .child(table)
-            .children(details)
+            .child(chrome::card(cx).child(table).children(details))
     }
 
     /// The table rows in `range`. Each is one line, so all have one height.
@@ -2400,45 +2819,52 @@ impl Shell {
         range: Range<usize>,
         origin: Option<Ticket>,
         opens: bool,
+        layout: &Layout,
         has_keys: bool,
         cx: &mut Context<Self>,
     ) -> Vec<gpui_kit::Stateful<Div>> {
         let rows = self.rows();
+        let Some(kind) = self.session.navigation().map(|nav| &nav.selected) else {
+            return Vec::new();
+        };
+        let hover = cx.theme().list_hover;
+        let now = now();
         let end = range.end.min(rows.len());
         (range.start.min(end)..end)
             .map(|ix| {
                 let row = &rows[ix];
                 let name = row.name.clone();
                 let key = row.key().into_owned();
-                let text = if row.name.is_empty() {
-                    "Incomplete: missing name".to_string()
-                } else if opens && row.uid.is_empty() {
-                    format!("{} (Incomplete: missing UID)", row.name)
-                } else {
-                    row.name.clone()
-                };
-                div()
+                let said = cells(row, kind, opens, now);
+                h_flex()
                     .id(("row", ix))
                     .debug_selector(move || format!("row-{name}"))
-                    .px_3()
-                    .py_1()
-                    .truncate()
+                    .w_full()
+                    .h(ROW)
+                    .gap(px(10.))
+                    .pl(px(10.))
+                    .pr(px(14.))
                     // Room for the accent, so a highlight does not shift the text.
                     .border_l_2()
-                    .when(self.row_highlight.as_deref() == Some(key.as_str()), |row| {
-                        mark(row, has_keys, cx)
+                    .map(|row| {
+                        if self.row_highlight.as_deref() == Some(key.as_str()) {
+                            mark(row, has_keys, cx)
+                        } else {
+                            row.hover(|row| row.bg(hover))
+                        }
                     })
                     .when(
                         opens && !row.name.is_empty() && !row.uid.is_empty(),
                         |row| {
-                            row.on_click(cx.listener(move |this, _, window, cx| {
+                            row.on_click(cx.listener(once(move |this, window, cx| {
                                 if !this.swallowed_click() {
                                     this.open_row(origin, &key, window, cx);
                                 }
-                            }))
+                            })))
                         },
                     )
-                    .child(text)
+                    .when(opens, |row| row.cursor_pointer())
+                    .children(table::row_cells(layout, kind, row, said, cx))
             })
             .collect()
     }
@@ -2449,11 +2875,30 @@ impl Shell {
         panel: &view::Panel,
         origin: Option<Ticket>,
         has_keys: bool,
-        button: impl Fn(&'static str, &'static str) -> gpui_kit::Stateful<Div>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = cx.theme();
         let (hover, muted, border) = (theme.list_hover, theme.muted_foreground, theme.border);
+        let mono = theme.mono_font_family.clone();
+        let health = panel.row.as_ref().and_then(|row| row.health.as_ref());
+        let ready = health.map(|health| format!("{}/{}", health.ready, health.desired));
+        let age = panel.row.as_ref().map(|row| age(row.created, now()));
+        let properties: Vec<_> = [("Ready", ready), ("Age", age)]
+            .into_iter()
+            .filter_map(|(label, value)| Some((label.to_string(), value?)))
+            // The table beside it has no room for these.
+            .chain(panel.row.iter().flat_map(|row| {
+                let known = row.extra.iter().filter(|(_, text)| !text.is_empty());
+                known.map(|(column, text)| (column.title.clone(), text.to_string()))
+            }))
+            .chain(
+                panel
+                    .identity
+                    .iter()
+                    .map(|(label, value)| (label.to_string(), value.clone())),
+            )
+            .collect();
         let snapshot = self.session.shown_detail();
         let highlighted = self.highlighted_link();
         // After Refresh, keep the highlighted link in view once its snapshot is shown.
@@ -2466,19 +2911,26 @@ impl Shell {
         }
         let items = panel.body.iter().enumerate().map(|(ix, item)| match item {
             Item::Heading(text) => div()
-                .px_3()
-                .pt_2()
-                .pb_1()
-                .border_b_1()
-                .border_color(border)
-                .child(text.clone())
-                .into_any_element(),
-            Item::Note(text) => div()
-                .pl_6()
-                .pr_3()
-                .py_1()
+                .px(px(14.))
+                .pt(px(14.))
+                .pb(px(3.))
+                .text_size(SMALL)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(muted)
                 .child(text.clone())
+                .into_any_element(),
+            Item::Note(level, text) => h_flex()
+                .items_start()
+                .gap(px(6.))
+                .px(px(14.))
+                .py_1()
+                .text_color(if level.needs_attention() {
+                    theme.foreground
+                } else {
+                    muted
+                })
+                .child(div().flex_none().pt(px(5.)).child(symbol(*level, cx)))
+                .child(div().flex_1().min_w_0().child(text.clone()))
                 .into_any_element(),
             Item::Link {
                 target,
@@ -2489,10 +2941,10 @@ impl Shell {
                 div()
                     .id(("link", ix))
                     .debug_selector(move || selector.clone())
-                    .pl_6()
-                    .pr_3()
-                    .py_1()
-                    .gap_1()
+                    .pl(px(12.))
+                    .pr(px(14.))
+                    .py(px(5.))
+                    .cursor_pointer()
                     .flex()
                     .flex_col()
                     .border_l_2()
@@ -2502,8 +2954,18 @@ impl Shell {
                     .when(highlighted != Some(&**target), |link| {
                         link.hover(|link| link.bg(hover))
                     })
-                    .child(div().child(label.clone()))
-                    .child(div().text_color(muted).child(evidence.clone()))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(evidence.clone()),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.swallowed_click() {
                             this.open_link(origin, snapshot, click_target.clone(), window, cx);
@@ -2520,11 +2982,12 @@ impl Shell {
             .on_action(cx.listener(Self::link_confirm))
             .on_action(cx.listener(Self::details_back))
             .on_action(cx.listener(Self::details_refresh))
+            .on_action(cx.listener(Self::details_close))
             .on_action(cx.listener(Self::open_logs))
             .on_action(cx.listener(Self::open_terminal))
             .on_action(cx.listener(Self::details_yaml))
             .debug_selector(|| "details".into())
-            .w(px(380.))
+            .w(details_width(window))
             // Gives way to a narrow window instead of running off it.
             .min_w_0()
             .h_full()
@@ -2532,87 +2995,178 @@ impl Shell {
             .border_color(border)
             .child(
                 h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .p_2()
-                    .child(button("details-back", "Back").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if !this.swallowed_click() {
-                                this.go_back(origin, window, cx);
-                            }
-                        },
-                    )))
-                    .child(button("details-refresh", "Refresh").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let (false, Some(origin)) = (this.swallowed_click(), origin) {
-                                this.refresh_detail(origin, cx);
-                            }
-                        },
-                    )))
-                    .child(button("details-yaml", "YAML").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            if !this.swallowed_click() {
-                                this.details_yaml(&OpenYaml, window, cx);
-                            }
-                        },
-                    )))
-                    .children(self.panel_pod().map(|_| {
-                        button("details-logs", "Logs").on_click(cx.listener(
-                            |this, _, window, cx| {
+                    .flex_none()
+                    .justify_between()
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .child(
+                        icon_button("details-back", IconName::ArrowLeft, "Back", Some("esc"), cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if !this.swallowed_click() {
-                                    this.open_logs(&OpenLogs, window, cx);
+                                    this.go_back(origin, window, cx);
                                 }
-                            },
-                        ))
-                    }))
-                    .children(self.panel_pod().map(|_| {
-                        button("details-terminal", "Terminal").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                if !this.swallowed_click() {
-                                    this.open_terminal(&OpenTerminal, window, cx);
-                                }
-                            },
-                        ))
-                    })),
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .child(
+                                icon_button(
+                                    "details-refresh",
+                                    IconName::RefreshCw,
+                                    "Refresh",
+                                    Some("r"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if let (false, Some(origin)) =
+                                            (this.swallowed_click(), origin)
+                                        {
+                                            this.refresh_detail(origin, cx);
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button(
+                                    "details-close",
+                                    IconName::X,
+                                    "Close details",
+                                    Some("\u{2318}W"),
+                                    cx,
+                                )
+                                .on_click(cx.listener(once(
+                                    |this, window, cx| {
+                                        if !this.swallowed_click() {
+                                            this.close_details(window, cx);
+                                        }
+                                    },
+                                ))),
+                            ),
+                    ),
             )
             .child(
                 v_flex()
-                    .px_3()
-                    .pb_1()
-                    .children(panel.identity.iter().map(|(label, value)| {
+                    .flex_none()
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .id("details-name")
+                            .debug_selector(|| "details-name".into())
+                            // Three lines; the relationships need the rest.
+                            .max_h(px(72.))
+                            .overflow_y_scroll()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(panel.name.clone()),
+                    )
+                    .child(
                         h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(100.))
-                                    .flex_shrink_0()
-                                    .text_color(muted)
-                                    .child(*label),
-                            )
-                            .child(div().flex_1().min_w_0().child(value.clone()))
-                    })),
+                            .gap(px(8.))
+                            .text_color(muted)
+                            .child(panel.kind.clone())
+                            .children(health.map(|health| {
+                                let color = if health.level.needs_attention() {
+                                    palette(cx).level(health.level)
+                                } else {
+                                    muted
+                                };
+                                h_flex()
+                                    .debug_selector(|| "details-status".into())
+                                    .gap(px(6.))
+                                    .text_color(color)
+                                    .child(symbol(health.level, cx))
+                                    .child(health.status.clone())
+                            })),
+                    ),
             )
             .child(
-                div()
-                    .debug_selector(|| "details-trail".into())
-                    .px_3()
-                    .py_1()
-                    .text_color(muted)
-                    .child(panel.trail.clone()),
+                h_flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .children(self.panel_pod().map(|_| {
+                        button("details-logs", IconName::ScrollText, "Logs", Some("l"), cx)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.swallowed_click() {
+                                    this.open_logs(&OpenLogs, window, cx);
+                                }
+                            }))
+                    }))
+                    .children(self.panel_pod().map(|_| {
+                        button(
+                            "details-terminal",
+                            IconName::SquareTerminal,
+                            "Terminal",
+                            Some("t"),
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.swallowed_click() {
+                                this.open_terminal(&OpenTerminal, window, cx);
+                            }
+                        }))
+                    }))
+                    .child(
+                        button("details-yaml", IconName::Braces, "YAML", Some("y"), cx).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                if !this.swallowed_click() {
+                                    this.details_yaml(&OpenYaml, window, cx);
+                                }
+                            }),
+                        ),
+                    ),
             )
-            .when(
-                matches!(self.session.detail(), Some(DetailState::Ready { .. })),
-                |panel| {
-                    panel.child(
-                        div()
-                            .debug_selector(|| "snapshot-note".into())
-                            .px_3()
-                            .pb_1()
-                            .text_color(muted)
-                            .child(SNAPSHOT_NOTE),
-                    )
-                },
+            .child(
+                v_flex()
+                    .id("details-properties")
+                    .debug_selector(|| "details-properties".into())
+                    .flex_none()
+                    // Eight lines; the relationships need the rest.
+                    .max_h(px(184.))
+                    .overflow_y_scroll()
+                    .px(px(14.))
+                    .gap(px(2.))
+                    .children(properties.into_iter().map(|(label, value)| {
+                        let selector = format!("property-{}", label.to_lowercase());
+                        h_flex()
+                            .debug_selector(move || selector)
+                            .items_start()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(76.))
+                                    .flex_shrink_0()
+                                    .text_color(muted)
+                                    .child(label),
+                            )
+                            .child(div().flex_1().min_w_0().child(value))
+                    })),
             )
+            // Without a way behind it, the trail says no more than the title.
+            .when(!self.session.history().is_empty(), |details| {
+                let whole = gpui_kit::SharedString::from(panel.trail.clone());
+                details.child(
+                    div()
+                        .id("details-trail")
+                        .debug_selector(|| "details-trail".into())
+                        .flex_none()
+                        .mx(px(14.))
+                        .pt(px(8.))
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        // The end is the part that is near.
+                        .text_ellipsis_start()
+                        .child(whole.clone())
+                        .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx)),
+                )
+            })
             .child(
                 div()
                     .id("details-items")
@@ -2623,6 +3177,67 @@ impl Shell {
                     .track_scroll(&self.details_scroll)
                     .children(items),
             )
+            .when(
+                matches!(self.session.detail(), Some(DetailState::Ready { .. })),
+                |panel| {
+                    panel.child(
+                        div()
+                            .debug_selector(|| "snapshot-note".into())
+                            .flex_none()
+                            .px(px(14.))
+                            .py(px(6.))
+                            .text_size(SMALL)
+                            .text_color(muted)
+                            .child(SNAPSHOT_NOTE),
+                    )
+                },
+            )
+    }
+}
+
+fn set_background(opaque: bool, window: &Window) {
+    window.set_background_appearance(if opaque {
+        WindowBackgroundAppearance::Opaque
+    } else {
+        WindowBackgroundAppearance::Blurred
+    });
+}
+
+/// Below this a window is short of room for columns.
+const WIDE: Pixels = px(1_000.);
+
+fn sidebar_width(window: &Window) -> Pixels {
+    if window.viewport_size().width < WIDE {
+        px(164.)
+    } else {
+        px(220.)
+    }
+}
+
+fn details_width(window: &Window) -> Pixels {
+    if window.viewport_size().width < WIDE {
+        px(276.)
+    } else {
+        px(360.)
+    }
+}
+
+impl Shell {
+    /// Notes where its parent is, for the menu to open below it.
+    fn anchor(&self) -> impl IntoElement + use<> {
+        let at = self.menu_anchor.clone();
+        canvas(move |bounds, _, _| at.set(bounds), |_, _, _, _| ())
+            .absolute()
+            // Without this it would lie after its siblings, not over its parent.
+            .inset_0()
+    }
+
+    fn table_width(&self, window: &Window) -> Pixels {
+        let details = match self.session.detail() {
+            Some(_) => details_width(window),
+            None => px(0.),
+        };
+        window.viewport_size().width - sidebar_width(window) - details - px(14.)
     }
 }
 
@@ -2633,14 +3248,81 @@ impl Render for Shell {
             self.table_focus.focus(window, cx);
         }
         let theme = cx.theme();
-        let (background, foreground, border) = (theme.background, theme.foreground, theme.border);
+        let foreground = theme.foreground;
+        let background = surface(self.opaque, palette(cx));
+        let resources = self.tabs.shown().is_none()
+            && self.logs.is_none()
+            && self.picking.is_none()
+            && self.yaml.is_none();
+        let connected = self.session.target().is_some();
+        let here = (connected && self.tabs.shown().is_none()).then(|| place(&self.session));
+        let state = (connected && resources).then(|| list_state(&self.session));
+        let context = here.as_ref().and_then(|place| place.context.clone());
+        let context = context.filter(|_| !resources).map(|name| {
+            context_menu::opener("title-context", name.clone(), cx)
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .child(keep_end(div()).child(name))
+                .child(sidebar::chevron(
+                    self.context_menu.is_some(),
+                    rgb(palette(cx).glass_dim).into(),
+                ))
+                .child(self.anchor())
+        });
+        let help = icon_button(
+            "title-keys",
+            IconName::CircleQuestionMark,
+            "Keyboard shortcuts",
+            Some("?"),
+            cx,
+        )
+        .text_color(rgb(palette(cx).glass_dim))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default(); // whatever has the keys keeps them
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_key_hints(cx)));
+        let title = chrome::title_bar(here, context, state, help, window, cx);
+        let menu = self.context_menu.as_ref().map(|menu| {
+            let at = self.menu_anchor.get();
+            menu.render(
+                &self.contexts,
+                self.context_in_use(),
+                self.menu_warning(),
+                self.tabs.sessions(cx) > 0,
+                window,
+                cx,
+            )
+            .w(context_menu::width(at.size.width))
+            .left(at.left())
+            .top(at.bottom() + px(4.))
+        });
+        let hints = self.key_hints.as_ref().map(|hints| {
+            let leaving = hints.leaving;
+            let time = if leaving {
+                HINTS_FADE_OUT
+            } else {
+                HINTS_FADE_IN
+            };
+            // Clear of the warning, which lies at the bottom.
+            let bottom = px(if self.quitting.is_some() { 56. } else { 16. });
+            chrome::key_hints(self.key_bar(window, cx), bottom, cx).with_animation(
+                (
+                    if leaving { "hints-out" } else { "hints-in" },
+                    hints.showing,
+                ),
+                Animation::new(time),
+                move |hints, at| hints.opacity(if leaving { 1. - at } else { at }),
+            )
+        });
 
         let picker = self
             .picker
             .as_ref()
             .map(|ui| self.render_picker(ui, window, cx));
         let terminal = self.tabs.shown().cloned();
-        let on_terminal = terminal.is_some();
         let tabs = self.tabs.render(cx);
         let quitting = self.quitting.and_then(|_| self.quit_warning(cx));
         let main = if let Some(terminal) = terminal {
@@ -2696,6 +3378,7 @@ impl Render for Shell {
             .key_context("Shell")
             .on_action(cx.listener(Self::switch_context_action))
             .on_action(cx.listener(Self::retry_action))
+            .on_action(cx.listener(Self::toggle_key_hints_action))
             .on_action(cx.listener(Self::show_tab_action))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
@@ -2705,8 +3388,15 @@ impl Render for Shell {
                 this.swallow_click = false; // each press starts clean
             }))
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                if event.keystroke.key == "escape" {
-                    this.let_go(|how| how == Leave::Back);
+                // Shift may be up before it, and then it is another key.
+                this.ask_held = false;
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.escape_held = false;
+                        this.let_go(|how| how == Leave::Back);
+                    }
+                    "enter" => this.let_go(|how| how == Leave::SwitchContext),
+                    _ => {}
                 }
             }))
             // macOS reports no key-up while Cmd is down.
@@ -2723,33 +3413,9 @@ impl Render for Shell {
             }))
             .bg(background)
             .text_color(foreground)
+            .text_size(TEXT)
+            .child(title)
             .children(tabs)
-            .children(quitting.map(|warning| {
-                div()
-                    .debug_selector(|| "quit-warning".into())
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(warning)
-            }))
-            // A terminal names its own cluster, which may be another one.
-            .when(!on_terminal, |shell| {
-                shell.child(
-                    div()
-                        .flex_none()
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(border)
-                        .child(target_text(
-                            "shell-target",
-                            rems(5.),
-                            status_line(&self.session),
-                        )),
-                )
-            })
             .child(
                 div()
                     .track_focus(&self.landing_focus)
@@ -2769,9 +3435,28 @@ impl Render for Shell {
                     .on_action(cx.listener(Self::open_picker))
                     .flex_1()
                     .min_h_0()
-                    .child(main),
+                    .pr(px(6.))
+                    .pb(px(6.))
+                    .map(|area| {
+                        if resources && connected {
+                            area.child(main)
+                        } else {
+                            area.pl(px(6.)).child(chrome::card(cx).child(main))
+                        }
+                    }),
             )
+            .children(hints)
+            // Over the view: pushing it would resize a terminal.
+            .children(quitting.map(|warning| {
+                note("quit-warning", Level::Warning, warning, cx)
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+            }))
             // A sibling of ResourceView, so `:` typed in the query stays text.
             .children(picker)
+            .children(menu.is_some().then(|| ContextMenu::backdrop(cx)))
+            .children(menu)
     }
 }

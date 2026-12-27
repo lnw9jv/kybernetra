@@ -9,9 +9,8 @@ use gpui_kit::{
 use kybernetra::catalog::Resource;
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row, Skipped};
 use kybernetra::topology::{Kind, ObjectRef};
-use kybernetra_app::shell::{
-    Shell, catalog_note, failure_message, list_message, stale_banner, status_line,
-};
+use kybernetra_app::chrome::place;
+use kybernetra_app::shell::{Shell, catalog_note, failure_message, list_message, stale_banner};
 use kybernetra_cluster::mock::{MockCluster, MockConnector, demo};
 use kybernetra_cluster::{ContextEntry, Source};
 
@@ -34,6 +33,7 @@ fn rows(names: &[&str]) -> Vec<Row> {
             name: (*name).into(),
             namespace: Some("ns".into()),
             uid: format!("uid-{name}"),
+            ..Default::default()
         })
         .collect()
 }
@@ -96,8 +96,16 @@ impl Setup {
     }
 
     fn status(&self) -> String {
-        self.shell
-            .read_with(&self.cx, |shell, _| status_line(shell.session()))
+        self.shell.read_with(&self.cx, |shell, _| {
+            let place = place(shell.session());
+            let say = |part: Option<String>| part.unwrap_or_else(|| "\u{2014}".into());
+            format!(
+                "Cluster {}   Namespace {}   View {}",
+                say(place.context),
+                say(place.namespace),
+                say(place.kind)
+            )
+        })
     }
 
     /// Names of the rows when the list is `Ready`.
@@ -693,20 +701,11 @@ async fn selector_works_from_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!((s.a.connects(), s.b.connects()), (0, 1));
     assert_eq!(s.ready_rows(), strings(&["b-one"]));
 
-    // Straight back, and enter picks the context just left.
+    // The menu starts on the context in use.
     s.cx.simulate_keystrokes("cmd-k");
-    s.park();
-    assert!(s.has("context-selector"));
-    assert_eq!(s.highlight(), Some(1), "the highlight is remembered");
-    s.cx.simulate_keystrokes("enter");
-    s.park();
-    assert_eq!((s.a.connects(), s.b.connects()), (0, 2));
-
-    s.cx.simulate_keystrokes("cmd-k");
-    s.park();
     s.cx.simulate_keystrokes("up enter");
     s.park();
-    assert_eq!((s.a.connects(), s.b.connects()), (1, 2));
+    assert_eq!((s.a.connects(), s.b.connects()), (1, 1));
     assert_eq!(s.ready_rows(), strings(&["a-one", "a-two"]));
 }
 
@@ -786,49 +785,37 @@ async fn cmd_k_works_while_connecting_and_releases_the_request(cx: &mut TestAppC
     s.cx.simulate_keystrokes("enter");
     s.park();
     assert_eq!(s.a.active_requests(), 1, "discovery has started");
-    assert!(!s.has("context-selector"));
 
     s.cx.simulate_keystrokes("cmd-k");
     s.park();
+    assert!(s.has("context-menu"));
+    assert_eq!(s.a.active_requests(), 1, "looking changes nothing");
+    s.cx.simulate_keystrokes("down enter");
+    s.park();
 
-    assert!(s.has("context-selector"));
+    assert!(!s.has("context-menu"));
     assert_eq!(s.a.active_requests(), 0);
-    assert_eq!(
-        s.status(),
-        "Cluster \u{2014}   Namespace \u{2014}   View \u{2014}"
-    );
-    assert_eq!(s.highlight(), Some(0), "the context just left");
+    assert_eq!(s.ready_rows(), strings(&["b-one"]));
 }
 
+/// Otherwise a context that cannot be reached would be a dead end.
 #[gpui_kit::test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "GPUI records element bounds only in debug builds"
 )]
-async fn switch_context_button_returns_to_the_selector(cx: &mut TestAppContext) {
+async fn a_failed_context_can_be_left(cx: &mut TestAppContext) {
     let mut s = open_ab(cx).await;
     s.a.reject_auth(1);
     s.choose(0);
     s.park();
 
     s.click("switch-context-button");
+    assert!(s.has("context-menu"));
+    s.click("menu-context-1");
 
-    assert!(s.has("context-selector"));
     assert!(!s.has("retry-button"));
-}
-
-#[gpui_kit::test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "GPUI records element bounds only in debug builds"
-)]
-async fn the_highlight_follows_a_clicked_choice(cx: &mut TestAppContext) {
-    let mut s = open_ab(cx).await;
-    s.click("context-1");
-    s.cx.simulate_keystrokes("cmd-k");
-    s.park();
-
-    assert_eq!(s.highlight(), Some(1), "back on the context just left");
+    assert_eq!(s.ready_rows(), strings(&["b-one"]));
 }
 
 #[gpui_kit::test]
@@ -916,9 +903,7 @@ async fn remembered_service_falls_back_when_absent(cx: &mut TestAppContext) {
     });
     s.park();
     assert_eq!(s.ready_rows(), strings(&["a-svc"]));
-    s.cx.simulate_keystrokes("cmd-k");
-    s.park();
-    s.cx.simulate_keystrokes("enter");
+    s.choose(0);
     s.park();
     assert_eq!(s.ready_rows(), strings(&["a-svc"]), "remembered kind kept");
 
@@ -1117,9 +1102,7 @@ async fn rejected_clicks_issue_no_backend_calls(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn leaving_the_selector_and_returning_rejects_old_origin_and_releases_reads(
-    cx: &mut TestAppContext,
-) {
+async fn another_context_and_back_rejects_old_origin_and_releases_reads(cx: &mut TestAppContext) {
     let mut d = staging(cx).await;
     let checkout = d.row("checkout");
     let old_origin = d.origin();
@@ -1127,8 +1110,10 @@ async fn leaving_the_selector_and_returning_rejects_old_origin_and_releases_read
     d.open(checkout.clone());
     assert_eq!(d.cluster.active_requests(), 2, "watch plus the held read");
 
-    // cmd-k: everything for the context is released.
-    d.cx.simulate_keystrokes("cmd-k");
+    // Everything for the context is released.
+    d.shell.update_in(&mut d.cx, |shell, window, cx| {
+        shell.choose_context(1, window, cx)
+    });
     d.cx.run_until_parked();
     assert_eq!(d.cluster.active_requests(), 0);
     gate.release();
@@ -1166,6 +1151,7 @@ async fn a_removed_object_ends_its_read_and_shows_gone(cx: &mut TestAppContext) 
             name: "ledger".into(),
             namespace: Some("payments".into()),
             uid: "ledger.deployments.apps".into(),
+            ..Default::default()
         }],
     );
     d.cx.run_until_parked();
@@ -1194,6 +1180,7 @@ async fn a_removal_while_loading_cancels_the_read_and_ignores_its_answer(cx: &mu
             name: "ledger".into(),
             namespace: Some("payments".into()),
             uid: "ledger.deployments.apps".into(),
+            ..Default::default()
         }],
     );
     d.cx.run_until_parked();
@@ -1324,9 +1311,6 @@ async fn skipped_api_groups_are_named_in_the_table_and_the_picker(cx: &mut TestA
 
     // Another context starts with a clean catalog.
     s.cx.simulate_keystrokes("escape");
-    s.shell.update_in(&mut s.cx, |shell, window, cx| {
-        shell.switch_context(window, cx)
-    });
     s.choose(1);
     s.park();
     assert!(!s.has("catalog-note"));

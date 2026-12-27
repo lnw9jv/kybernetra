@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowOptions};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use kybernetra_app::shell::Shell;
 use kybernetra_cluster::mock;
 use kybernetra_cluster::{Connector, ContextEntry};
@@ -26,7 +26,7 @@ pub async fn open_with_notice(
     let notice = notice.map(str::to_owned);
     let task = cx.update(|cx| {
         kybernetra_app::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        kybernetra_app::chrome::open_window(cx, |window, cx| {
             cx.new(|cx| {
                 let shell = Shell::new(window, cx, contexts, connector);
                 match notice {
@@ -67,4 +67,25 @@ pub async fn open_staging(
     });
     cx.run_until_parked();
     (shell, cx, cluster)
+}
+
+/// The `count`th click of a row of quick ones.
+pub fn click_at(
+    cx: &mut VisualTestContext,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    count: usize,
+) {
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        position,
+        click_count: count,
+        button: gpui_kit::MouseButton::Left,
+        ..Default::default()
+    });
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        position,
+        click_count: count,
+        button: gpui_kit::MouseButton::Left,
+        ..Default::default()
+    });
+    cx.run_until_parked();
 }

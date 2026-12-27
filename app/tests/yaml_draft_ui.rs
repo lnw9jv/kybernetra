@@ -4,8 +4,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::diff::DiffFile;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use kybernetra::health::Level;
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row};
 use kybernetra::topology::TopologyError;
@@ -204,11 +206,10 @@ async fn a_competing_edit_is_shown_and_the_draft_survives_it(cx: &mut TestAppCon
 async fn a_changed_draft_is_not_lost_at_the_first_press(cx: &mut TestAppContext) {
     let (shell, mut cx, _) = draft(cx).await;
     for (key, name) in [
-        ("cmd-k", "Cmd-K"),
         ("cmd-r", "Cmd-R"),
         ("escape", "Esc"),
         ("cmd-q", "Cmd-Q"),
-        ("cmd-k", "Cmd-K"),
+        ("cmd-r", "Cmd-R"),
         ("escape", "Esc"),
     ] {
         keys(&mut cx, key);
@@ -233,7 +234,7 @@ async fn the_second_press_leaves(cx: &mut TestAppContext) {
     assert!(!open(&shell, &cx));
     keys(&mut cx, "down y e");
     write(&mut cx, "x");
-    keys(&mut cx, "cmd-k cmd-k");
+    keys(&mut cx, "cmd-k down enter enter");
     assert!(!open(&shell, &cx));
     assert_eq!(cluster.active_requests(), 0);
 }
@@ -244,9 +245,9 @@ async fn the_second_press_leaves(cx: &mut TestAppContext) {
 async fn a_warning_does_not_outlast_its_step(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster) = draft(cx).await;
     // Back to the draft.
-    keys(&mut cx, "cmd-enter cmd-k escape");
+    keys(&mut cx, "cmd-enter cmd-r escape");
     assert!(status(&shell, &cx).starts_with("Draft."));
-    keys(&mut cx, "cmd-k");
+    keys(&mut cx, "cmd-r");
     assert!(open(&shell, &cx), "warned anew");
     // An answer that arrives after the warning.
     for (error, expected) in [
@@ -260,13 +261,13 @@ async fn a_warning_does_not_outlast_its_step(cx: &mut TestAppContext) {
             cluster.answer_next_dry_run(Err(error));
         }
         let gate = cluster.hold_manifest();
-        keys(&mut cx, "cmd-enter cmd-k");
+        keys(&mut cx, "cmd-enter cmd-r");
         assert!(status(&shell, &cx).starts_with("This draft has changes."));
         gate.release();
         cx.run_until_parked();
         let text = status(&shell, &cx);
         assert!(text.starts_with(expected), "{text}");
-        keys(&mut cx, "cmd-k");
+        keys(&mut cx, "cmd-r");
         assert!(open(&shell, &cx), "warned anew");
         if view(&shell, &cx).stage == Stage::Review {
             keys(&mut cx, "escape");
@@ -274,9 +275,9 @@ async fn a_warning_does_not_outlast_its_step(cx: &mut TestAppContext) {
     }
     // On with the draft after someone else's change.
     set(&cluster, "ConfigMap", json!({"a": "theirs"}));
-    keys(&mut cx, "cmd-enter cmd-k n");
+    keys(&mut cx, "cmd-enter cmd-r n");
     assert!(status(&shell, &cx).starts_with("Draft."));
-    keys(&mut cx, "cmd-k");
+    keys(&mut cx, "cmd-r");
     assert!(open(&shell, &cx), "warned anew");
     assert!(view(&shell, &cx).text.contains("a: two"));
 }
@@ -289,7 +290,7 @@ async fn holding_a_key_down_does_not_discard_the_draft(cx: &mut TestAppContext) 
         assert!(view(&shell, cx).text.contains("a: two"));
         assert!(status(&shell, cx).starts_with("This draft has changes."));
     };
-    for key in ["cmd-k", "cmd-r", "cmd-q"] {
+    for key in ["cmd-r", "cmd-q"] {
         cx.simulate_modifiers_change(gpui_kit::Modifiers::command());
         cx.simulate_keystrokes(&[key; 4].join(" "));
         kept(&cx);
@@ -335,7 +336,6 @@ async fn a_click_while_a_key_is_held_does_not_discard_the_draft(cx: &mut TestApp
     let middle = cx.update(|window, _| window.bounds().size.center());
     for (key, modifiers) in [
         ("escape", gpui_kit::Modifiers::none()),
-        ("cmd-k", gpui_kit::Modifiers::command()),
         ("cmd-r", gpui_kit::Modifiers::command()),
         ("cmd-q", gpui_kit::Modifiers::command()),
     ] {
@@ -416,7 +416,7 @@ async fn a_hidden_secret_cannot_be_drafted(cx: &mut TestAppContext) {
     set(&cluster, "Secret", json!({"a": "aHVudGVyMg=="}));
     keys(&mut cx, "r e");
     assert_eq!(view(&shell, &cx).stage, Stage::View);
-    assert!(status(&shell, &cx).contains("Press v"));
+    assert!(status(&shell, &cx).contains("Show values"));
     keys(&mut cx, "v e");
     let shown = view(&shell, &cx);
     assert_eq!(shown.stage, Stage::Edit);
@@ -680,6 +680,10 @@ async fn nothing_but_a_review_that_shows_a_change_can_be_applied(cx: &mut TestAp
     // No change.
     keys(&mut cx, "e cmd-enter cmd-enter");
     assert!(status(&shell, &cx).contains("change nothing"));
+    if cfg!(debug_assertions) {
+        assert!(cx.debug_bounds("yaml-back").is_some());
+        assert!(cx.debug_bounds("yaml-apply").is_none());
+    }
     // Still being asked about, then left.
     keys(&mut cx, "escape");
     let text = view(&shell, &cx).text.replace("a: one", "a: two");
@@ -866,8 +870,8 @@ async fn an_apply_under_way_is_not_left_unseen(cx: &mut TestAppContext) {
     let gate = cluster.hold_manifest();
     keys(&mut cx, "cmd-enter cmd-enter escape escape n");
     assert!(status(&shell, &cx).starts_with("Applying to staging"));
-    keys(&mut cx, "cmd-k");
-    assert!(status(&shell, &cx).starts_with("The change is being sent. Cmd-K again"));
+    keys(&mut cx, "cmd-r");
+    assert!(status(&shell, &cx).starts_with("The change is being sent. Cmd-R again"));
     gate.release();
     cx.run_until_parked();
     assert!(status(&shell, &cx).starts_with("Applied. "));
@@ -886,7 +890,7 @@ async fn an_apply_of_an_unchanged_draft_is_not_left_unseen(cx: &mut TestAppConte
     keys(&mut cx, "e cmd-enter");
     let gate = cluster.hold_manifest();
     keys(&mut cx, "cmd-enter");
-    for (key, name) in [("cmd-k", "Cmd-K"), ("cmd-r", "Cmd-R"), ("cmd-q", "Cmd-Q")] {
+    for (key, name) in [("cmd-r", "Cmd-R"), ("cmd-q", "Cmd-Q")] {
         keys(&mut cx, key);
         assert!(open(&shell, &cx), "{key}");
         let warning = format!("The change is being sent. {name}");
@@ -896,14 +900,14 @@ async fn an_apply_of_an_unchanged_draft_is_not_left_unseen(cx: &mut TestAppConte
     // With the answer there is nothing left to lose.
     gate.release();
     cx.run_until_parked();
-    keys(&mut cx, "cmd-k");
+    keys(&mut cx, "cmd-r");
     assert!(!open(&shell, &cx));
 }
 
 #[gpui_kit::test]
 async fn an_approval_does_not_outlive_its_context(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster) = draft(cx).await;
-    keys(&mut cx, "cmd-enter cmd-k cmd-k enter");
+    keys(&mut cx, "cmd-enter cmd-k down enter enter");
     assert!(!open(&shell, &cx));
     keys(&mut cx, "cmd-enter");
     assert_eq!(cluster.applies(), 0);
@@ -974,6 +978,7 @@ async fn a_long_context_name_leaves_room_for_the_difference(cx: &mut TestAppCont
                 name: "long-name".repeat(28) + "x",
                 namespace: Some("payments".into()),
                 uid: "u-long".into(),
+                ..Default::default()
             }],
         );
         let mut connector = mock::MockConnector::new();
@@ -1012,24 +1017,20 @@ async fn a_long_context_name_leaves_room_for_the_difference(cx: &mut TestAppCont
             continue;
         }
         // What does not fit can be scrolled to, up to its end.
-        for (area, text) in [
-            ("shell-target", "shell-target-text"),
-            ("yaml-target", "yaml-target-text"),
-        ] {
-            let shown = cx.debug_bounds(area).unwrap();
-            assert!(cx.debug_bounds(text).unwrap().bottom() > shown.bottom());
-            cx.simulate_event(gpui_kit::ScrollEvent {
-                position: shown.center(),
-                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
-                    gpui_kit::px(0.),
-                    gpui_kit::px(-100_000.),
-                )),
-                ..Default::default()
-            });
-            cx.run_until_parked();
-            let end = cx.debug_bounds(text).unwrap().bottom();
-            assert!(end <= shown.bottom() + gpui_kit::px(1.), "{area}: {end:?}");
-        }
+        let (area, text) = ("yaml-target", "yaml-target-text");
+        let shown = cx.debug_bounds(area).unwrap();
+        assert!(cx.debug_bounds(text).unwrap().bottom() > shown.bottom());
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: shown.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                gpui_kit::px(-100_000.),
+            )),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let end = cx.debug_bounds(text).unwrap().bottom();
+        assert!(end <= shown.bottom() + gpui_kit::px(1.), "{area}: {end:?}");
     }
 }
 
@@ -1098,4 +1099,247 @@ async fn cmd_enter_applies_after_a_click_in_the_difference(cx: &mut TestAppConte
     cx.simulate_click(text, gpui_kit::Modifiers::none());
     keys(&mut cx, "cmd-enter");
     assert_eq!(cluster.applies(), 1);
+}
+
+/// The accent says which button writes to the cluster.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn only_apply_is_filled(cx: &mut TestAppContext) {
+    let (_shell, mut cx, _) = draft(cx).await;
+    let filled = |cx: &mut VisualTestContext, selector: &'static str| {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.update(|window, cx| {
+            let area = bounds.scale(window.scale_factor());
+            let accent = gpui_kit::Background::from(cx.theme().primary);
+            let mut quads = window.painted_quads().into_iter();
+            quads.any(|quad| quad.bounds == area && quad.background == accent)
+        })
+    };
+    for selector in ["yaml-review", "yaml-back", "yaml-close"] {
+        assert!(!filled(&mut cx, selector), "{selector}");
+    }
+    keys(&mut cx, "cmd-enter");
+    assert!(filled(&mut cx, "yaml-apply"));
+    for selector in ["yaml-back", "yaml-close"] {
+        assert!(!filled(&mut cx, selector), "{selector}");
+    }
+}
+
+#[gpui_kit::test]
+async fn each_message_has_its_level(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    let level = |cx: &VisualTestContext| view(&shell, cx).level;
+    assert_eq!(level(&cx), Level::Neutral);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(level(&cx), Level::Good);
+    keys(&mut cx, "cmd-r");
+    assert_eq!(level(&cx), Level::Warning, "about to leave");
+    keys(&mut cx, "escape");
+    cluster.answer_next_dry_run(Err(DraftError::Rejected("no".into())));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(level(&cx), Level::Bad);
+    set(&cluster, "ConfigMap", json!({"a": "theirs"}));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(level(&cx), Level::Warning, "someone else changed it");
+    keys(&mut cx, "n cmd-enter");
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(level(&cx), Level::Good, "{}", status(&shell, &cx));
+}
+
+/// What the menu of contexts warns about, while it is open.
+fn menu(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<Option<String>> {
+    shell.read_with(cx, |s, _| s.context_menu().map(|menu| menu.warning))
+}
+
+const SWITCH: &str = "This draft has changes. Choosing the context again discards them.";
+
+#[gpui_kit::test]
+async fn the_menu_warns_before_a_draft_is_lost(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = draft(cx).await;
+    keys(&mut cx, "cmd-k");
+    assert_eq!(menu(&shell, &cx), Some(None), "opening it is free");
+    keys(&mut cx, "down enter");
+    assert_eq!(menu(&shell, &cx), Some(Some(SWITCH.into())));
+    assert!(view(&shell, &cx).text.contains("a: two"));
+    keys(&mut cx, "enter");
+    assert_eq!(menu(&shell, &cx), None);
+    assert!(!open(&shell, &cx));
+}
+
+#[gpui_kit::test]
+async fn a_held_enter_does_not_discard_the_draft(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = draft(cx).await;
+    keys(&mut cx, "cmd-k down");
+    cx.simulate_keystrokes("enter enter enter enter");
+    // The pointer tells which modifiers are down, not which keys.
+    let middle = cx.update(|window, _| window.bounds().size.center());
+    cx.simulate_mouse_move(middle, None, gpui_kit::Modifiers::none());
+    release(&mut cx, "x");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(menu(&shell, &cx), Some(Some(SWITCH.into())));
+    assert!(view(&shell, &cx).text.contains("a: two"));
+}
+
+#[gpui_kit::test]
+async fn moving_or_closing_withdraws_the_warning(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = draft(cx).await;
+    for back in ["up down", "escape cmd-k down", "cmd-k cmd-k down"] {
+        keys(&mut cx, "cmd-k down enter");
+        assert_eq!(menu(&shell, &cx), Some(Some(SWITCH.into())), "{back}");
+        keys(&mut cx, back);
+        assert_eq!(menu(&shell, &cx), Some(None), "{back}");
+        keys(&mut cx, "enter");
+        assert!(open(&shell, &cx), "{back}: warned anew");
+        keys(&mut cx, "escape");
+        assert!(status(&shell, &cx).starts_with("Draft."), "{back}");
+    }
+    // The keys are back in the draft.
+    keys(&mut cx, "z");
+    assert!(view(&shell, &cx).text.contains('z'));
+}
+
+/// Leave to go to one cluster is no leave to go to another.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn another_context_warns_anew(cx: &mut TestAppContext) {
+    let (mut contexts, demo) = mock::demo();
+    let cluster = demo.cluster(&contexts[0]).unwrap();
+    let mut connector = mock::MockConnector::new();
+    contexts.push(contexts[1].clone());
+    contexts[2].name = "third".into();
+    for context in &contexts {
+        connector.add(context, cluster.clone());
+    }
+    let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+    keys(&mut cx, "enter down y e");
+    let text = view(&shell, &cx).text + "x: 1\n";
+    write(&mut cx, &text);
+    keys(&mut cx, "cmd-k down enter");
+    let third = cx.debug_bounds("menu-context-2").unwrap().center();
+    cx.simulate_click(third, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert!(open(&shell, &cx));
+    assert_eq!(menu(&shell, &cx), Some(Some(SWITCH.into())));
+    cx.simulate_click(third, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert!(!open(&shell, &cx));
+}
+
+#[gpui_kit::test]
+async fn an_apply_under_way_is_named_in_the_menu(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    let _gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter cmd-k down enter");
+    let warning = menu(&shell, &cx).flatten().unwrap();
+    assert!(
+        warning.starts_with("The change is being sent. Choosing the context again leaves"),
+        "{warning}"
+    );
+}
+
+/// The click that closes the menu must not write, nor press anything else.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_click_beside_the_menu_presses_nothing(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    keys(&mut cx, "cmd-k");
+    let apply = cx.debug_bounds("yaml-apply").unwrap().center();
+    cx.simulate_click(apply, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(menu(&shell, &cx), None);
+    assert_eq!(
+        (view(&shell, &cx).stage, cluster.applies()),
+        (Stage::Review, 0)
+    );
+    // The next click counts.
+    cx.simulate_click(apply, gpui_kit::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cluster.applies(), 1);
+}
+
+/// The second half of a double click is no answer to what the first asked.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_double_click_in_the_menu_keeps_the_draft(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = draft(cx).await;
+    keys(&mut cx, "cmd-k");
+    let position = cx.debug_bounds("menu-context-1").unwrap().center();
+    let click = |cx: &mut VisualTestContext, click_count| {
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            position,
+            click_count,
+            button: gpui_kit::MouseButton::Left,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            position,
+            click_count,
+            button: gpui_kit::MouseButton::Left,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    click(&mut cx, 1);
+    click(&mut cx, 2);
+    assert_eq!(menu(&shell, &cx), Some(Some(SWITCH.into())));
+    assert!(view(&shell, &cx).text.contains("a: two"));
+    click(&mut cx, 1);
+    assert!(!open(&shell, &cx));
+}
+
+/// Its second half comes before the warning can be read.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_double_click_does_not_lose_the_draft(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = draft(cx).await;
+    for button in ["yaml-back", "yaml-close"] {
+        let at = cx.debug_bounds(button).unwrap().center();
+        common::click_at(&mut cx, at, 1);
+        common::click_at(&mut cx, at, 2);
+        assert_eq!(view(&shell, &cx).stage, Stage::Edit, "{button}");
+        assert!(view(&shell, &cx).text.contains("a: two"), "{button}");
+    }
+    let close = cx.debug_bounds("yaml-close").unwrap().center();
+    common::click_at(&mut cx, close, 1);
+    assert!(!open(&shell, &cx), "a click of its own counts");
+}
+
+/// Wherever on `Review` it was, and whatever took its place.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_double_click_on_the_edge_of_review_only_reviews(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = draft(cx).await;
+    for theirs in [false, true] {
+        if theirs {
+            keys(&mut cx, "escape");
+            set(&cluster, "ConfigMap", json!({"a": "theirs"}));
+        }
+        let review = cx.debug_bounds("yaml-review").unwrap();
+        let edge = gpui_kit::point(review.right() - gpui_kit::px(3.), review.center().y);
+        common::click_at(&mut cx, edge, 1);
+        common::click_at(&mut cx, edge, 2);
+        assert_eq!(view(&shell, &cx).stage, Stage::Review, "{theirs}");
+        let after = cx.debug_bounds("yaml-reviewed").unwrap();
+        assert_eq!(after, review, "it keeps its place");
+    }
 }

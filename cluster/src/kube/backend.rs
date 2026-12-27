@@ -1,5 +1,6 @@
 //! The kube-backed `Backend` and `Connector`, and the runtime they run on.
 
+use std::fmt::Debug;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -15,10 +16,15 @@ use ::kube::runtime::watcher::{self, ListSemantic, watcher};
 use ::kube::{Client, Config};
 use futures::future::{self, BoxFuture};
 use futures::stream::{self, BoxStream};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
+use k8s_openapi::NamespaceResourceScope;
+use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
+use k8s_openapi::serde::de::DeserializeOwned;
 use kybernetra::catalog::Resource;
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
+use kybernetra::health::has_health;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, WatchUpdate};
@@ -27,6 +33,9 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::nodes::{count_pods, with_pod_counts};
+use super::status::RowSource;
+use super::table::watch_table;
 use super::watch::{RESTART_DELAY, forward_latest, restarting};
 use super::{CONFIG_TEXT, classify, discover, is_auth_failure};
 use super::{KUBECONFIG_TEXT, contexts, load};
@@ -184,6 +193,69 @@ impl KubeBackend {
     }
 }
 
+impl KubeBackend {
+    fn metadata_api(
+        &self,
+        resource: &Resource,
+        namespace: Option<&str>,
+    ) -> Api<PartialObjectMeta<DynamicObject>> {
+        let gvk = GroupVersionKind::gvk(&resource.group, &resource.version, &resource.kind);
+        let kind = ApiResource::from_gvk_with_plural(&gvk, &resource.plural);
+        let client = self.client.clone();
+        match namespace {
+            Some(ns) if resource.namespaced => Api::namespaced_with(client, ns, &kind),
+            _ => Api::all_with(client, &kind),
+        }
+    }
+
+    fn typed_api<K>(&self, namespace: Option<&str>) -> Api<K>
+    where
+        K: ::kube::Resource<DynamicType = (), Scope = NamespaceResourceScope>,
+    {
+        let client = self.client.clone();
+        match namespace {
+            Some(ns) => Api::namespaced(client, ns),
+            None => Api::all(client),
+        }
+    }
+
+    fn watch_rows<K>(&self, api: Api<K>, action: String) -> BoxStream<'static, WatchUpdate>
+    where
+        K: RowSource
+            + ::kube::Resource<DynamicType = ()>
+            + Clone
+            + Debug
+            + DeserializeOwned
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.forward(rows_of(api, action))
+    }
+
+    /// Whatever is watched, only its rows leave the runtime.
+    fn forward(
+        &self,
+        updates: impl Stream<Item = WatchUpdate> + Send + 'static,
+    ) -> BoxStream<'static, WatchUpdate> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let expires = *self.client.valid_until();
+        let active = Active::new(&self.active);
+        self.runtime.spawn(async move {
+            let _active = active;
+            let updates = updates.map(move |update| match update {
+                WatchUpdate::Failed(failure) => {
+                    WatchUpdate::Failed(unless_expired(failure, expires))
+                }
+                other => other,
+            });
+            forward_latest(Box::pin(updates), tx).await;
+        });
+        // Dropping this stream drops `rx`, which ends the task above.
+        stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed()
+    }
+}
+
 impl Backend for KubeBackend {
     fn namespace(&self) -> Option<String> {
         // A context without one, or with an empty one, means `default`.
@@ -210,46 +282,29 @@ impl Backend for KubeBackend {
         resource: &Resource,
         namespace: Option<&str>,
     ) -> BoxStream<'static, WatchUpdate> {
-        let gvk = GroupVersionKind::gvk(&resource.group, &resource.version, &resource.kind);
-        let api_resource = ApiResource::from_gvk_with_plural(&gvk, &resource.plural);
-        let (api, action) = match namespace {
-            Some(ns) if resource.namespaced => (
-                Api::<PartialObjectMeta<DynamicObject>>::namespaced_with(
-                    self.client.clone(),
-                    ns,
-                    &api_resource,
-                ),
-                format!("list {} in {ns}", resource.plural),
-            ),
-            _ => (
-                Api::<PartialObjectMeta<DynamicObject>>::all_with(
-                    self.client.clone(),
-                    &api_resource,
-                ),
-                format!("list {}", resource.plural),
-            ),
+        let action = match namespace {
+            Some(ns) if resource.namespaced => format!("list {} in {ns}", resource.plural),
+            _ => format!("list {}", resource.plural),
         };
-
-        let (tx, mut rx) = mpsc::channel(1);
-        let expires = *self.client.valid_until();
-        let active = Active::new(&self.active);
-        self.runtime.spawn(async move {
-            let _active = active;
-            let updates = restarting(
-                move || watcher(api.clone(), watch_config()).boxed(),
-                action,
-                RESTART_DELAY,
-            )
-            .map(move |update| match update {
-                WatchUpdate::Failed(failure) => {
-                    WatchUpdate::Failed(unless_expired(failure, expires))
-                }
-                other => other,
-            });
-            forward_latest(Box::pin(updates), tx).await;
-        });
-        // Dropping this stream drops `rx`, which ends the task above.
-        stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed()
+        // Everything else is watched as the server prints it: a table of Secrets
+        // must not download their contents.
+        match resource.kind.as_str() {
+            _ if !has_health(resource) => {
+                let (client, api) = (self.client.clone(), self.metadata_api(resource, namespace));
+                let make = move || watch_table(client.clone(), api.clone());
+                self.forward(restarting(make, action, RESTART_DELAY))
+            }
+            "Deployment" => self.watch_rows(self.typed_api::<Deployment>(namespace), action),
+            "Node" => {
+                let rows = rows_of(Api::<Node>::all(self.client.clone()), action);
+                let client = self.client.clone();
+                self.forward(with_pod_counts(rows.boxed(), move || {
+                    count_pods(client.clone())
+                }))
+            }
+            "ReplicaSet" => self.watch_rows(self.typed_api::<ReplicaSet>(namespace), action),
+            _ => self.watch_rows(self.typed_api::<Pod>(namespace), action),
+        }
     }
 
     fn topology(
@@ -394,6 +449,24 @@ impl Backend for KubeBackend {
     }
 }
 
+fn rows_of<K>(api: Api<K>, action: String) -> impl Stream<Item = WatchUpdate> + Send + 'static
+where
+    K: RowSource
+        + ::kube::Resource<DynamicType = ()>
+        + Clone
+        + Debug
+        + DeserializeOwned
+        + Send
+        + Sync
+        + 'static,
+{
+    restarting(
+        move || watcher(api.clone(), watch_config(true)).boxed(),
+        action,
+        RESTART_DELAY,
+    )
+}
+
 /// kube refreshes a plugin's token but never its client certificate, and
 /// leaves `valid_until` for the caller to check. Past it, a lost connection
 /// cannot be opened again with this client, which only a new connect replaces.
@@ -432,8 +505,12 @@ fn expired_end(end: LogEnd, expires: Option<Timestamp>) -> LogEnd {
 /// whether an open object still exists, so it must not come from a lagging
 /// watch cache. This is kube-runtime's default; it is pinned here because a
 /// changed default would silently show "Missing" for live objects.
-fn watch_config() -> watcher::Config {
-    watcher::Config::default().list_semantic(ListSemantic::MostRecent)
+/// Whole objects are large, so a slow connection gets fewer of them at a time:
+/// one page must arrive before the list is given up.
+pub(super) fn watch_config(whole: bool) -> watcher::Config {
+    watcher::Config::default()
+        .list_semantic(ListSemantic::MostRecent)
+        .page_size(if whole { 100 } else { 500 })
 }
 
 /// Builds clients for the contexts of one kubeconfig.
@@ -835,7 +912,7 @@ mod watch_config_tests {
     #[test]
     fn the_first_list_of_a_watch_is_a_quorum_read() {
         assert_eq!(
-            super::watch_config().list_semantic,
+            super::watch_config(true).list_semantic,
             super::ListSemantic::MostRecent
         );
     }

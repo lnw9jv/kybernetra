@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ::kube::Resource;
 use ::kube::runtime::watcher::{Error, Event};
 use futures::{Stream, StreamExt};
 use kybernetra::session::{Failure, Row, WatchUpdate};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::status::RowSource;
 use super::{classify, classify_status, is_auth_failure, plain_reason};
 
 /// The current rows of one watched kind. Keyed by uid, falling back to
@@ -22,21 +22,27 @@ pub struct Rows {
     pending: Option<BTreeMap<String, Row>>,
 }
 
-fn entry<K: Resource>(object: &K) -> (String, Row) {
-    let meta = object.meta();
+fn entry<K: RowSource>(object: &K) -> (String, Row) {
+    let meta = object.metadata();
     let name = meta.name.clone().unwrap_or_default();
     let namespace = meta.namespace.clone();
     let row = Row {
         name,
         namespace,
         uid: meta.uid.clone().unwrap_or_default(),
+        created: meta
+            .creation_timestamp
+            .as_ref()
+            .map(|time| time.0.as_second()),
+        health: object.health(),
+        extra: object.extra(),
     };
     (row.key().into_owned(), row)
 }
 
 impl Rows {
     /// Applies one event. Returns the new snapshot when the visible rows changed.
-    pub fn fold<K: Resource>(&mut self, event: Event<K>) -> Option<Vec<Row>> {
+    pub fn fold<K: RowSource>(&mut self, event: Event<K>) -> Option<Vec<Row>> {
         match event {
             Event::Init => {
                 self.pending = Some(BTreeMap::new());
@@ -55,7 +61,7 @@ impl Rows {
             }
             Event::Apply(object) => {
                 let (key, row) = entry(&object);
-                // A status-only update leaves the visible row as it was.
+                // Most updates change nothing a row shows.
                 let target = self.pending.as_ref().unwrap_or(&self.live);
                 if target.get(&key) == Some(&row) {
                     return None;
@@ -177,7 +183,7 @@ fn unavailable() -> Failure {
 
 /// The update for one watcher item. A 410 is the server asking for a fresh
 /// list, which the watcher does by itself: it is not a disconnect to show.
-pub fn update_for<K: Resource>(
+pub fn update_for<K: RowSource>(
     rows: &mut Rows,
     item: Result<Event<K>, Error>,
     action: &str,
@@ -208,7 +214,7 @@ const HEALTHY_WATCH: Duration = Duration::from_secs(10);
 /// one page and the credential refresh before it (a plugin gets 30 s), so a
 /// large paged list is not cut off. The watch that follows has kube-runtime's own
 /// idle limit instead: the server's watch timeout plus 5 s, 295 s by default.
-const LIST_TIMEOUT: Duration = Duration::from_secs(40);
+pub(super) const LIST_TIMEOUT: Duration = Duration::from_secs(40);
 const LIST_TIMEOUT_TEXT: &str = "request timed out";
 
 /// The updates of a watch that starts over after any error. kube-runtime
@@ -224,7 +230,7 @@ pub fn restarting<S, K>(
     first_delay: Duration,
 ) -> impl Stream<Item = WatchUpdate> + Send
 where
-    K: Resource,
+    K: RowSource,
     S: Stream<Item = Result<Event<K>, Error>> + Unpin + Send + 'static,
 {
     struct State<S> {

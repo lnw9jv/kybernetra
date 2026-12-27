@@ -488,3 +488,31 @@ async fn the_click_after_a_dismissal_on_empty_space_is_not_lost(cx: &mut TestApp
 
     assert_eq!(plural_and_group(&shell, &cx).0, "pods");
 }
+
+/// Centred as it opens. The list gets shorter while a name is typed, and the
+/// query must not move under the eyes.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn the_picker_opens_in_the_middle_and_stays_there(cx: &mut TestAppContext) {
+    let (shell, mut cx) = common::open_shell(cx).await;
+    focus_table(&shell, &mut cx);
+    for (width, height) in [(800., 600.), (1_200., 900.), (1_600., 1_000.)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.simulate_keystrokes(":");
+        cx.run_until_parked();
+        let opened = cx.debug_bounds("picker").unwrap();
+        let off = opened.center() - point(px(width / 2.), px(height / 2.));
+        assert!(off.x.abs() <= px(1.), "{width}: {off:?}");
+        assert!(off.y.abs() <= px(8.), "{height}: {off:?}");
+        for typed in ["wd", "zzz"] {
+            cx.simulate_input(typed);
+            cx.run_until_parked();
+            let now = cx.debug_bounds("picker").unwrap();
+            assert_eq!(now.origin, opened.origin, "after {typed}");
+        }
+        cx.simulate_keystrokes("escape");
+    }
+}

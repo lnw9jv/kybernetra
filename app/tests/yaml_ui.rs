@@ -178,7 +178,7 @@ async fn leaving_cancels_the_read_and_keeps_the_keys(cx: &mut TestAppContext) {
     keys(&mut cx, "y cmd-r");
     assert_eq!(shown(&shell, &cx), None);
     assert!(cx.update(|window, cx| shell.read(cx).table_focus().is_focused(window)));
-    keys(&mut cx, "down y cmd-k");
+    keys(&mut cx, "down y cmd-k down enter");
     assert_eq!(shown(&shell, &cx), None);
     assert_eq!(cluster.active_requests(), 0);
 }

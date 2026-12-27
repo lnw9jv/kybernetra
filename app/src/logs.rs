@@ -4,18 +4,24 @@
 use std::cell::Cell;
 use std::ops::Range;
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::v_flex;
 use gpui_kit::{
     Context, Div, InteractiveElement as _, IntoElement as _, ListHorizontalSizingBehavior,
-    ParentElement as _, Pixels, ScrollEvent, ScrollHandle, ScrollStrategy,
+    ParentElement as _, Pixels, ScrollEvent, ScrollHandle, ScrollStrategy, Stateful,
     StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, div,
-    point, px, uniform_list,
+    point, prelude::FluentBuilder as _, px, rems, uniform_list,
 };
+use kybernetra::health::Level;
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogEvent};
 use kybernetra::topology::ObjectRef;
 
 use crate::chooser;
-use crate::shell::{LogsClose, Shell, failure_message, outlined_button};
+use crate::shell::{
+    LogsClose, LogsContainers, LogsFollow, LogsPrevious, Shell, failure_message, target_text,
+};
+use crate::theme::selected;
+use crate::ui::{button, icon_button, note, subject, view_head};
 
 /// Every log line has this height, so dropped lines can be scrolled past exactly.
 const LOG_ROW: Pixels = px(18.);
@@ -35,6 +41,7 @@ pub struct LogSummary {
     /// Whether the newest line is kept in view.
     pub following: bool,
     pub status: Option<String>,
+    pub level: Level,
 }
 
 /// The stream on screen.
@@ -163,7 +170,7 @@ impl LogPane {
             }
             // Or a held log would look like a quiet container.
             if !reading.following {
-                header += "   (held: End to follow)";
+                header += "   (held: Follow shows the newest)";
             }
         }
         header
@@ -195,6 +202,16 @@ impl LogPane {
         (!parts.is_empty()).then(|| parts.join("   "))
     }
 
+    fn level(&self) -> Level {
+        let reading = self.reading.as_ref();
+        let ended = reading.and_then(|reading| reading.end.as_ref());
+        match self.failed.as_ref().or(ended) {
+            Some(end) => end_level(end),
+            None if reading.is_some_and(|reading| reading.notice.is_some()) => Level::Warning,
+            None => Level::Neutral,
+        }
+    }
+
     pub fn summary(&self) -> LogSummary {
         LogSummary {
             header: self.header(),
@@ -209,6 +226,7 @@ impl LogPane {
             }),
             following: self.reading.as_ref().is_some_and(|r| r.following),
             status: self.status(),
+            level: self.level(),
         }
     }
 
@@ -261,10 +279,46 @@ impl LogPane {
     }
 
     pub fn render(&self, window: &Window, cx: &mut Context<Shell>) -> Div {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let close = outlined_button("logs-close", "Close", border, cx.theme().list_hover)
+        let close = icon_button("logs-close", IconName::X, "Close", Some("esc"), cx)
             .on_click(cx.listener(|this, _, window, cx| this.logs_close(&LogsClose, window, cx)));
+        let reading = self.reading.as_ref().filter(|_| self.choosing.is_none());
+        let actions = reading.map(|reading| {
+            let on =
+                |button: Stateful<Div>, on: bool| button.when(on, |button| button.bg(selected(cx)));
+            [
+                on(
+                    button(
+                        "logs-follow",
+                        IconName::ArrowDownToLine,
+                        "Follow",
+                        Some("f"),
+                        cx,
+                    ),
+                    reading.following,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.logs_follow(&LogsFollow, window, cx);
+                })),
+                on(
+                    button(
+                        "logs-previous",
+                        IconName::RotateCcwClock,
+                        "Previous run",
+                        Some("p"),
+                        cx,
+                    ),
+                    reading.previous,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.logs_previous(&LogsPrevious, window, cx);
+                })),
+                button("logs-containers", IconName::Box, "Container", Some("c"), cx).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.logs_containers(&LogsContainers, window, cx)
+                    }),
+                ),
+            ]
+        });
         let body = match (self.choosing, &self.reading) {
             (Some(highlight), _) => chooser::rows(
                 "log-container",
@@ -308,29 +362,29 @@ impl LogPane {
             .min_w_0()
             .h_full()
             .child(
-                h_flex()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(close)
-                    .child(
-                        div()
-                            .debug_selector(|| "log-header".into())
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.header()),
-                    ),
+                view_head(cx)
+                    .child(subject(
+                        self.pod.name.clone(),
+                        target_text("log-header", rems(9.), self.header()),
+                        cx,
+                    ))
+                    .children(actions.into_iter().flatten())
+                    .child(close),
             )
-            .children(self.status().map(|status| {
-                div()
-                    .debug_selector(|| "log-status".into())
-                    .px_3()
-                    .py_1()
-                    .text_color(muted)
-                    .child(status)
-            }))
             .child(body)
+            // Below the lines, where a log that ended is read last.
+            .children(
+                self.status()
+                    .map(|status| note("log-status", self.level(), status, cx)),
+            )
+    }
+}
+
+fn end_level(end: &LogEnd) -> Level {
+    match end {
+        LogEnd::Finished | LogEnd::Stopped => Level::Neutral,
+        LogEnd::Interrupted | LogEnd::Restarted | LogEnd::Replaced | LogEnd::Gone => Level::Warning,
+        LogEnd::Failed(_) => Level::Bad,
     }
 }
 
@@ -341,8 +395,8 @@ pub(crate) fn end_text(end: &LogEnd) -> String {
         LogEnd::Interrupted => "The log stream ended while the container is still running. \
                                 Press r to open it again."
             .into(),
-        LogEnd::Restarted => "The container restarted. Press p for the previous run, \
-                              or r to open the current one."
+        LogEnd::Restarted => "The container restarted. Previous run shows what came \
+                              before; press r to open the current one."
             .into(),
         LogEnd::Replaced => "Replaced: a different Pod now has this name.".into(),
         LogEnd::Gone => "Missing: this Pod no longer exists.".into(),

@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use kybernetra::session::{DetailState, Session};
+use kybernetra::health::Level;
+use kybernetra::session::{DetailState, Row, Session};
 use kybernetra::topology::{
     Branch, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, TopologyError,
 };
@@ -11,12 +12,12 @@ use kybernetra::topology::{
 use crate::shell::failure_message;
 
 /// Shown with every loaded snapshot: nothing here updates by itself.
-pub const SNAPSHOT_NOTE: &str = "Snapshot taken when opened. Refresh to read again.";
+pub const SNAPSHOT_NOTE: &str = "Relationships were read when opened. Refresh to read them again.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Heading(String),
-    Note(String),
+    Note(Level, String),
     Link {
         // Boxed: an object identity is far larger than the other variants.
         target: Box<ObjectRef>,
@@ -27,8 +28,13 @@ pub enum Item {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Panel {
-    /// Context, namespace, kind, name and UID of the object on screen.
+    pub kind: String,
+    pub name: String,
+    /// Namespace, where it has one, and UID. The context is in the sidebar.
     pub identity: Vec<(&'static str, String)>,
+    /// From the table, so it moves on while the relationships do not. `None`
+    /// when the object is not listed there.
+    pub row: Option<Row>,
     /// `Deployment checkout › ReplicaSet checkout-7d9f`, ending at this object.
     pub trail: String,
     pub body: Vec<Item>,
@@ -38,7 +44,6 @@ pub struct Panel {
 pub fn panel(session: &Session) -> Option<Panel> {
     let detail = session.detail()?;
     let source = detail.source();
-    let context = session.target().map_or("\u{2014}", |t| t.context.as_str());
     let name_of = |o: &ObjectRef| format!("{} {}", o.resource.kind, o.name);
     let trail: Vec<String> = session
         .history()
@@ -47,13 +52,14 @@ pub fn panel(session: &Session) -> Option<Panel> {
         .map(name_of)
         .collect();
     Some(Panel {
-        identity: vec![
-            ("Context", context.to_string()),
-            ("Namespace", source.namespace.clone()),
-            ("Kind", source.resource.kind.clone()),
-            ("Name", source.name.clone()),
-            ("UID", source.uid.clone()),
-        ],
+        kind: source.resource.kind.clone(),
+        name: source.name.clone(),
+        identity: [("Namespace", &source.namespace), ("UID", &source.uid)]
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(label, value)| (label, value.clone()))
+            .collect(),
+        row: session.row_of(source).cloned(),
         trail: trail.join(" \u{203a} "),
         body: body(detail),
     })
@@ -82,16 +88,38 @@ pub(crate) fn error_text(error: &TopologyError) -> String {
     }
 }
 
+fn error_level(error: &TopologyError) -> Level {
+    match error {
+        TopologyError::Unsupported => Level::Neutral,
+        TopologyError::Missing | TopologyError::Replaced => Level::Warning,
+        TopologyError::MissingName | TopologyError::MissingUid | TopologyError::Failure(_) => {
+            Level::Bad
+        }
+    }
+}
+
+fn issue_level(kind: IssueKind) -> Level {
+    match kind {
+        IssueKind::Forbidden => Level::Bad,
+        IssueKind::MissingOptional | IssueKind::UnavailableKind => Level::Neutral,
+        IssueKind::MissingTarget
+        | IssueKind::InvalidName
+        | IssueKind::MissingName
+        | IssueKind::MissingUid
+        | IssueKind::Transient => Level::Warning,
+    }
+}
+
 pub fn body(state: &DetailState) -> Vec<Item> {
-    let note = |text: String| vec![Item::Note(text)];
+    let note = |level, text: String| vec![Item::Note(level, text)];
     match state {
-        DetailState::Loading(_) => note("Loading\u{2026}".into()),
-        DetailState::Gone(_) => note(error_text(&TopologyError::Missing)),
-        DetailState::Replaced(_) => note(error_text(&TopologyError::Replaced)),
-        DetailState::Failed(_, error) => note(error_text(error)),
+        DetailState::Loading(_) => note(Level::Neutral, "Loading\u{2026}".into()),
+        DetailState::Gone(_) => note(Level::Warning, error_text(&TopologyError::Missing)),
+        DetailState::Replaced(_) => note(Level::Warning, error_text(&TopologyError::Replaced)),
+        DetailState::Failed(_, error) => note(error_level(error), error_text(error)),
         DetailState::Ready { snapshot, branches } => {
             if branches.is_empty() {
-                return note(NO_RELATIONSHIPS.into());
+                return note(Level::Neutral, NO_RELATIONSHIPS.into());
             }
             let kind = Kind::of(&snapshot.source.object.resource);
             branches.iter().flat_map(|b| branch(kind, b)).collect()
@@ -113,7 +141,12 @@ fn heading(relation: Relation, source: Option<Kind>) -> &'static str {
 
 fn branch(source: Option<Kind>, branch: &Branch) -> Vec<Item> {
     let mut items = vec![Item::Heading(heading(branch.relation, source).into())];
-    items.extend(branch.issues.iter().map(|i| Item::Note(issue(i))));
+    items.extend(
+        branch
+            .issues
+            .iter()
+            .map(|i| Item::Note(issue_level(i.kind), issue(i))),
+    );
     items.extend(branch.links.iter().map(|link| Item::Link {
         target: Box::new(link.target.clone()),
         label: format!("{} {}", link.target.resource.kind, link.target.name),
@@ -121,7 +154,7 @@ fn branch(source: Option<Kind>, branch: &Branch) -> Vec<Item> {
     }));
     // An access problem or a failed read is not "nothing found".
     if branch.links.is_empty() && branch.issues.is_empty() {
-        items.push(Item::Note("No matches".into()));
+        items.push(Item::Note(Level::Neutral, "No matches".into()));
     }
     items
 }

@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
 use futures::{FutureExt as _, StreamExt as _};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::v_flex;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Div, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, InteractiveElement as _,
@@ -18,6 +19,7 @@ use gpui_kit::{
     size,
 };
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
+use kybernetra::health::Level;
 use kybernetra::logs::{Container, LogEnd};
 use kybernetra::topology::ObjectRef;
 use kybernetra_cluster::Backend;
@@ -25,7 +27,8 @@ use kybernetra_terminal::{Cell, CellPx, Key, Mods, Point, Rgb, Row, Screen, Scro
 
 use crate::chooser;
 use crate::logs::end_text as pod_text;
-use crate::shell::{PickCancel, Shell, failure_message, outlined_button, target_text};
+use crate::shell::{PickCancel, Shell, failure_message, target_text};
+use crate::ui::{icon_button, note, subject, view_head};
 
 actions!(
     terminal,
@@ -68,6 +71,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-down", TerminalPageDown, Some("Terminal")),
         // The app's own, further out.
         KeyBinding::new(":", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("?", gpui_kit::NoAction, Some("Terminal")),
         KeyBinding::new("tab", gpui_kit::NoAction, Some("Terminal")),
         KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("Terminal")),
     ]);
@@ -154,9 +158,7 @@ impl ContainerPick {
     }
 
     pub fn render(&self, cx: &mut Context<Shell>) -> Div {
-        let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
-        let close = outlined_button("pick-close", "Close", border, theme.list_hover)
+        let close = icon_button("pick-close", IconName::X, "Cancel", Some("esc"), cx)
             .on_click(cx.listener(|this, _, window, cx| this.pick_cancel(&PickCancel, window, cx)));
         let header = format!(
             "Terminal   Cluster {}   Namespace {}   Pod {}",
@@ -167,22 +169,22 @@ impl ContainerPick {
             .min_w_0()
             .h_full()
             .child(
-                h_flex()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(close)
-                    .child(
-                        target_text("pick-target", rems(9.), header)
-                            .flex_1()
-                            .min_w_0(),
-                    ),
+                view_head(cx)
+                    .child(subject(
+                        self.pod.name.clone(),
+                        target_text("pick-target", rems(9.), header),
+                        cx,
+                    ))
+                    .child(close),
             )
-            .children(
-                self.status()
-                    .map(|status| div().px_3().py_1().text_color(muted).child(status)),
-            )
+            .children(self.status().map(|status| {
+                let level = if self.failed.is_some() {
+                    Level::Bad
+                } else {
+                    Level::Neutral
+                };
+                note("pick-status", level, status, cx)
+            }))
             .child(chooser::rows(
                 "terminal-container",
                 &self.containers,
@@ -195,8 +197,8 @@ impl ContainerPick {
 }
 
 pub enum TerminalEvent {
-    /// The user closed the view.
-    Closed,
+    /// The user closed the view, with a key that may still be down or by mouse.
+    Closed { by_key: bool },
     /// The user left the shell, as with `exit`. A key may still be down.
     Left,
 }
@@ -206,6 +208,7 @@ pub enum TerminalEvent {
 pub struct TerminalSummary {
     pub header: String,
     pub status: String,
+    pub level: Level,
     pub screen: Screen,
 }
 
@@ -388,7 +391,7 @@ impl TerminalView {
         matches!(self.state, State::Ended(_))
     }
 
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         matches!(self.state, State::Open)
     }
 
@@ -577,8 +580,12 @@ impl TerminalView {
 
     /// Warn once even if the connection is still opening.
     fn close(&mut self, _: &TerminalClose, _: &mut Window, cx: &mut Context<Self>) {
+        self.ask_to_close(true, cx);
+    }
+
+    fn ask_to_close(&mut self, by_key: bool, cx: &mut Context<Self>) {
         if self.has_ended() || self.leaving == Some(true) {
-            cx.emit(TerminalEvent::Closed);
+            cx.emit(TerminalEvent::Closed { by_key });
         } else if self.leaving.is_none() {
             self.leaving = Some(false);
             (self.notice, self.asked) = (None, None);
@@ -587,8 +594,8 @@ impl TerminalView {
     }
 
     /// The same by mouse, which holds nothing down.
-    pub(crate) fn close_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close(&TerminalClose, window, cx);
+    pub(crate) fn close_click(&mut self, cx: &mut Context<Self>) {
+        self.ask_to_close(false, cx);
         if let Some(let_go) = &mut self.leaving {
             *let_go = true;
         }
@@ -652,7 +659,18 @@ impl TerminalView {
                 let lines = if back == 1 { "line" } else { "lines" };
                 format!("{back} {lines} back. Cmd-Down or typing returns to the newest.")
             }
-            State::Open => "Connected. Keys go to the container; Cmd-W closes.".into(),
+            State::Open => "Connected. Keys go to the container.".into(),
+        }
+    }
+
+    fn level(&self) -> Level {
+        if self.leaving.is_some() || self.notice.is_some() {
+            return Level::Warning;
+        }
+        match &self.state {
+            State::Connecting | State::Open | State::Ended(ExecEnd::Exited(0)) => Level::Neutral,
+            State::Ended(ExecEnd::NoShell | ExecEnd::Failed(_)) => Level::Bad,
+            State::Ended(_) => Level::Warning,
         }
     }
 
@@ -660,6 +678,7 @@ impl TerminalView {
         TerminalSummary {
             header: self.header(),
             status: self.status(),
+            level: self.level(),
             screen: self.term.snapshot(),
         }
     }
@@ -856,13 +875,16 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen = self.term.snapshot();
         self.cursor = screen.cursor;
-        let theme = cx.theme();
-        let (muted, border, hover) = (theme.muted_foreground, theme.border, theme.list_hover);
-        let close = outlined_button("terminal-close", "Close", border, hover).on_click(
-            cx.listener(|this, _, window, cx| {
-                this.close_click(window, cx);
-            }),
-        );
+        let close = icon_button(
+            "terminal-close",
+            IconName::X,
+            "Close",
+            Some("\u{2318}W"),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.close_click(cx);
+        }));
 
         let rows: Vec<_> = screen.rows.iter().map(row_parts).collect();
         let strength = if self.focus.is_focused(window) {
@@ -934,28 +956,26 @@ impl Render for TerminalView {
         v_flex()
             .size_full()
             .child(
-                h_flex()
-                    .flex_none()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(close)
+                view_head(cx)
+                    // One line, and no name above it: the room is the shell's.
+                    .py(px(5.))
                     .child(
                         target_text("terminal-target", rems(9.), self.header())
                             .flex_1()
                             .min_w_0(),
-                    ),
+                    )
+                    .child(close),
             )
             // Always there, or the grid would change size with each message.
+            // The longest takes two lines in a small window.
             .child(
-                div()
-                    .debug_selector(|| "terminal-status".into())
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .text_color(muted)
-                    .child(self.status()),
+                note("terminal-status", self.level(), self.status(), cx).h(px(
+                    if window.viewport_size().width < px(1_000.) {
+                        52.
+                    } else {
+                        32.
+                    },
+                )),
             )
             .child(
                 div()

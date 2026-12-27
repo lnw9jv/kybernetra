@@ -9,6 +9,7 @@ use kybernetra::logs::Container;
 use kybernetra::topology::ContainerKind;
 
 use crate::shell::{Shell, mark};
+use crate::ui::once;
 
 /// The rows, named `{id}-{index}`. A click does `pick`.
 pub(crate) fn rows(
@@ -34,7 +35,7 @@ pub(crate) fn rows(
                 .py_1()
                 .border_l_2()
                 .child(label(container))
-                .on_click(cx.listener(move |this, _, window, cx| pick(this, ix, window, cx)));
+                .on_click(cx.listener(once(move |this, window, cx| pick(this, ix, window, cx))));
             if ix == highlight {
                 mark(row, true, cx)
             } else {

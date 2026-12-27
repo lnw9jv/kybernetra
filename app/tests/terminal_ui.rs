@@ -8,6 +8,7 @@ use gpui_kit::{
     MouseButton, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput};
+use kybernetra::health::Level;
 use kybernetra::logs::LogEnd;
 use kybernetra::session::Failure;
 use kybernetra_app::MIN_WINDOW;
@@ -785,4 +786,21 @@ async fn a_double_click_selects_the_word_under_it(cx: &mut TestAppContext) {
     keys(&mut cx, "cmd-c");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("checkout-7d9f"));
+}
+
+#[gpui_kit::test]
+async fn what_a_terminal_says_has_its_level(cx: &mut TestAppContext) {
+    for (end, level) in [
+        (ExecEnd::Lost, Level::Warning),
+        (ExecEnd::NoShell, Level::Bad),
+    ] {
+        let (shell, mut cx, cluster) = pod_panel(cx, 2).await;
+        keys(&mut cx, "t");
+        assert_eq!(summary(&shell, &mut cx).level, Level::Neutral);
+        keys(&mut cx, "cmd-w");
+        assert_eq!(summary(&shell, &mut cx).level, Level::Warning, "asks first");
+        cluster.exec_say(0, ExecEvent::Ended(end));
+        cx.run_until_parked();
+        assert_eq!(summary(&shell, &mut cx).level, level);
+    }
 }

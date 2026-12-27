@@ -5,10 +5,11 @@ use gpui_kit::{
     Background, Entity, FocusHandle, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, point, px,
 };
-use kybernetra::session::{CatalogState, DetailState, ListState, Row};
-use kybernetra::topology::{Kind, ObjectRef};
+use kybernetra::health::Level;
+use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
+use kybernetra::topology::{Kind, ObjectRef, TopologyError};
 use kybernetra_app::shell::Shell;
-use kybernetra_app::topology::{Item, panel};
+use kybernetra_app::topology::{Item, body, panel};
 use kybernetra_cluster::mock::MockCluster;
 
 const KINDS: [Kind; 5] = [
@@ -117,7 +118,7 @@ fn texts(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
             .body
             .into_iter()
             .map(|item| match item {
-                Item::Heading(t) | Item::Note(t) => t,
+                Item::Heading(t) | Item::Note(_, t) => t,
                 Item::Link { label, .. } => format!("link {label}"),
             })
             .collect()
@@ -141,6 +142,7 @@ async fn missing_uids_keep_rows_distinct_but_disable_navigation(cx: &mut TestApp
                 name: name.into(),
                 namespace: Some("payments".into()),
                 uid: String::new(),
+                ..Default::default()
             })
             .collect(),
     );
@@ -548,9 +550,8 @@ async fn cmd_k_and_cmd_r_still_work_from_details(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     assert!(detail_name(&shell, &cx).is_some());
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("cmd-k down enter");
     cx.run_until_parked();
-    assert!(shell.read_with(&cx, |s, _| s.session().target().is_none()));
     assert_eq!(detail_name(&shell, &cx), None);
     assert_eq!(cluster.active_requests(), 0, "everything is released");
 }
@@ -732,9 +733,9 @@ async fn configmaps_and_services_get_an_overview_with_back(cx: &mut TestAppConte
 
     let panel = shell.read_with(&cx, |s, _| panel(s.session()).expect("panel"));
     let labels: Vec<&str> = panel.identity.iter().map(|(label, _)| *label).collect();
-    assert_eq!(labels, ["Context", "Namespace", "Kind", "Name", "UID"]);
-    assert_eq!(panel.identity[0].1, "staging (demo)");
-    assert_eq!(panel.identity[1].1, "payments");
+    assert_eq!(labels, ["Namespace", "UID"]);
+    assert_eq!(panel.identity[0].1, "payments");
+    assert_eq!(panel.name, name);
     assert!(
         panel.trail.contains("Deployment checkout"),
         "{}",
@@ -782,6 +783,7 @@ async fn the_highlighted_row_stays_in_view(cx: &mut TestAppContext) {
             name: format!("app-{i:02}"),
             namespace: Some("payments".into()),
             uid: format!("uid-{i:02}"),
+            ..Default::default()
         })
         .collect();
     cluster.set_rows("apps", "deployments", many);
@@ -864,7 +866,7 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
         }],
         vec![link.clone()],
     ));
-    assert!(matches!(&incomplete[1], Item::Note(t) if t == "Incomplete: missing UID for web-2"));
+    assert!(matches!(&incomplete[1], Item::Note(_, t) if t == "Incomplete: missing UID for web-2"));
     assert!(matches!(&incomplete[2], Item::Link { target, .. } if target.name == "web-1"));
 
     let transient = kybernetra_app::topology::body(&state(
@@ -872,16 +874,16 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
         vec![link.clone()],
     ));
     assert_eq!(transient.len(), 3, "{transient:?}");
-    assert!(matches!(&transient[1], Item::Note(t) if t.starts_with("Incomplete")));
+    assert!(matches!(&transient[1], Item::Note(_, t) if t.starts_with("Incomplete")));
     assert!(matches!(&transient[2], Item::Link { label, .. } if label == "ReplicaSet web-1"));
 
     let unavailable =
         kybernetra_app::topology::body(&state(vec![issue(IssueKind::UnavailableKind)], vec![]));
-    assert!(matches!(&unavailable[1], Item::Note(t) if t.starts_with("Unavailable")));
+    assert!(matches!(&unavailable[1], Item::Note(_, t) if t.starts_with("Unavailable")));
     assert!(
         !unavailable
             .iter()
-            .any(|i| matches!(i, Item::Note(t) if t == "No matches")),
+            .any(|i| matches!(i, Item::Note(_, t) if t == "No matches")),
         "an unavailable kind is not an empty result"
     );
 }
@@ -898,6 +900,7 @@ async fn opening_an_object_scrolls_its_row_into_view(cx: &mut TestAppContext) {
             name: format!("app-{i:02}"),
             namespace: Some("payments".into()),
             uid: format!("uid-{i:02}"),
+            ..Default::default()
         })
         .collect();
     cluster.set_rows("apps", "deployments", many);
@@ -953,6 +956,7 @@ async fn a_row_that_never_came_does_not_scroll_later(cx: &mut TestAppContext) {
         name: "ledger".into(),
         namespace: Some("payments".into()),
         uid: "ledger-uid".into(),
+        ..Default::default()
     };
     cluster.set_rows("apps", "deployments", vec![ledger]);
     cx.run_until_parked();
@@ -968,6 +972,7 @@ async fn a_row_that_never_came_does_not_scroll_later(cx: &mut TestAppContext) {
             name: format!("app-{i:02}"),
             namespace: Some("payments".into()),
             uid: format!("uid-{i:02}"),
+            ..Default::default()
         })
         .collect();
     many[70] = checkout;
@@ -1007,6 +1012,7 @@ async fn a_visible_highlight_that_an_update_moves_is_followed(cx: &mut TestAppCo
             name: format!("app-{i:02}"),
             namespace: Some("payments".into()),
             uid: format!("uid-{i:02}"),
+            ..Default::default()
         })
         .collect();
     cluster.set_rows("apps", "deployments", rows.clone());
@@ -1043,6 +1049,7 @@ async fn a_table_the_user_scrolled_away_from_stays_put_when_rows_move(cx: &mut T
             name: format!("app-{i:02}"),
             namespace: Some("payments".into()),
             uid: format!("uid-{i:02}"),
+            ..Default::default()
         })
         .collect();
     cluster.set_rows("apps", "deployments", rows.clone());
@@ -1072,6 +1079,7 @@ async fn a_table_the_user_scrolled_away_from_stays_put_when_rows_move(cx: &mut T
             name: "app-aa".into(),
             namespace: Some("payments".into()),
             uid: "uid-aa".into(),
+            ..Default::default()
         },
     );
     cluster.set_rows("apps", "deployments", moved);
@@ -1185,6 +1193,7 @@ async fn a_nameless_row_ignores_enter_and_click(cx: &mut TestAppContext) {
             name: String::new(),
             namespace: Some("payments".into()),
             uid: "d1".into(),
+            ..Default::default()
         }],
     );
     cx.run_until_parked();
@@ -1203,6 +1212,7 @@ fn numbered(n: usize) -> Vec<Row> {
             name: format!("app-{i:04}"),
             namespace: Some("payments".into()),
             uid: format!("uid-{i:04}"),
+            ..Default::default()
         })
         .collect()
 }
@@ -1401,6 +1411,7 @@ async fn arrows_continue_from_where_a_removed_row_was(cx: &mut TestAppContext) {
                 name: (*name).into(),
                 namespace: Some("payments".into()),
                 uid: format!("uid-{name}"),
+                ..Default::default()
             })
             .collect();
         cluster.set_rows("apps", "deployments", rows);
@@ -1517,7 +1528,11 @@ async fn only_the_side_with_the_keys_has_the_accented_highlight(cx: &mut TestApp
     cx.run_until_parked();
     let (active, edge, muted) = cx.update(|_, cx| {
         let theme = cx.theme();
-        (theme.list_active, theme.list_active_border, theme.muted)
+        (
+            kybernetra_app::theme::selected(cx),
+            theme.list_active_border,
+            theme.muted,
+        )
     });
     let accented = vec![Background::from(active), Background::from(edge)];
     let faded = vec![Background::from(muted)];
@@ -1550,4 +1565,160 @@ async fn a_click_on_empty_sidebar_space_leaves_the_keys_on_the_panel(cx: &mut Te
     cx.run_until_parked();
 
     assert!(details_focused(&shell, &mut cx));
+}
+
+fn window_is_open(cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, _| window.is_window_active())
+}
+
+/// However many links were followed, unlike Escape.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn the_panel_closes_at_once(cx: &mut TestAppContext) {
+    for how in ["cmd-w", "tab cmd-w", "click"] {
+        let (shell, mut cx, cluster) = at_replicaset(cx).await;
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        let pod = detail_name(&shell, &cx).expect("a Pod");
+        assert_eq!(history(&shell, &cx).len(), 2);
+        if how == "click" {
+            click(&mut cx, "details-close");
+        } else {
+            cx.simulate_keystrokes(how);
+        }
+        cx.run_until_parked();
+        assert_eq!(detail_name(&shell, &cx), None, "{how}");
+        assert!(history(&shell, &cx).is_empty(), "{how}");
+        assert!(table_focused(&shell, &mut cx), "{how}");
+        assert_eq!(selected(&shell, &cx), "pods", "{how}");
+        let row = shell.read_with(&cx, |s, _| s.highlighted_row().map(|r| r.name.clone()));
+        assert_eq!(row, Some(pod), "{how}");
+        assert_eq!(cluster.active_requests(), 1, "{how}: only the table's");
+    }
+}
+
+#[gpui_kit::test]
+async fn cmd_w_without_a_panel_does_nothing(cx: &mut TestAppContext) {
+    let (shell, mut cx) = common::open_shell(cx).await;
+    cx.simulate_keystrokes("down");
+    let before = row_highlight(&shell, &cx);
+    cx.simulate_keystrokes("cmd-w cmd-w");
+    cx.run_until_parked();
+    assert!(window_is_open(&mut cx));
+    assert_eq!(row_highlight(&shell, &cx), before);
+    // Nor do arrows open one.
+    cx.simulate_keystrokes("down up");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx), None);
+}
+
+/// The relationships are from when it was opened; how it is doing is not.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn the_panel_shows_the_live_state(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let status = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let row = panel(s.session()).unwrap().row?;
+            Some(row.health?.status)
+        })
+    };
+    assert_eq!(status(&cx).as_deref(), Some("Available"));
+    assert!(cx.debug_bounds("details-status").is_some());
+    let mut rows = shell.read_with(&cx, |s, _| match s.session().list() {
+        ListState::Ready(rows) => rows.clone(),
+        other => panic!("{other:?}"),
+    });
+    rows[0].health.as_mut().unwrap().status = "Unavailable".into();
+    let reads_before = reads(&cluster);
+    cluster.set_rows("apps", "deployments", rows.clone());
+    cx.run_until_parked();
+    assert_eq!(status(&cx).as_deref(), Some("Unavailable"));
+    assert_eq!(reads(&cluster), reads_before, "nothing was read for it");
+    rows.remove(0);
+    cluster.set_rows("apps", "deployments", rows);
+    cx.run_until_parked();
+    assert_eq!(status(&cx), None);
+    assert!(cx.debug_bounds("details-status").is_none());
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_long_trail_takes_one_line(cx: &mut TestAppContext) {
+    let (_shell, mut cx, _) = at_replicaset(cx).await;
+    let line = cx.debug_bounds("details-trail").unwrap().size.height;
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.simulate_resize(gpui_kit::size(px(800.), px(600.)));
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let trail = cx.debug_bounds("details-trail").unwrap();
+    assert_eq!(trail.size.height, line);
+    assert!(trail.right() <= cx.debug_bounds("details").unwrap().right());
+}
+
+/// Bad news must not look like "Loading…".
+#[gpui_kit::test]
+async fn notes_in_the_panel_have_a_level(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let notes = |cx: &VisualTestContext| -> Vec<(Level, String)> {
+        let body = shell.read_with(cx, |s, _| panel(s.session()).unwrap().body);
+        body.into_iter()
+            .filter_map(|item| match item {
+                Item::Note(level, text) => Some((level, text)),
+                _ => None,
+            })
+            .collect()
+    };
+    let gate = cluster.hold_topology();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(notes(&cx)[0].0, Level::Neutral, "loading");
+    gate.release();
+    cluster.set_rows("apps", "deployments", vec![]);
+    cx.run_until_parked();
+    let gone = notes(&cx);
+    assert_eq!(gone[0].0, Level::Warning, "{gone:?}");
+    let refused = body(&DetailState::Failed(
+        shell.read_with(&cx, |s, _| s.session().detail().unwrap().source().clone()),
+        TopologyError::Failure(Failure::Forbidden("cannot get it".into())),
+    ));
+    assert!(matches!(&refused[0], Item::Note(Level::Bad, _)));
+}
+
+/// Kubernetes allows 253 characters.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_very_long_name_leaves_room_for_the_relationships(cx: &mut TestAppContext) {
+    let (_shell, mut cx, cluster) = common::open_staging(cx).await;
+    cx.simulate_resize(gpui_kit::size(px(800.), px(600.)));
+    cluster.set_rows(
+        "apps",
+        "deployments",
+        vec![Row {
+            name: "n".repeat(253),
+            namespace: Some("payments".into()),
+            uid: "u".into(),
+            ..Default::default()
+        }],
+    );
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let items = cx.debug_bounds("details-items").unwrap();
+    assert!(items.size.height >= px(160.), "{items:?}");
 }

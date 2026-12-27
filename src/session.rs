@@ -8,14 +8,21 @@
 use std::sync::Arc;
 
 use crate::catalog::Resource;
+use crate::columns::Extra;
+use crate::health::Health;
 use crate::navigation::Navigation;
 use crate::topology::{Branch, ObjectRef, Snapshot, TopologyError, resolve};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub name: String,
     pub namespace: Option<String>,
     pub uid: String,
+    /// Unix seconds.
+    pub created: Option<i64>,
+    /// Only for the kinds of [`crate::health::has_health`].
+    pub health: Option<Health>,
+    pub extra: Extra,
 }
 
 impl Row {
@@ -277,19 +284,6 @@ impl Session {
         Some(self.begin(target))
     }
 
-    /// Back to no target; every outstanding ticket is rejected.
-    pub fn leave(&mut self) {
-        self.target = None;
-        self.nav = None;
-        self.catalog = CatalogState::Idle;
-        self.skipped = Skipped::default();
-        self.list = ListState::Idle;
-        self.catalog_ticket = None;
-        self.list_ticket = None;
-        self.origin = None;
-        self.clear_detail();
-    }
-
     /// Installs what discovery found and the groups it had to leave out.
     /// Returns the ticket for the first list request, or `None` when the
     /// ticket is stale, which records nothing, or there is nothing to list.
@@ -441,29 +435,30 @@ impl Session {
         Some(self.begin_list())
     }
 
-    fn is_current_row(&self, object: &ObjectRef) -> bool {
-        let Some(nav) = &self.nav else { return false };
+    /// The row of `object` in the current table.
+    pub fn row_of(&self, object: &ObjectRef) -> Option<&Row> {
+        let nav = self.nav.as_ref()?;
         let (ListState::Ready(rows)
         | ListState::Disconnected { rows, .. }
         | ListState::WatchDenied { rows, .. }) = &self.list
         else {
-            return false;
+            return None;
         };
-        !object.name.is_empty()
+        let listed = !object.name.is_empty()
             && !object.uid.is_empty()
             && nav.selected.same_kind(&object.resource)
-            && nav.namespace == object.namespace
-            && rows.iter().any(|row| {
-                row.name == object.name
-                    && row.uid == object.uid
-                    && row.namespace.as_deref() == Some(object.namespace.as_str())
-            })
+            && nav.namespace == object.namespace;
+        rows.iter().filter(|_| listed).find(|row| {
+            row.name == object.name
+                && row.uid == object.uid
+                && row.namespace.as_deref() == Some(object.namespace.as_str())
+        })
     }
 
     /// Starts a trail at a row of the current table. `None` when `origin` is
     /// not the installed discovery, or the row is not in the current list.
     pub fn open_object(&mut self, origin: Ticket, source: ObjectRef) -> Option<DetailTicket> {
-        if !self.accepts(origin) || !self.is_current_row(&source) {
+        if !self.accepts(origin) || self.row_of(&source).is_none() {
             return None;
         }
         self.history.clear();
@@ -526,6 +521,17 @@ impl Session {
         let list = self.retarget(&previous.resource);
         let detail = self.begin_detail(previous);
         Some(Back::Opened(Opened { detail, list }))
+    }
+
+    /// Closes the panel however long the trail is. The object it showed, as for
+    /// [`Back::Closed`].
+    pub fn close_detail(&mut self, origin: Ticket) -> Option<ObjectRef> {
+        if !self.accepts(origin) {
+            return None;
+        }
+        let current = self.detail.as_ref()?.source().clone();
+        self.clear_detail();
+        Some(current)
     }
 
     /// Applies the result of the pending detail request. `false`, changing

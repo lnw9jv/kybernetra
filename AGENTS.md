@@ -43,6 +43,38 @@ Treat command mode and live completion as one feature.
    cluster. Omit the namespace for cluster-scoped requests. Keep the previous
    namespace available when returning to namespaced resources.
 
+`cmd-k` opens a menu of contexts, below the context in the sidebar or, in a log
+or YAML view, in the title bar. Nothing connects or closes until another context
+is chosen there. The start screen is shown only at launch. Its demo contexts come
+first, so that a stray Enter reaches no real cluster.
+
+`kybernetra::sections` groups the sidebar. API groups that Kubernetes does not
+come with start collapsed. Going to a kind by any route opens its group.
+
+Deployments, ReplicaSets, Pods and Nodes are watched as whole objects for ready and
+status (`kube::status`), and reduced to a `Row` at once. Every other kind, Secrets
+above all, is watched as the server prints it (`kube::table`), which gives the
+columns of `kubectl get` and never the object. Ask for the table alone, so that a
+server which cannot print refuses; then watch metadata only. A column that tells
+time is right only when printed, so such a table is read again every minute.
+`Row::extra` holds a kind's own columns, most important first: `table::layout` drops
+those a narrow window has no room for. The Pods of a Node are counted every 30 s from
+the server's table of all Pods (`kube::nodes`), never by reading whole Pods. A count
+that is refused shows as a dash, not 0, and never hides that the nodes are stale.
+
+## Look
+
+`theme::Palette` has all colours. Only the window's edges are glass: what is read
+or written sits on the opaque card. On glass, use text colours for text, never an
+accent or state colour. Tell state by symbol and word, not colour alone, and use
+the filled button only for the step that writes. `?` shows the keys of the view for
+five seconds, over it and never moving it, and they fade; list only keys that work
+there. Buttons show no key, only their tooltip does. Back, refresh and close are
+icons alone; every other button has an icon and its words. A click that opens or
+closes a view goes through `ui::once`: the second half of a double click would hit
+what came up under it. List an icon the kit does
+not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is text and the button in the title bar does it. Test changed colours with `app/tests/theme.rs`.
+
 ## Troubleshooting workflows
 
 - **Topology** — Make related objects navigable. Use owner references and
@@ -58,6 +90,8 @@ Treat command mode and live completion as one feature.
     goes Back (an open picker closes first); `r` refreshes.
   - Tab and Shift-Tab move between the table and the details panel.
     Only the side that has the keys shows an accented highlight. `cmd-q` quits.
+  - `cmd-w` in the table or the panel closes the panel, however long the trail.
+    A held `cmd-w` that closed a terminal must not go on to close it.
   - Logs: `l` in a Pod's details. `f` follow or hold, `p` previous run, `c`
     container, `r` reopen, arrows/Page Up/Page Down/End scroll, Escape closes.
     The log view replaces the table and panel, and `:` does nothing in it.
@@ -66,7 +100,8 @@ Treat command mode and live completion as one feature.
   Letter keys must stay text in a draft and in the editor's search field. Never
   put a Secret's text in Debug output or an error. In a draft, `cmd-enter`
   reviews it with a server-side dry run, Escape goes back a step, and leaving a
-  changed draft takes the same key twice, released in between. In a review that
+  changed draft takes the same key twice, released in between. For another
+  context, that is choosing it twice in the menu. In a review that
   shows a change, `cmd-enter`, pressed anew, or the button applies it. Keep it so:
   only an approved draft of that object in that context is written, by
   `kube::manifest::apply` alone, with the `uid` and `resourceVersion` just read.
@@ -110,7 +145,7 @@ designated test cluster, for example
 reads only `$KUBECONFIG`, never `~/.kube/config`. It lists the contexts
 without connecting and labels `current-context` without selecting it. It
 connects only to the context you choose. Credential plugins are found on
-the `PATH` the app inherits, so start it from a shell until it has a bundle. `cmd-k` returns to the selector and
+the `PATH` the app inherits, so start it from a shell until it has a bundle. `cmd-k` switches context and
 `cmd-r` reconnects the current one, reading the kubeconfig again: renewed
 credentials and a changed namespace are used, but a context that now points at
 another server or CA, as a recreated local cluster does, or changes its proxy

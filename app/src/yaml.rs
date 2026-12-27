@@ -5,27 +5,29 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffParseError, DiffState};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    div, relative, rems,
+    App, AppContext as _, Context, Div, Entity, IntoElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, relative,
+    rems,
 };
+use kybernetra::health::Level;
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::topology::{ObjectRef, TopologyError};
 
-use crate::shell::{
-    Shell, YamlApply, YamlBack, YamlClose, YamlEdit, YamlReview, outlined_button, target_text,
-};
+use crate::shell::{Shell, YamlApply, YamlBack, YamlClose, YamlEdit, YamlReview, target_text};
 use crate::topology::error_text;
+use crate::ui::{button, icon_button, main_button, note, once, subject, view_head};
 
 /// What the YAML view says, readable without a window.
 #[derive(Clone, PartialEq, Eq)]
 pub struct YamlSummary {
     pub header: String,
     pub status: Option<String>,
+    pub level: Level,
     pub text: String,
     pub stage: Stage,
     /// The difference on screen, as a patch.
@@ -74,7 +76,7 @@ struct Shown {
 
 struct Draft {
     /// Why the last review failed, until the text changes.
-    problem: Option<String>,
+    problem: Option<(Level, String)>,
     /// Asked to leave this way, and warned. Only until the next step.
     leaving: Option<Leave>,
     /// The key that asked was released since.
@@ -123,7 +125,7 @@ pub(crate) struct YamlPane {
     /// `None` while it is being read.
     result: Option<Result<Shown, TopologyError>>,
     /// Why `e` did nothing, or how an apply ended.
-    notice: Option<String>,
+    notice: Option<(Level, String)>,
     /// Dropping it cancels the read or the dry run, but perhaps not an apply.
     pub task: Option<Task<()>>,
 }
@@ -211,7 +213,8 @@ impl YamlPane {
         }
         if shown.manifest.masked.is_some() && !shown.revealed {
             // Or the draft would be of the placeholders.
-            self.notice = Some("Press v to show the values before editing.".into());
+            let text = "Choose Show values before editing.";
+            self.notice = Some((Level::Neutral, text.into()));
             return;
         }
         let changes = cx.subscribe(&shown.editor, |this, _, event: &InputEvent, cx| {
@@ -275,9 +278,23 @@ impl YamlPane {
         }
     }
 
+    /// The user stays after all, so the next try to leave warns again.
+    pub fn stay(&mut self) {
+        if let Some(draft) = self.shown().and_then(|shown| shown.draft.as_mut()) {
+            draft.leaving = None;
+        }
+    }
+
+    /// What choosing another context would lose, once that was tried.
+    pub fn switch_warning(&self) -> Option<String> {
+        let leaving = self.draft()?.leaving == Some(Leave::SwitchContext);
+        leaving.then(|| self.status()).flatten()
+    }
+
     /// Cmd is up, so its next press is a new one.
     pub fn cmd_up(&mut self) {
-        self.let_go(|how| how != Leave::Back);
+        // A context is chosen with Enter or a click, in the menu.
+        self.let_go(|how| !matches!(how, Leave::Back | Leave::SwitchContext));
         if let Some(draft) = self.shown().and_then(|shown| shown.draft.as_mut()) {
             draft.held = false;
         }
@@ -333,11 +350,12 @@ impl YamlPane {
         draft.review = match review {
             Ok(review) => Some(review),
             Err(error) => {
-                draft.problem = Some(match error {
+                let text = match error {
                     // Never a review that shows nothing: it is what gets approved.
                     None => "The difference could not be shown. Nothing was saved.".into(),
                     Some(error) => draft_error_text(&error),
-                });
+                };
+                draft.problem = Some((Level::Bad, text));
                 None
             }
         };
@@ -414,19 +432,20 @@ impl YamlPane {
                                     lost: Some(why),
                                 });
                             }
-                            Err(_) => draft.problem = Some(unknown(&why)),
+                            Err(_) => draft.problem = Some((Level::Warning, unknown(&why))),
                         }
                         return;
                     }
                     Some(_) => {
-                        draft.problem = Some(format!(
+                        let text = format!(
                             "{why}. The change was not there when the object was read again, but \
-                             may still arrive. Cmd-Enter reads it once more for a new review."
-                        ));
+                             may still arrive. Review reads it once more."
+                        );
+                        draft.problem = Some((Level::Warning, text));
                         return;
                     }
                     None => {
-                        draft.problem = Some(unknown(&why));
+                        draft.problem = Some((Level::Warning, unknown(&why)));
                         return;
                     }
                 }
@@ -439,7 +458,14 @@ impl YamlPane {
             ""
         };
         self.loaded(Ok(now), window, cx);
-        self.notice = Some(format!("{how} This is the object as stored.{pods}"));
+        // Anything but a plain success is worth a second look.
+        let level = if how == "Applied." {
+            Level::Good
+        } else {
+            Level::Warning
+        };
+        let text = format!("{how} This is the object as stored.{pods}");
+        self.notice = Some((level, text));
     }
 
     /// Goes on with the same draft on top of what the object is now.
@@ -503,13 +529,13 @@ impl YamlPane {
             Some(Ok(shown)) => shown,
         };
         let Some(draft) = &shown.draft else {
-            return self.notice.clone();
+            return self.notice.as_ref().map(|(_, text)| text.clone());
         };
         if let Some(how) = draft.leaving {
             let key = match how {
                 Leave::Back => "Esc or Discard",
                 Leave::Close => "Close",
-                Leave::SwitchContext => "Cmd-K",
+                Leave::SwitchContext => "Choosing the context",
                 Leave::Reconnect => "Cmd-R",
                 Leave::Quit => "Cmd-Q or close the window",
             };
@@ -524,15 +550,15 @@ impl YamlPane {
             ));
         }
         if let Some(problem) = &draft.problem {
-            return Some(problem.clone());
+            return Some(problem.1.clone());
         }
         Some(match &draft.review {
             None if shown.manifest.masked.is_some() => {
-                "Draft. Values in data must be base64. Cmd-Enter asks the server what it would \
+                "Draft. Values in data must be base64. Review asks the server what it would \
                  store; nothing is saved."
                     .into()
             }
-            None => "Draft. Cmd-Enter asks the server what it would store; nothing is saved. \
+            None => "Draft. Review asks the server what it would store; nothing is saved. \
                      Comments and formatting are not kept."
                 .into(),
             Some(Reviewing::Asking(_)) => "Asking the server\u{2026}".into(),
@@ -545,8 +571,8 @@ impl YamlPane {
                 .iter()
                 .cloned()
                 .chain([format!(
-                    "Dry run: this is what would change in {} {}. Nothing was saved. Cmd-Enter \
-                     applies it to {}.",
+                    "Dry run: this is what would change in {} {}. Nothing was saved. Apply \
+                     saves it to {}.",
                     self.object.resource.kind,
                     self.object.name,
                     self.target()
@@ -557,16 +583,80 @@ impl YamlPane {
                 lost: Some(why), ..
             }) => format!(
                 "{why}. It is unknown whether your change was saved: the object is now neither as \
-                 before nor as reviewed. This is how it differs from before. Press n to go on with \
-                 your draft. Esc returns to the draft."
+                 before nor as reviewed. This is how it differs from before. Go on with the \
+                 draft, or go back to it to change it."
             ),
             Some(Reviewing::Changed { .. }) => {
-                "Someone changed this object since you began. Nothing was saved. This is what they did. Press n to go \
-                 on with your draft: it is not merged, so check that the next review keeps their \
-                 change. Esc returns to the draft."
+                "Someone changed this object since you began. Nothing was saved. This is what they did. If you \
+                 go on with the draft, it is not merged: check that the next review keeps their \
+                 change."
                     .into()
             }
         })
+    }
+
+    /// How good or bad the news of [`Self::status`] is.
+    fn level(&self) -> Level {
+        let shown = match &self.result {
+            None => return Level::Neutral,
+            Some(Err(_)) => return Level::Bad,
+            Some(Ok(shown)) => shown,
+        };
+        let Some(draft) = &shown.draft else {
+            return self
+                .notice
+                .as_ref()
+                .map_or(Level::Neutral, |(level, _)| *level);
+        };
+        if draft.leaving.is_some() {
+            return Level::Warning;
+        }
+        if let Some((level, _)) = draft.problem {
+            return level;
+        }
+        match &draft.review {
+            Some(Reviewing::Changed { .. }) => Level::Warning,
+            Some(Reviewing::Done {
+                diff: Some(_),
+                notes,
+                ..
+            }) if notes.is_empty() => Level::Good,
+            Some(Reviewing::Done { notes, .. }) if !notes.is_empty() => Level::Warning,
+            _ => Level::Neutral,
+        }
+    }
+
+    /// The keys that do something now.
+    pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        const ENTER: &str = "\u{2318}\u{21b5}";
+        match self.stage() {
+            Stage::View => {
+                let shown = self.result.as_ref().and_then(|result| result.as_ref().ok());
+                let hidden =
+                    shown.and_then(|shown| shown.manifest.masked.as_ref().map(|_| !shown.revealed));
+                let mut keys = Vec::new();
+                if shown.is_some() && hidden != Some(true) {
+                    keys.push(("e", "Edit"));
+                }
+                match hidden {
+                    Some(true) => keys.push(("v", "Show values")),
+                    Some(false) => keys.push(("v", "Hide values")),
+                    None => {}
+                }
+                keys.extend([("r", "Read again"), ("esc", "Close")]);
+                keys
+            }
+            Stage::Edit => vec![(ENTER, "Review"), ("esc", "Discard")],
+            Stage::Review => {
+                let next = match self.draft().and_then(|draft| draft.review.as_ref()) {
+                    Some(Reviewing::Applying { .. }) => return Vec::new(),
+                    Some(Reviewing::Done { diff: Some(_), .. }) => Some((ENTER, "Apply")),
+                    Some(Reviewing::Changed { .. }) => Some(("n", "Go on with the draft")),
+                    _ => None,
+                };
+                next.into_iter().chain([("esc", "Back to draft")]).collect()
+            }
+        }
     }
 
     fn difference(&self) -> Option<&Difference> {
@@ -581,6 +671,7 @@ impl YamlPane {
         YamlSummary {
             header: self.header(),
             status: self.status(),
+            level: self.level(),
             text: self
                 .editor()
                 .map_or_else(String::new, |editor| editor.read(cx).value().to_string()),
@@ -590,34 +681,48 @@ impl YamlPane {
     }
 
     pub fn render(&self, cx: &mut Context<Shell>) -> Div {
-        let (muted, border, hover) = {
-            let theme = cx.theme();
-            (theme.muted_foreground, theme.border, theme.list_hover)
-        };
-        let close = outlined_button("yaml-close", "Close", border, hover).on_click(cx.listener(
-            |this, _, window, cx| {
-                this.yaml_close(&YamlClose, window, cx);
-                this.let_go(|how| how == Leave::Close); // a click holds nothing down
-            },
-        ));
-        let button = |id, label| outlined_button(id, label, border, hover);
+        let key = |stage: Stage, key| (self.stage() == stage).then_some(key);
+        let close = icon_button(
+            "yaml-close",
+            IconName::X,
+            "Close",
+            key(Stage::View, "esc"),
+            cx,
+        )
+        .on_click(cx.listener(once(|this, window, cx| {
+            this.yaml_close(&YamlClose, window, cx);
+            this.let_go(|how| how == Leave::Close); // a click holds nothing down
+        })));
         let stage = self.stage();
         let step = match (stage, self.draft().and_then(|draft| draft.review.as_ref())) {
             (Stage::View, _) => self.editor().map(|_| {
-                button("yaml-edit", "Edit").on_click(
-                    cx.listener(|this, _, window, cx| this.yaml_edit(&YamlEdit, window, cx)),
-                )
+                button("yaml-edit", IconName::Pencil, "Edit", Some("e"), cx).on_click(cx.listener(
+                    once(|this, window, cx| this.yaml_edit(&YamlEdit, window, cx)),
+                ))
             }),
-            (Stage::Edit, _) => Some(button("yaml-review", "Review").on_click(cx.listener(
-                |this, _, window, cx| {
+            (Stage::Edit, _) => Some(
+                button(
+                    "yaml-review",
+                    IconName::FileDiff,
+                    "Review",
+                    Some("\u{2318}\u{21b5}"),
+                    cx,
+                )
+                .on_click(cx.listener(once(|this, window, cx| {
                     this.cmd_up(cx); // a click is no held key
                     this.yaml_review(&YamlReview, window, cx);
                     this.cmd_up(cx); // and holds nothing down
-                },
-            ))),
+                }))),
+            ),
             (Stage::Review, Some(Reviewing::Changed { .. })) => Some(
-                button("yaml-continue", "Go on with the draft")
-                    .on_click(cx.listener(|this, _, window, cx| this.continue_draft(window, cx))),
+                button(
+                    "yaml-continue",
+                    IconName::Pencil,
+                    "Go on with the draft",
+                    Some("n"),
+                    cx,
+                )
+                .on_click(cx.listener(once(|this, window, cx| this.continue_draft(window, cx)))),
             ),
             (Stage::Review, _) => None,
         };
@@ -626,24 +731,31 @@ impl YamlPane {
         // At the far end, away from where a double click on Review lands.
         // The status names the target: a long one would squeeze the header here.
         let apply = matches!(review, Some(Reviewing::Done { diff: Some(_), .. })).then(|| {
-            outlined_button("yaml-apply", "Apply", border, hover).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.cmd_up(cx); // a click is no held key
-                    this.yaml_apply(&YamlApply, window, cx);
-                    this.cmd_up(cx);
-                },
-            ))
+            main_button(
+                "yaml-apply",
+                "Apply to",
+                self.context.clone(),
+                "\u{2318}\u{21b5}",
+                cx,
+            )
+            .on_click(cx.listener(once(|this, window, cx| {
+                this.cmd_up(cx); // a click is no held key
+                this.yaml_apply(&YamlApply, window, cx);
+                this.cmd_up(cx);
+            })))
         });
         let back = (stage != Stage::View && !applying).then(|| {
-            let label = if stage == Stage::Edit {
-                "Discard"
+            let (icon, label) = if stage == Stage::Edit {
+                (IconName::Undo2, "Discard")
             } else {
-                "Back"
+                (IconName::ArrowLeft, "Back to draft")
             };
-            button("yaml-back", label).on_click(cx.listener(|this, _, window, cx| {
-                this.yaml_back(&YamlBack, window, cx);
-                this.let_go(|how| how == Leave::Back);
-            }))
+            button("yaml-back", icon, label, Some("esc"), cx).on_click(cx.listener(once(
+                |this, window, cx| {
+                    this.yaml_back(&YamlBack, window, cx);
+                    this.let_go(|how| how == Leave::Back);
+                },
+            )))
         });
         let secret = match &self.result {
             Some(Ok(shown)) if shown.draft.is_none() => {
@@ -652,51 +764,60 @@ impl YamlPane {
             _ => None,
         };
         let reveal = secret.map(|revealed| {
-            let label = if revealed {
-                "Hide values"
+            let (icon, label) = if revealed {
+                (IconName::EyeOff, "Hide values")
             } else {
-                "Show values"
+                (IconName::Eye, "Show values")
             };
-            outlined_button("yaml-reveal", label, border, hover)
-                .on_click(cx.listener(|this, _, window, cx| this.reveal_yaml(window, cx)))
+            button("yaml-reveal", icon, label, Some("v"), cx)
+                .on_click(cx.listener(once(|this, window, cx| this.reveal_yaml(window, cx))))
         });
-        let note = |text: String| {
-            div()
-                .id("yaml-status")
-                .debug_selector(|| "yaml-status".into())
-                // However long, it must not push the difference off the window.
-                .flex_none()
-                .max_h(relative(0.3))
-                .overflow_y_scroll()
-                .px_3()
-                .py_1()
-                .text_color(muted)
-                .child(text)
-        };
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(
-                h_flex()
-                    .gap_2()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(close)
-                    .children(reveal)
-                    .children(back)
-                    .children(step)
-                    .child(
-                        target_text("yaml-target", rems(9.), self.header())
-                            .flex_1()
-                            .min_w_0(),
-                    )
+                view_head(cx)
+                    .child(subject(
+                        self.object.name.clone(),
+                        target_text("yaml-target", rems(9.), self.header()),
+                        cx,
+                    ))
                     .children(apply),
             )
-            .child(note(self.status().unwrap_or_else(|| {
-                "Read when opened. Not shown: status, and metadata the server sets.".into()
-            })))
+            // A row of its own: `Apply` must not come up where `Review` was
+            // clicked, or a double click would apply what nobody has read.
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(6.))
+                    // Keeps its place, or a double click on it would hit what took it.
+                    .children((stage == Stage::Review).then(|| {
+                        button("yaml-reviewed", IconName::FileDiff, "Review", None, cx)
+                            .opacity(0.4)
+                            .cursor_default()
+                    }))
+                    .children(step)
+                    .children(reveal)
+                    .children(back)
+                    .child(div().flex_1())
+                    .child(close),
+            )
+            .child(
+                note(
+                    "yaml-status",
+                    self.level(),
+                    self.status().unwrap_or_else(|| {
+                        "Read when opened. Not shown: status, and metadata the server sets.".into()
+                    }),
+                    cx,
+                )
+                // However long, it must not push the difference off the window.
+                .max_h(relative(0.2))
+                .overflow_y_scroll(),
+            )
             .child(div().flex_1().min_h_0().children(match stage {
                 Stage::Review => self.difference().map(|diff| {
                     Diff::new(&diff.state)
@@ -732,8 +853,8 @@ fn draft_error_text(error: &DraftError) -> String {
 
 fn unknown(why: &str) -> String {
     format!(
-        "{why}. It is unknown whether your change was saved. Cmd-Enter reads the object again: if it \
-         was, the review says that someone changed it."
+        "{why}. It is unknown whether your change was saved. Review reads the object again: if it \
+         was, it says that someone changed it."
     )
 }
 

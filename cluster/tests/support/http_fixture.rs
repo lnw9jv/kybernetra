@@ -1203,6 +1203,17 @@ async fn handle_request(
             ))
         }
 
+        // The Pods of every node, as a table.
+        (_, "/api/v1/pods") if !watch => {
+            state.lock().unwrap().record_route(&path);
+            let table = json!({
+                "apiVersion": "meta.k8s.io/v1", "kind": "Table", "metadata": {},
+                "columnDefinitions": [{"name": "Name"}, {"name": "Node"}],
+                "rows": [{"cells": ["checkout", "node-a-1"]}],
+            });
+            Ok(full_json(StatusCode::OK, &table))
+        }
+
         // A-only custom resource.
         (ContextKind::A, "/apis/slow.example/v1alpha1/namespaces/payments/slowwidgets") => {
             Ok(serve_collection(

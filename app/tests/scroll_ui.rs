@@ -41,7 +41,8 @@ fn many_kinds() -> Vec<Resource> {
     let mut catalog = vec![kind("apps", "Deployment", "deployments")];
     catalog.extend((0..79).map(|i| {
         kind(
-            &format!("w{i}.example"),
+            // Built in, so that the sidebar starts with all of them open.
+            "batch",
             &format!("Widget{i:02}"),
             &format!("widget{i:02}s"),
         )
@@ -357,6 +358,11 @@ async fn shrinking_the_window_keeps_the_highlighted_suggestion_in_view(cx: &mut 
     assert!(
         inside(&mut cx, "suggestion-70", "suggestions"),
         "Enter would open a suggestion the user cannot see"
+    );
+    let picker = cx.debug_bounds("picker").unwrap();
+    assert!(
+        picker.top() >= px(0.) && picker.bottom() <= px(300.),
+        "{picker:?}"
     );
 }
 

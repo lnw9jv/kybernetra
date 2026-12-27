@@ -8,6 +8,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use kybernetra::catalog::Resource;
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
+use kybernetra::health::Level;
 use kybernetra::logs::{LogEnd, LogEvent, LogRequest};
 use kybernetra::session::{Failure, Row, WatchUpdate};
 use kybernetra::topology::{ContainerKind, ObjectRef};
@@ -31,6 +32,7 @@ fn row(name: &str) -> Row {
         name: name.into(),
         namespace: Some("ns".into()),
         uid: format!("uid-{name}"),
+        ..Default::default()
     }
 }
 
@@ -327,14 +329,14 @@ fn demo_staging_deployments_match_the_m1_rows() {
         panic!("expected a snapshot");
     };
     let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["checkout", "ledger"]);
+    assert_eq!(names[..2], ["checkout", "ledger"]);
     assert!(
         rows.iter()
             .all(|r| r.namespace.as_deref() == Some("payments"))
     );
     let mut uids: Vec<_> = rows.iter().map(|r| &r.uid).collect();
     uids.dedup();
-    assert_eq!(uids.len(), 2);
+    assert_eq!(uids.len(), rows.len());
 }
 
 #[test]
@@ -619,4 +621,53 @@ fn typed_text_is_kept_only_when_a_test_asks() {
         assert!(printed(&mut events).0.contains("hunter2"), "it was read");
         assert_eq!(cluster.exec_input(index), recorded.then(|| vec![input]));
     }
+}
+
+/// The demo is where the look of every state can be checked without a cluster.
+#[test]
+fn the_demo_shows_every_level() {
+    let (_, backend) = demo_backend(0);
+    let catalog = block_on(backend.discover()).unwrap().resources;
+    let rows = |plural: &str| -> Vec<Row> {
+        let resource = catalog.iter().find(|r| r.plural == plural).unwrap();
+        match block_on(backend.watch(resource, Some("payments")).next()) {
+            Some(WatchUpdate::Snapshot(rows)) => rows,
+            other => panic!("{plural}: {other:?}"),
+        }
+    };
+    let deployments: Vec<_> = rows("deployments")
+        .into_iter()
+        .map(|row| {
+            let health = row.health.unwrap();
+            assert!(row.created.is_some());
+            (
+                row.name,
+                health.ready,
+                health.desired,
+                health.status,
+                health.level,
+            )
+        })
+        .collect();
+    let expected = [
+        ("checkout", 1, 1, "Available", Level::Good),
+        ("ledger", 1, 1, "Available", Level::Good),
+        ("notifier", 0, 1, "Unavailable", Level::Bad),
+        ("reconciler", 0, 0, "Scaled to 0", Level::Neutral),
+        ("refunds", 1, 2, "Degraded", Level::Warning),
+    ]
+    .map(|(name, ready, desired, status, level)| {
+        (name.to_string(), ready, desired, status.to_string(), level)
+    });
+    assert_eq!(deployments, expected);
+
+    let mut waiting = 0;
+    for row in rows("pods") {
+        let containers = block_on(backend.containers(pod_ref(&backend, &row.name))).unwrap();
+        if let Some(reason) = containers.into_iter().find_map(|c| c.waiting) {
+            assert_eq!(row.health.unwrap().status, reason);
+            waiting += 1;
+        }
+    }
+    assert_eq!(waiting, 2);
 }

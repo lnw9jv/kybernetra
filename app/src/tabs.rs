@@ -1,14 +1,17 @@
 //! The row of tabs: the app itself, called Resources, and the open terminals.
 
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     App, Context, Div, Entity, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, div, prelude::FluentBuilder as _,
+    px,
 };
 
+use crate::chrome::fill;
 use crate::shell::Shell;
 use crate::terminal::TerminalView;
+use crate::ui::SMALL;
 
 /// As many as Cmd-2 to Cmd-9 reach.
 pub const MAX_TERMINALS: usize = 8;
@@ -25,6 +28,10 @@ pub(crate) struct Tabs {
 impl Tabs {
     pub fn shown(&self) -> Option<&Entity<TerminalView>> {
         self.terminals.get(self.shown?).map(|(view, _)| view)
+    }
+
+    pub fn count(&self) -> usize {
+        self.terminals.len()
     }
 
     pub fn is_full(&self) -> bool {
@@ -83,13 +90,9 @@ impl Tabs {
         if self.terminals.is_empty() {
             return None;
         }
-        let theme = cx.theme();
-        let (active, hover, muted, border) = (
-            theme.list_active,
-            theme.list_hover,
-            theme.muted_foreground,
-            theme.border,
-        );
+        // They sit on the glass.
+        let active = fill(cx);
+        let hover = active.opacity(0.5);
         let shown = self.shown.map_or(0, |ix| ix + 1);
         // They share the width, so that every tab is on screen.
         let tab = |ix: usize, cx: &mut Context<Shell>| {
@@ -100,9 +103,8 @@ impl Tabs {
                 .min_w_0()
                 .gap_1()
                 .px_2()
-                .py_1()
-                .border_r_1()
-                .border_color(border)
+                .py(px(3.))
+                .rounded(px(7.))
                 .map(|tab| {
                     if ix == shown {
                         tab.bg(active)
@@ -115,8 +117,9 @@ impl Tabs {
         let mut row = h_flex()
             .flex_none()
             .items_stretch()
-            .border_b_1()
-            .border_color(border)
+            .gap(px(3.))
+            .px(px(6.))
+            .pb(px(5.))
             .child(tab(0, cx).child(div().truncate().child("1 Resources")));
         for (ix, (view, _)) in (1..).zip(&self.terminals) {
             let view = view.read(cx);
@@ -142,7 +145,7 @@ impl Tabs {
                             .flex_1()
                             .min_w_0()
                             .child(div().truncate().child(format!("{} {name}", ix + 1)))
-                            .child(div().truncate().text_sm().text_color(muted).child(place)),
+                            .child(div().truncate().text_size(SMALL).child(place)),
                     )
                     .child(close),
             );

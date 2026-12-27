@@ -1,6 +1,7 @@
 mod common;
 
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use kybernetra::health::Level;
 use kybernetra::logs::{LogEnd, MAX_LINES};
 use kybernetra::session::{DetailState, Failure};
 use kybernetra::topology::Kind;
@@ -147,8 +148,8 @@ async fn escape_closes_the_stream_and_returns_to_the_panel(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-async fn cmd_k_and_cmd_r_close_the_stream(cx: &mut TestAppContext) {
-    for (chord, left) in [("cmd-k", 0), ("cmd-r", 1)] {
+async fn another_context_and_cmd_r_close_the_stream(cx: &mut TestAppContext) {
+    for (chord, left) in [("cmd-k down enter", 0), ("cmd-r", 1)] {
         let (shell, mut cx, cluster) = pod_panel(cx, 1).await;
         keys(&mut cx, "l enter");
         keys(&mut cx, chord);
@@ -189,7 +190,7 @@ async fn an_ended_stream_says_why_and_r_opens_again(cx: &mut TestAppContext) {
     assert_eq!(
         status(&shell, &cx).as_deref(),
         Some(
-            "The container restarted. Press p for the previous run, or r to open the current one."
+            "The container restarted. Previous run shows what came before; press r to open the current one."
         )
     );
     assert!(!summary(&shell, &cx).lines.is_empty(), "the text is kept");
@@ -600,7 +601,9 @@ async fn p_on_a_pod_that_was_replaced_says_so(cx: &mut TestAppContext) {
 async fn a_held_view_says_so(cx: &mut TestAppContext) {
     let (shell, mut cx, _) = long_log(cx, 100).await;
     let held = |shell: &Entity<Shell>, cx: &VisualTestContext| {
-        summary(shell, cx).header.ends_with("(held: End to follow)")
+        summary(shell, cx)
+            .header
+            .ends_with("(held: Follow shows the newest)")
     };
     assert!(!held(&shell, &cx));
     keys(&mut cx, "up");
@@ -806,4 +809,21 @@ async fn closing_the_log_view_cancels_the_read_of_its_containers(cx: &mut TestAp
     assert_eq!(cluster.active_requests(), idle + 1, "still being read");
     keys(&mut cx, "escape");
     assert_eq!(cluster.active_requests(), idle);
+}
+
+#[gpui_kit::test]
+async fn the_end_of_a_log_has_its_level(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = pod_panel(cx, 2).await;
+    for (end, level) in [
+        (LogEnd::Finished, Level::Neutral),
+        (LogEnd::Restarted, Level::Warning),
+        (LogEnd::Failed(Failure::Forbidden("no".into())), Level::Bad),
+    ] {
+        keys(&mut cx, "l");
+        assert_eq!(summary(&shell, &cx).level, Level::Neutral, "reading");
+        cluster.end_log(LEDGER, "app", end);
+        cx.run_until_parked();
+        assert_eq!(summary(&shell, &cx).level, level);
+        keys(&mut cx, "escape");
+    }
 }

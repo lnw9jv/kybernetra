@@ -19,6 +19,7 @@ fn row(name: &str) -> Row {
         name: name.into(),
         namespace: Some("ns".into()),
         uid: format!("uid-{name}"),
+        ..Default::default()
     }
 }
 
@@ -79,6 +80,7 @@ fn delayed_a1_catalog_after_a2_is_ready_is_ignored() {
         name: "new".into(),
         namespace: Some("payments".into()),
         uid: "uid-new".into(),
+        ..Default::default()
     };
     assert!(session.apply_list(a2_list, WatchUpdate::Snapshot(vec![a2_row.clone()])));
 
@@ -124,16 +126,19 @@ fn delayed_a1_rows_after_a2_is_ready_are_ignored() {
         name: "new".into(),
         namespace: Some("payments".into()),
         uid: "uid-new".into(),
+        ..Default::default()
     };
     let old_row = Row {
         name: "old".into(),
         namespace: Some("payments".into()),
         uid: "uid-old".into(),
+        ..Default::default()
     };
     let next_row = Row {
         name: "next".into(),
         namespace: Some("payments".into()),
         uid: "uid-next".into(),
+        ..Default::default()
     };
 
     assert!(session.apply_list(a2_list, WatchUpdate::Snapshot(vec![new_row.clone()])));
@@ -371,37 +376,27 @@ fn retry_after_a_list_failure_reloads_the_catalog() {
 }
 
 #[test]
-fn leave_rejects_outstanding_tickets() {
-    let mut session = Session::default();
-    let t = session.choose_context("a", "ns");
-    session.leave();
+fn choosing_a_context_rejects_outstanding_tickets() {
+    let (mut session, list) = loaded(&[common::deployments()]);
+    let first = session.choose_context("b", "ns");
+    session.choose_context("c", "ns");
 
+    assert!(!session.apply_list(list, WatchUpdate::Snapshot(vec![row("x")])));
     assert!(
         session
-            .apply_catalog(t, catalog(&[common::deployments()]))
+            .apply_catalog(first, catalog(&[common::deployments()]))
             .is_none()
     );
-    assert!(session.target().is_none());
-    assert!(matches!(session.catalog(), CatalogState::Idle));
+    assert_eq!(session.list(), &ListState::Idle);
     assert!(session.navigation().is_none());
 }
 
 #[test]
-fn leave_rejects_outstanding_list_tickets() {
-    let (mut session, t) = loaded(&[common::deployments()]);
-    session.leave();
-
-    assert!(!session.apply_list(t, WatchUpdate::Snapshot(vec![row("x")])));
-    assert_eq!(session.list(), &ListState::Idle);
-}
-
-#[test]
-fn leave_keeps_the_remembered_kind() {
+fn another_context_keeps_the_remembered_kind() {
     let pods = kind("", "pods", true);
     let both = [pods.clone(), common::deployments()];
     let (mut session, _) = loaded(&both);
     session.select(pods.clone());
-    session.leave();
 
     let t = session.choose_context("b", "ns");
     session.apply_catalog(t, catalog(&both));
@@ -556,6 +551,7 @@ mod detail {
                 name: (*n).into(),
                 namespace: Some("ns".into()),
                 uid: format!("uid-{n}"),
+                ..Default::default()
             })
             .collect()
     }
@@ -954,6 +950,23 @@ mod detail {
     }
 
     #[test]
+    fn closing_ends_the_trail_and_refuses_late_results() {
+        let mut o = open();
+        let first = shown(&mut o);
+        let link = rs("checkout-7d9f");
+        let opened = o.session.follow_link(o.origin, first, link.clone());
+        let opened = opened.expect("a link of the snapshot");
+        assert_eq!(o.session.close_detail(o.origin), Some(link.clone()));
+        assert!(o.session.detail().is_none() && o.session.history().is_empty());
+        assert!(
+            !o.session
+                .apply_topology(opened.detail, Ok(snapshot_of(link, &["c"])))
+        );
+        assert!(o.session.detail().is_none());
+        assert_eq!(o.session.close_detail(o.origin), None, "nothing to close");
+    }
+
+    #[test]
     fn a_snapshot_that_still_has_the_object_leaves_a_loading_read_alone() {
         let mut o = open();
         let ticket = o.session.open_object(o.origin, checkout()).expect("open");
@@ -1037,10 +1050,9 @@ mod detail {
         );
         assert!(o.session.detail().is_some(), "a no-op keeps the panel");
 
-        for step in ["leave", "retry", "choose"] {
+        for step in ["retry", "choose"] {
             let mut o = fresh();
             match step {
-                "leave" => o.session.leave(),
                 "retry" => {
                     o.session.retry();
                 }
@@ -1080,8 +1092,6 @@ fn skipped_groups_belong_to_the_catalog_that_reported_them() {
 
     session.retry();
     assert!(session.skipped().is_empty(), "a reload starts clean");
-    session.leave();
-    assert!(session.skipped().is_empty());
 }
 
 #[test]

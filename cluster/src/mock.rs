@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::{mpsc, oneshot};
 use futures::future::{self, BoxFuture};
@@ -12,7 +12,9 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
+use kybernetra::columns::{Column, Extra};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
+use kybernetra::health::{Health, Level};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
@@ -858,20 +860,120 @@ fn container(name: &str, kind: ContainerKind, restarts: u32) -> Container {
     }
 }
 
+/// A Deployment of the demo with what belongs to it.
+struct Workload {
+    app: &'static str,
+    /// Of its ReplicaSet.
+    hash: &'static str,
+    age: Duration,
+    desired: u32,
+    pods: &'static [DemoPod],
+}
+
+struct DemoPod {
+    suffix: &'static str,
+    /// Why its container is not running, and how often that was restarted.
+    waiting: Option<(&'static str, u32)>,
+}
+
+impl Workload {
+    fn pod_name(&self, pod: &DemoPod) -> String {
+        format!("{}-{}-{}", self.app, self.hash, pod.suffix)
+    }
+
+    /// The columns its `kind` adds, in the row at `ix`.
+    fn extra(&self, kind: Kind, name: &str, ix: usize) -> Extra {
+        let ready = self.pods.iter().filter(|pod| pod.waiting.is_none()).count();
+        let pod = self.pods.iter().find(|pod| self.pod_name(pod) == name);
+        let restarts = pod.and_then(|pod| pod.waiting).map_or(0, |(_, n)| n);
+        // As its containers and its previous log say.
+        let restarts = if self.app == "checkout" { 2 } else { restarts };
+        match kind {
+            Kind::Deployment => extra(&[
+                ("Up-to-date", &self.desired.to_string()),
+                ("Available", &ready.to_string()),
+            ]),
+            Kind::Pod => extra(&[
+                ("Restarts", &restarts.to_string()),
+                ("Node", "node-b"),
+                ("IP", &format!("10.1.2.{}", ix + 11)),
+            ]),
+            Kind::Service => extra(&[
+                ("Type", "ClusterIP"),
+                ("Cluster-IP", &format!("10.96.0.{}", ix + 20)),
+                ("External-IP", ""),
+                ("Port(s)", "8080/TCP"),
+            ]),
+            Kind::ConfigMap => extra(&[("Data", "3")]),
+            Kind::ReplicaSet => Extra::default(),
+        }
+    }
+
+    /// The state of its `kind` called `name`, as the kube backend words it.
+    fn health(&self, kind: Kind, name: &str) -> Option<Health> {
+        let ready = self.pods.iter().filter(|pod| pod.waiting.is_none()).count() as u32;
+        let (ready, desired, status, level) = match kind {
+            Kind::Deployment | Kind::ReplicaSet => {
+                let (status, level) = match ready {
+                    _ if self.desired == 0 => ("Scaled to 0", Level::Neutral),
+                    0 => ("Unavailable", Level::Bad),
+                    ready if ready < self.desired => ("Degraded", Level::Warning),
+                    _ if kind == Kind::Deployment => ("Available", Level::Good),
+                    _ => ("Ready", Level::Good),
+                };
+                (ready, self.desired, status, level)
+            }
+            Kind::Pod => {
+                let pod = self.pods.iter().find(|pod| self.pod_name(pod) == name)?;
+                match pod.waiting {
+                    Some((reason, _)) => (0, 1, reason, Level::Bad),
+                    None => (1, 1, "Running", Level::Good),
+                }
+            }
+            _ => return None,
+        };
+        Some(Health {
+            ready,
+            desired,
+            status: status.into(),
+            level,
+        })
+    }
+}
+
+/// Cells by the titles of their columns; what counts something is a number.
+fn extra(cells: &[(&str, &str)]) -> Extra {
+    let counts = ["Restarts", "Pods", "Up-to-date", "Available", "Data"];
+    Extra {
+        columns: cells
+            .iter()
+            .map(|(title, _)| Column::new(title, counts.contains(title)))
+            .collect(),
+        cells: cells.iter().map(|(_, cell)| (*cell).into()).collect(),
+    }
+}
+
 /// Synthetic logs: `checkout` has crashed twice and has an init container, so
 /// the demo can show the chooser and a previous run.
-fn demo_logs(cluster: &MockCluster, workloads: &[(&str, &str, &str)]) {
-    for (app, hash, suffix) in workloads {
-        let pod = format!("{app}-{hash}-{suffix}");
-        cluster.push_log(
-            &pod,
-            "app",
-            &[
-                &format!("INFO  {app} starting (synthetic log)"),
-                "INFO  listening on :8080",
-            ],
-        );
-        if *app == "checkout" {
+fn demo_logs(cluster: &MockCluster, workloads: &[Workload]) {
+    let pods = workloads.iter().flat_map(|work| {
+        work.pods
+            .iter()
+            .map(move |pod| (work.app, work.pod_name(pod), pod))
+    });
+    for (app, pod, DemoPod { waiting, .. }) in pods {
+        let starting = format!("INFO  {app} starting (synthetic log)");
+        if let Some((reason, restarts)) = waiting {
+            let mut waits = container("app", ContainerKind::Regular, *restarts);
+            waits.waiting = Some((*reason).into());
+            cluster.set_containers(&pod, vec![waits]);
+            if *restarts > 0 {
+                cluster.push_log(&pod, "app", &[&starting, "panic: cannot reach ledger"]);
+            }
+            continue;
+        }
+        cluster.push_log(&pod, "app", &[&starting, "INFO  listening on :8080"]);
+        if app == "checkout" {
             cluster.set_containers(
                 &pod,
                 vec![
@@ -921,6 +1023,7 @@ fn rows(resource: &Resource, namespace: &str, names: &[&str]) -> Vec<Row> {
             name: (*name).into(),
             namespace: resource.namespaced.then(|| namespace.into()),
             uid: uid(resource, name),
+            ..Default::default()
         })
         .collect()
 }
@@ -934,6 +1037,54 @@ fn demo_context(name: &str) -> ContextEntry {
         current: false,
     }
 }
+
+const HOUR: u64 = 3_600;
+
+const fn workload(
+    app: &'static str,
+    hash: &'static str,
+    age: u64,
+    desired: u32,
+    pods: &'static [DemoPod],
+) -> Workload {
+    Workload {
+        app,
+        hash,
+        age: Duration::from_secs(age),
+        desired,
+        pods,
+    }
+}
+
+const fn pod(suffix: &'static str, waiting: Option<(&'static str, u32)>) -> DemoPod {
+    DemoPod { suffix, waiting }
+}
+
+/// At least one of each level, so that the demo shows what each looks like.
+const STAGING: [Workload; 5] = [
+    workload("checkout", "7d9f", 12 * 24 * HOUR, 1, &[pod("abcde", None)]),
+    workload("ledger", "5c4b", 40 * 24 * HOUR, 1, &[pod("fghij", None)]),
+    workload(
+        "notifier",
+        "58cc",
+        3 * HOUR,
+        1,
+        &[pod("m4wlt", Some(("ImagePullBackOff", 0)))],
+    ),
+    workload("reconciler", "7b5d", 8 * 24 * HOUR, 0, &[]),
+    workload(
+        "refunds",
+        "9c6f",
+        5 * 60,
+        2,
+        &[
+            pod("h2kqp", None),
+            pod("x8vzt", Some(("CrashLoopBackOff", 14))),
+        ],
+    ),
+];
+
+const SLOW: Workload = workload("slow-checkout", "6b8d", HOUR, 1, &[pod("xk2lm", None)]);
 
 /// The offline demo: `staging`, and `mock-slow`, whose discovery takes 3 s and
 /// which has one kind `staging` lacks, so a leaked suggestion is visible.
@@ -952,15 +1103,23 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
 
     // Rows of the five topology kinds come from `demo_facts`, so the table
     // and the topology fixtures cannot name different objects.
-    let seed = |cluster: &MockCluster, catalog: &[Resource], workloads: &[(&str, &str, &str)]| {
+    let seed = |cluster: &MockCluster, catalog: &[Resource], workloads: &[Workload]| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         for (kind, facts) in demo_facts(catalog, workloads) {
             let resource = kind.find(catalog).expect("demo kind");
             let names: Vec<&str> = facts.iter().map(|f| f.object.name.as_str()).collect();
-            cluster.set_rows(
-                &resource.group,
-                &resource.plural,
-                rows(resource, "payments", &names),
-            );
+            let mut rows = rows(resource, "payments", &names);
+            for (ix, (row, fact)) in rows.iter_mut().zip(&facts).enumerate() {
+                let of = |work: &&Workload| fact.labels.get("app").is_some_and(|a| a == work.app);
+                if let Some(work) = workloads.iter().find(of) {
+                    row.created = i64::try_from(now.saturating_sub(work.age).as_secs()).ok();
+                    row.health = work.health(kind, &row.name);
+                    row.extra = work.extra(kind, &row.name, ix);
+                }
+            }
+            cluster.set_rows(&resource.group, &resource.plural, rows);
             cluster.set_facts(kind, facts);
         }
     };
@@ -973,15 +1132,52 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
             cluster.set_rows(group, plural, rows(resource, "payments", names));
         }
     };
-    let other_rows: [(&str, &str, &[&str]); 3] = [
-        ("", "nodes", &["node-a", "node-b"]),
+    let demo_nodes = |cluster: &MockCluster, catalog: &[Resource]| {
+        let nodes = catalog
+            .iter()
+            .find(|r| r.kind == "Node")
+            .expect("demo kind");
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_secs(90 * 24 * HOUR))
+            .as_secs();
+        let state = [
+            ("control-plane", "Ready", Level::Good, 9),
+            ("worker", "Ready", Level::Good, 41),
+            ("worker", "Ready, cordoned", Level::Neutral, 0),
+            ("worker", "DiskPressure", Level::Warning, 110),
+            ("worker", "NotReady", Level::Bad, 17),
+        ];
+        let names = ["node-a", "node-b", "node-c", "node-d", "node-e"];
+        let mut rows = rows(nodes, "", &names);
+        for (ix, (row, (role, status, level, pods))) in rows.iter_mut().zip(state).enumerate() {
+            row.created = i64::try_from(created).ok();
+            row.health = Some(Health {
+                ready: u32::from(!level.needs_attention()),
+                desired: 1,
+                status: status.into(),
+                level,
+            });
+            let (ip, pods) = (format!("10.0.0.{}", ix + 4), format!("{pods}/110"));
+            row.extra = extra(&[
+                ("IP", &ip),
+                ("Pods", &pods),
+                ("Version", "v1.34.1"),
+                ("Roles", role),
+            ]);
+        }
+        cluster.set_rows("", "nodes", rows);
+    };
+    let other_rows: [(&str, &str, &[&str]); 2] = [
         ("a.example", "widgets", &["widget-alpha"]),
         ("b.example", "widgets", &["widget-beta"]),
     ];
 
     let staging = MockCluster::new(staging_catalog.clone());
     fill(&staging, &staging_catalog, &other_rows);
-    let workloads = [("checkout", "7d9f", "abcde"), ("ledger", "5c4b", "fghij")];
+    demo_nodes(&staging, &staging_catalog);
+    let workloads = STAGING;
     seed(&staging, &staging_catalog, &workloads);
     demo_logs(&staging, &workloads);
     // What the log of checkout's previous run complains about.
@@ -1002,7 +1198,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     slow.delay(Duration::from_secs(3));
     // Every row in the table opens, and `slow-checkout` leads on to its own
     // ReplicaSet, Pod, ConfigMap and Service.
-    let workloads = [("slow-checkout", "6b8d", "xk2lm")];
+    let workloads = [SLOW];
     seed(&slow, &slow_catalog, &workloads);
     demo_logs(&slow, &workloads);
     fill(
@@ -1011,10 +1207,11 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
         &[
             other_rows[0],
             other_rows[1],
-            other_rows[2],
             ("slow.example", "slowwidgets", &["slow-widget"]),
         ],
     );
+
+    demo_nodes(&slow, &slow_catalog);
 
     let contexts = vec![demo_context("staging"), demo_context("mock-slow")];
     let mut connector = MockConnector::new();
@@ -1023,10 +1220,10 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     (contexts, connector)
 }
 
-/// Objects behind the `checkout` and `ledger` workloads in `payments`.
-/// `workloads` are `(app, ReplicaSet hash, Pod suffix)`: each gets a
-/// Deployment, ReplicaSet, Pod, ConfigMap and Service, and the table rows come from them.
-fn demo_facts(catalog: &[Resource], workloads: &[(&str, &str, &str)]) -> Vec<(Kind, Vec<Facts>)> {
+/// The objects of `workloads`, in `payments`.
+/// Each of `workloads` gets a Deployment, ReplicaSet, ConfigMap and Service and
+/// its Pods, and the table rows come from them.
+fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Facts>)> {
     let object = |kind: Kind, name: &str| ObjectRef {
         resource: kind.find(catalog).expect("demo kind").clone(),
         namespace: "payments".into(),
@@ -1071,38 +1268,36 @@ fn demo_facts(catalog: &[Resource], workloads: &[(&str, &str, &str)]) -> Vec<(Ki
         service_selector: Some(BTreeMap::from([("app".to_string(), name.to_string())])),
         ..plain(Kind::Service, name, name)
     };
-    let each = |make: &dyn Fn(&str, &str, &str) -> Facts| {
-        workloads
-            .iter()
-            .map(|(app, hash, suffix)| make(app, hash, suffix))
-            .collect::<Vec<_>>()
+    let each = |make: &dyn Fn(&str, &str) -> Facts| {
+        let facts = workloads.iter().map(|work| make(work.app, work.hash));
+        facts.collect::<Vec<_>>()
     };
+    let pods = workloads.iter().flat_map(|work| {
+        let set = format!("{}-{}", work.app, work.hash);
+        work.pods
+            .iter()
+            .map(move |p| (work.pod_name(p), work.app, set.clone()))
+    });
     vec![
         (
             Kind::Deployment,
-            each(&|app, _, _| plain(Kind::Deployment, app, app)),
+            each(&|app, _| plain(Kind::Deployment, app, app)),
         ),
         (
             Kind::ReplicaSet,
-            each(&|app, hash, _| {
+            each(&|app, hash| {
                 let name = format!("{app}-{hash}");
                 owned(Kind::ReplicaSet, &name, app, (Kind::Deployment, app))
             }),
         ),
         (
             Kind::Pod,
-            each(&|app, hash, suffix| {
-                pod(
-                    &format!("{app}-{hash}-{suffix}"),
-                    app,
-                    &format!("{app}-{hash}"),
-                )
-            }),
+            pods.map(|(name, app, set)| pod(&name, app, &set)).collect(),
         ),
         (
             Kind::ConfigMap,
-            each(&|app, _, _| plain(Kind::ConfigMap, &format!("{app}-config"), app)),
+            each(&|app, _| plain(Kind::ConfigMap, &format!("{app}-config"), app)),
         ),
-        (Kind::Service, each(&|app, _, _| service(app))),
+        (Kind::Service, each(&|app, _| service(app))),
     ]
 }
