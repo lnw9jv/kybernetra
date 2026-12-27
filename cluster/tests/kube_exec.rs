@@ -180,7 +180,10 @@ async fn play(
         let frame = match message? {
             Message::Binary(frame) => frame,
             other => {
-                seen.lock().unwrap().pings += usize::from(other.is_ping());
+                if other.is_ping() {
+                    socket.flush().await?;
+                    seen.lock().unwrap().pings += 1;
+                }
                 continue;
             }
         };
@@ -473,12 +476,21 @@ async fn a_quiet_terminal_stays_open() {
     let server = serve(vec![running("u1")], Answer::Echo).await;
     let (keys, mut events) = open(&server);
     assert_eq!(next(&mut events).await, Some(ExecEvent::Opened));
-    // From here the clock runs only while nothing else does.
+    // Virtual time can outrun loopback I/O. Wait for a flushed pong each step.
     tokio::time::pause();
-    let quiet = tokio::time::timeout(Duration::from_secs(600), events.next()).await;
-    assert!(quiet.is_err(), "{quiet:?}");
-    let pings = server.seen.lock().unwrap().pings;
-    assert!(pings >= 600 / 10, "{pings} in ten minutes");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    for _ in 0..60 {
+        let before = server.seen.lock().unwrap().pings;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        while server.seen.lock().unwrap().pings == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no ping after {before}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(futures::poll!(events.next()).is_pending());
     drop(keys);
 }
 
