@@ -178,16 +178,12 @@ fn classify_watch_uses_the_same_allow_list() {
 
 #[test]
 fn a_410_is_a_silent_resync_not_a_disconnect() {
-    let mut rows = Rows::default();
     let gone = watcher::Error::WatchError(Status::failure("", "Expired").with_code(410).boxed());
-    assert_eq!(
-        update_for::<DynamicObject>(&mut rows, Err(gone), "list"),
-        None
-    );
+    assert_eq!(update_for(&gone, "list"), None);
 
     let reset = watcher::Error::WatchError(Status::failure("", "Oops").with_code(500).boxed());
     assert!(matches!(
-        update_for::<DynamicObject>(&mut rows, Err(reset), "list"),
+        update_for(&reset, "list"),
         Some(WatchUpdate::Failed(Failure::Disconnected(_)))
     ));
 }
@@ -1697,8 +1693,8 @@ async fn a_refused_watch_keeps_the_list_and_ends() {
 
 #[test]
 fn a_refused_list_is_still_forbidden() {
-    let refused = Err(watcher::Error::InitialListFailed(api(403, "Forbidden")));
-    let update = update_for::<DynamicObject>(&mut Rows::default(), refused, "list pods");
+    let refused = watcher::Error::InitialListFailed(api(403, "Forbidden"));
+    let update = update_for(&refused, "list pods");
     assert_eq!(
         update,
         Some(WatchUpdate::Failed(Failure::Forbidden(

@@ -4416,6 +4416,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "tower",
  "tower-test",
 ]
 

@@ -11,12 +11,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ::kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, PartialObjectMeta};
+use ::kube::client::Body;
 use ::kube::config::{ExecInteractiveMode, KubeConfigOptions, Kubeconfig};
 use ::kube::runtime::watcher::{self, ListSemantic, watcher};
 use ::kube::{Client, Config};
 use futures::future::{self, BoxFuture};
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt, Stream, StreamExt};
+use http::Request;
 use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
 use k8s_openapi::api::core::v1::{Node, Pod};
@@ -32,6 +34,7 @@ use kybernetra::topology::{Kind, ObjectRef, Snapshot, TopologyError};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::nodes::{count_pods, with_pod_counts};
 use super::status::RowSource;
@@ -40,6 +43,8 @@ use super::watch::{RESTART_DELAY, forward_latest, restarting};
 use super::{CONFIG_TEXT, classify, discover, is_auth_failure};
 use super::{KUBECONFIG_TEXT, contexts, load};
 
+/// The least time from the opening of a watch to the next.
+const WATCH_PAUSE: Duration = Duration::from_secs(1);
 const EXPIRED_TEXT: &str =
     "the credential plugin's client certificate has expired; reconnect with Cmd-R";
 
@@ -194,29 +199,33 @@ impl KubeBackend {
 }
 
 impl KubeBackend {
-    fn metadata_api(
-        &self,
-        resource: &Resource,
-        namespace: Option<&str>,
-    ) -> Api<PartialObjectMeta<DynamicObject>> {
-        let gvk = GroupVersionKind::gvk(&resource.group, &resource.version, &resource.kind);
-        let kind = ApiResource::from_gvk_with_plural(&gvk, &resource.plural);
+    /// The client for one watch, which opens it no more often than once in
+    /// [`WATCH_PAUSE`]. kube-runtime opens one that ended again at once, so a
+    /// proxy that ends each would be asked without pause.
+    fn paced(&self) -> Client {
         let client = self.client.clone();
-        match namespace {
-            Some(ns) if resource.namespaced => Api::namespaced_with(client, ns, &kind),
-            _ => Api::all_with(client, &kind),
-        }
-    }
-
-    fn typed_api<K>(&self, namespace: Option<&str>) -> Api<K>
-    where
-        K: ::kube::Resource<DynamicType = (), Scope = NamespaceResourceScope>,
-    {
-        let client = self.client.clone();
-        match namespace {
-            Some(ns) => Api::namespaced(client, ns),
-            None => Api::all(client),
-        }
+        let namespace = client.default_namespace().to_string();
+        let mut next = Instant::now();
+        let paced = tower::service_fn(move |request: Request<Body>| {
+            let query = request.uri().query().unwrap_or_default();
+            let at = query
+                .split('&')
+                .any(|param| param == "watch=true")
+                .then(|| {
+                    let at = next.max(Instant::now());
+                    next = at + WATCH_PAUSE;
+                    at
+                });
+            let client = client.clone();
+            async move {
+                if let Some(at) = at {
+                    tokio::time::sleep_until(at).await;
+                }
+                client.send(request).await
+            }
+        });
+        let _runtime = self.runtime.enter(); // `Client::new` starts a task
+        Client::new(paced, namespace)
     }
 
     fn watch_rows<K>(&self, api: Api<K>, action: String) -> BoxStream<'static, WatchUpdate>
@@ -288,22 +297,23 @@ impl Backend for KubeBackend {
         };
         // Everything else is watched as the server prints it: a table of Secrets
         // must not download their contents.
+        let client = self.paced();
         match resource.kind.as_str() {
             _ if !has_health(resource) => {
-                let (client, api) = (self.client.clone(), self.metadata_api(resource, namespace));
+                let api = metadata_api(client.clone(), resource, namespace);
                 let make = move || watch_table(client.clone(), api.clone());
                 self.forward(restarting(make, action, RESTART_DELAY))
             }
-            "Deployment" => self.watch_rows(self.typed_api::<Deployment>(namespace), action),
+            "Deployment" => self.watch_rows(typed_api::<Deployment>(client, namespace), action),
             "Node" => {
-                let rows = rows_of(Api::<Node>::all(self.client.clone()), action);
+                let rows = rows_of(Api::<Node>::all(client), action);
                 let client = self.client.clone();
                 self.forward(with_pod_counts(rows.boxed(), move || {
                     count_pods(client.clone())
                 }))
             }
-            "ReplicaSet" => self.watch_rows(self.typed_api::<ReplicaSet>(namespace), action),
-            _ => self.watch_rows(self.typed_api::<Pod>(namespace), action),
+            "ReplicaSet" => self.watch_rows(typed_api::<ReplicaSet>(client, namespace), action),
+            _ => self.watch_rows(typed_api::<Pod>(client, namespace), action),
         }
     }
 
@@ -446,6 +456,29 @@ impl Backend for KubeBackend {
 
     fn active_requests(&self) -> usize {
         self.active.load(Ordering::SeqCst)
+    }
+}
+
+fn metadata_api(
+    client: Client,
+    resource: &Resource,
+    namespace: Option<&str>,
+) -> Api<PartialObjectMeta<DynamicObject>> {
+    let gvk = GroupVersionKind::gvk(&resource.group, &resource.version, &resource.kind);
+    let kind = ApiResource::from_gvk_with_plural(&gvk, &resource.plural);
+    match namespace {
+        Some(ns) if resource.namespaced => Api::namespaced_with(client, ns, &kind),
+        _ => Api::all_with(client, &kind),
+    }
+}
+
+fn typed_api<K>(client: Client, namespace: Option<&str>) -> Api<K>
+where
+    K: ::kube::Resource<DynamicType = (), Scope = NamespaceResourceScope>,
+{
+    match namespace {
+        Some(ns) => Api::namespaced(client, ns),
+        None => Api::all(client),
     }
 }
 

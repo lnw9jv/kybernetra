@@ -30,9 +30,6 @@ pub(super) const AS_TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io"
 const REPRINT_EVERY: Duration = Duration::from_secs(60);
 /// The server ends a watch after 290 s; one silent for longer is dead.
 const IDLE_WATCH: Duration = Duration::from_secs(295);
-/// Before a watch that ended is opened again, or a server that ends each at once
-/// would be asked without pause.
-const REOPEN_DELAY: Duration = Duration::from_secs(1);
 /// Longer cells are a paragraph, not a cell.
 const LONGEST_CELL: usize = 256;
 
@@ -269,7 +266,6 @@ impl Watch {
                         }
                         // Goes on from where it ended.
                         Ok(None) | Err(_) => {
-                            tokio::time::sleep(REOPEN_DELAY).await;
                             self.step = Step::Listed(version);
                             continue;
                         }

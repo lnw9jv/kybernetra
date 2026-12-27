@@ -43,28 +43,33 @@ fn entry<K: RowSource>(object: &K) -> (String, Row) {
 impl Rows {
     /// Applies one event. Returns the new snapshot when the visible rows changed.
     pub fn fold<K: RowSource>(&mut self, event: Event<K>) -> Option<Vec<Row>> {
+        self.apply(event).then(|| self.snapshot())
+    }
+
+    /// Applies one event, and says whether the visible rows changed.
+    fn apply<K: RowSource>(&mut self, event: Event<K>) -> bool {
         match event {
             Event::Init => {
                 self.pending = Some(BTreeMap::new());
-                None
+                false
             }
             Event::InitApply(object) => {
                 let (key, row) = entry(&object);
                 self.pending.get_or_insert_default().insert(key, row);
-                None
+                false
             }
             Event::InitDone => {
                 if let Some(pending) = self.pending.take() {
                     self.live = pending;
                 }
-                Some(self.snapshot())
+                true
             }
             Event::Apply(object) => {
                 let (key, row) = entry(&object);
                 // Most updates change nothing a row shows.
                 let target = self.pending.as_ref().unwrap_or(&self.live);
                 if target.get(&key) == Some(&row) {
-                    return None;
+                    return false;
                 }
                 self.change(|rows| {
                     // An Apply may replace a UID or switch between a UID and the display key.
@@ -86,15 +91,15 @@ impl Rows {
     }
 
     /// Edits the list being built, or the live one.
-    fn change(&mut self, edit: impl FnOnce(&mut BTreeMap<String, Row>)) -> Option<Vec<Row>> {
+    fn change(&mut self, edit: impl FnOnce(&mut BTreeMap<String, Row>)) -> bool {
         match &mut self.pending {
             Some(pending) => {
                 edit(pending);
-                None
+                false
             }
             None => {
                 edit(&mut self.live);
-                Some(self.snapshot())
+                true
             }
         }
     }
@@ -181,24 +186,19 @@ fn unavailable() -> Failure {
     Failure::Unavailable("the server no longer serves this resource kind".into())
 }
 
-/// The update for one watcher item. A 410 is the server asking for a fresh
+/// The update for a watcher's error. A 410 is the server asking for a fresh
 /// list, which the watcher does by itself: it is not a disconnect to show.
-pub fn update_for<K: RowSource>(
-    rows: &mut Rows,
-    item: Result<Event<K>, Error>,
-    action: &str,
-) -> Option<WatchUpdate> {
-    match item {
-        Ok(event) => rows.fold(event).map(WatchUpdate::Snapshot),
-        Err(err) if is_gone(&err) => None,
-        Err(err) => Some(match classify_watch(&err, action) {
-            // Only a refused list takes the rows with it.
-            Failure::Forbidden(reason) if !matches!(err, Error::InitialListFailed(_)) => {
-                WatchUpdate::WatchDenied(reason)
-            }
-            failure => WatchUpdate::Failed(failure),
-        }),
+pub fn update_for(err: &Error, action: &str) -> Option<WatchUpdate> {
+    if is_gone(err) {
+        return None;
     }
+    Some(match classify_watch(err, action) {
+        // Only a refused list takes the rows with it.
+        Failure::Forbidden(reason) if !matches!(err, Error::InitialListFailed(_)) => {
+            WatchUpdate::WatchDenied(reason)
+        }
+        failure => WatchUpdate::Failed(failure),
+    })
 }
 
 /// The first wait before a failed watch starts over; it doubles up to
@@ -215,6 +215,9 @@ const HEALTHY_WATCH: Duration = Duration::from_secs(10);
 /// large paged list is not cut off. The watch that follows has kube-runtime's own
 /// idle limit instead: the server's watch timeout plus 5 s, 295 s by default.
 pub(super) const LIST_TIMEOUT: Duration = Duration::from_secs(40);
+/// Changes that come sooner after the last snapshot than this wait for the next:
+/// each one copies every row, here and again on the UI thread.
+pub const SHOW_EVERY: Duration = Duration::from_millis(100);
 const LIST_TIMEOUT_TEXT: &str = "request timed out";
 
 /// The updates of a watch that starts over after any error. kube-runtime
@@ -245,6 +248,11 @@ where
         gone_streak: u32,
         /// When the running watch finished its list; `None` while listing.
         listed_at: Option<Instant>,
+        /// When rows that have changed since the last snapshot are to be shown.
+        show_at: Option<Instant>,
+        shown_at: Option<Instant>,
+        /// Comes after the snapshot that had to go first.
+        failure: Option<WatchUpdate>,
     }
     let state = State {
         inner: None,
@@ -254,12 +262,24 @@ where
         refresh_failures: 0,
         gone_streak: 0,
         listed_at: None,
+        show_at: None,
+        shown_at: None,
+        failure: None,
     };
     let (make, action) = (std::sync::Arc::new(make), std::sync::Arc::new(action));
     futures::stream::unfold(state, move |mut st| {
         let (make, action) = (make.clone(), action.clone());
         async move {
             loop {
+                // Asked before the next event, or a busy watch would never get here.
+                if st.show_at.is_some_and(|at| at <= Instant::now()) {
+                    st.show_at = None;
+                    st.shown_at = Some(Instant::now());
+                    return Some((WatchUpdate::Snapshot(st.rows.snapshot()), st));
+                }
+                if let Some(failure) = st.failure.take() {
+                    return Some((failure, st));
+                }
                 let mut inner = match st.inner.take() {
                     Some(inner) => inner,
                     None => {
@@ -271,14 +291,22 @@ where
                         make()
                     }
                 };
-                let next = match st.listed_at {
-                    Some(_) => Ok(inner.next().await),
-                    None => tokio::time::timeout(LIST_TIMEOUT, inner.next()).await,
+                let next = match (st.listed_at, st.show_at) {
+                    (Some(_), None) => Ok(inner.next().await),
+                    (Some(_), Some(at)) => {
+                        let Ok(next) = tokio::time::timeout_at(at, inner.next()).await else {
+                            st.inner = Some(inner);
+                            continue; // nothing more came: show what there is
+                        };
+                        Ok(next)
+                    }
+                    (None, _) => tokio::time::timeout(LIST_TIMEOUT, inner.next()).await,
                 };
                 let item = match next {
                     Ok(Some(item)) => item,
                     Ok(None) => {
                         st.wait = Some(st.next_wait);
+                        st.show_at = st.show_at.map(|_| Instant::now());
                         continue; // the watcher ended: start over
                     }
                     Err(_) => {
@@ -315,8 +343,22 @@ where
                 if matches!(item, Ok(Event::InitDone)) {
                     st.listed_at = Some(Instant::now());
                 }
-                let mut update = update_for(&mut st.rows, item, &action)
-                    .or_else(|| refused_list.map(WatchUpdate::Failed));
+                let mut update = match item {
+                    Ok(event) => {
+                        // A list is shown at once, and so is the first change in a while.
+                        let listed = matches!(event, Event::InitDone);
+                        if st.rows.apply(event) && st.show_at.is_none() {
+                            let soonest = st.shown_at.filter(|_| !listed);
+                            let soonest = soonest.map(|at| at + SHOW_EVERY);
+                            st.show_at = Some(soonest.unwrap_or_else(Instant::now));
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        st.show_at = st.show_at.map(|_| Instant::now());
+                        update_for(&err, &action).or_else(|| refused_list.map(WatchUpdate::Failed))
+                    }
+                };
                 if st.refresh_failures >= MAX_REFRESH_FAILURES {
                     update = Some(WatchUpdate::Failed(Failure::Unauthorized(
                         super::UNAUTHORIZED_TEXT.into(),
@@ -334,9 +376,7 @@ where
                 } else {
                     st.inner = Some(inner);
                 }
-                if let Some(update) = update {
-                    return Some((update, st));
-                }
+                st.failure = update;
             }
         }
     })

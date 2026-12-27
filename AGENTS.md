@@ -61,6 +61,11 @@ time is right only when printed, so such a table is read again every minute.
 those a narrow window has no room for. The Pods of a Node are counted every 30 s from
 the server's table of all Pods (`kube::nodes`), never by reading whole Pods. A count
 that is refused shows as a dash, not 0, and never hides that the nodes are stale.
+A snapshot copies every row, so `kube::watch` batches ordinary changes at most
+once per 100 ms. The first change after a quiet period and each completed list
+are shown immediately. Flush pending changes before a watch fails or ends.
+Use `KubeBackend::paced` for each watch. It spaces successive attempts to open
+that watch at least one second apart, even if a proxy closes it immediately.
 
 ## Look
 
