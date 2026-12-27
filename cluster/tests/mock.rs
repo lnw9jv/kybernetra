@@ -379,11 +379,11 @@ fn demo_uids_are_unique_and_have_no_empty_group_part() {
         }
     }
     assert!(!uids.is_empty());
-    assert!(uids.iter().all(|uid| !uid.ends_with('.')), "{uids:?}");
+    assert!(uids.iter().all(|uid| !uid.ends_with('.')));
     let mut sorted = uids.clone();
     sorted.sort();
     sorted.dedup();
-    assert_eq!(sorted.len(), uids.len(), "uids repeat: {uids:?}");
+    assert_eq!(sorted.len(), uids.len(), "duplicate demo UIDs");
 }
 
 #[test]
