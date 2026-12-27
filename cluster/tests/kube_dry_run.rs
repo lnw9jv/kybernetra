@@ -146,6 +146,9 @@ async fn a_bad_draft_is_refused_without_a_request() {
     for (from, to, line) in [
         ("a: one", "a: one: two", Some(3)),
         ("a: one", "a: [", None),
+        ("a: one", "a: !!float 0x", Some(3)),
+        ("a: one", "a: !!float 0o89", Some(3)),
+        ("a: one", "a: !!float 0b102", Some(3)),
         ("a: one", "a: one\n  a: two", Some(4)),
         ("kind: ConfigMap", "kind: Secret", None),
         ("name: one", "name: other", None),
@@ -198,6 +201,123 @@ async fn numbers_and_booleans_read_as_kubectl_reads_them() {
     );
 }
 
+#[tokio::test]
+async fn editing_another_field_keeps_numeric_looking_strings() {
+    let data = |a: &str| {
+        json!({
+            "a": a, "b": "09", "c": "-08", "d": "0o89", "e": "0O8",
+            "f": "0xFFFFFFFFFFFFFFFFFFFF", "g": "-0XFFFF_FFFF_FFFF_FFFF_FFFF_",
+            "h": "0b10000000000000000000000000000000000000000000000000000000000000000", "i": "0x", "j": "0b12",
+        })
+    };
+    let (result, puts) = run(config_map(), vec![live("7", data("one"))], vec![], to_two).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(puts[0].body["data"], data("two"));
+}
+
+#[tokio::test]
+async fn numeric_looking_keys_stay_strings_in_nested_mappings() {
+    let (result, puts) = run(
+        config_map(),
+        vec![live("7", json!({"a": "one"}))],
+        vec![],
+        |text| {
+            text.replace(
+                "a: one",
+                "09: one\n  list: [{08: two}, {09: !!float '09'}]\n  08: !!float 08",
+            )
+        },
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        puts[0].body["data"],
+        json!({"09":"one","list":[{"08":"two"},{"09":9.0}],"08":8.0})
+    );
+}
+
+#[tokio::test]
+async fn a_key_used_as_a_value_is_checked_at_the_alias() {
+    for key in [
+        "09",
+        "07777777777777777777777777777777777777777777777777",
+        "0x10000000000000000",
+    ] {
+        let (result, puts) = run(
+            config_map(),
+            vec![live("7", json!({"a":"one"}))],
+            vec![],
+            |text| text.replace("a: one", &format!("&n {key}: name\n  b: [*n]")),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(DraftError::Invalid { line: Some(4), .. })),
+            "{result:?}"
+        );
+        assert!(puts.is_empty());
+    }
+    let (result, puts) = run(
+        config_map(),
+        vec![live("7", json!({"a":"one"}))],
+        vec![],
+        |text| text.replace("a: one", "&n '09': name\n  b: *n\n  &unused 08: other"),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        puts[0].body["data"],
+        json!({"09":"name","b":"09","08":"other"})
+    );
+}
+
+#[tokio::test]
+async fn tagged_block_floats_preserve_the_surrounding_mapping() {
+    for style in ["|-", ">-", "|", ">"] {
+        let (result, puts) = run(
+            config_map(),
+            vec![live("7", json!({"a":"one"}))],
+            vec![],
+            |text| {
+                text.replace(
+                    "a: one",
+                    &format!(
+                        "a: !!float {style} # 09\n    09\n  b: !!float {style}\n    -08\n  c: ok"
+                    ),
+                )
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "{style}: {result:?}");
+        assert_eq!(puts[0].body["data"], json!({"a":9.0,"b":-8.0,"c":"ok"}));
+    }
+}
+
+#[tokio::test]
+async fn whitespace_around_tagged_floats_does_not_change_their_type() {
+    for value in [
+        "' 09 '",
+        r#"" 09 ""#,
+        "|-\n    09  ",
+        ">-\n\n    09",
+        "|+\r\n\r\n    09  ",
+    ] {
+        let (result, puts) = run(
+            config_map(),
+            vec![live("7", json!({"a":"one"}))],
+            vec![],
+            |text| {
+                text.replace(
+                    "a: one",
+                    &format!("a: !!float {value}\n  b: ' 09 '\n  c: !!float ' -08 '"),
+                )
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "{value:?}: {result:?}");
+        assert_eq!(puts[0].body["data"], json!({"a":9.0,"b":" 09 ","c":-8.0}));
+    }
+}
+
 /// Beyond 64 bits a number would be sent as the nearest float.
 #[tokio::test]
 async fn a_whole_number_that_would_lose_digits_is_refused_here() {
@@ -212,7 +332,42 @@ async fn a_whole_number_that_would_lose_digits_is_refused_here() {
         "18446744073709551616",
         "-9223372036854775809",
         "+18446744073709551617",
-        // Fits 64 bits, but the leading zero makes it a float.
+        "02000000000000000000000",
+        "0o2000000000000000000000",
+        "-0O1000000000000000000001",
+        "-01000000000000000000001",
+        "077777777777777777777777777777777777777777777777777777777",
+        "0x10000000000000000",
+        "0XFFFFFFFFFFFFFFFFFFFF",
+        "+0xFFFF_FFFF_FFFF_FFFF_FFFF",
+        "-0x8000000000000001",
+        "0b10000000000000000000000000000000000000000000000000000000000000000",
+        "-0B1000000000000000000000000000000000000000000000000000000000000001",
+        "!!float 0x2000000000000e1",
+        "!!float '-0X2000000000000E1'",
+        "!!float 0x20000000000000",
+        "!!float 0o400000000000000001",
+        "!!float 0xFFFFFFFFFFFFFFFFFFFF",
+        "!!float 09007199254740993",
+        "!!float '09007199254740993'",
+        "!!float ' 09007199254740993 '",
+    ] {
+        let (result, puts) = send(value).await;
+        let Err(DraftError::Invalid { line, reason }) = result else {
+            panic!("{value}: {result:?}");
+        };
+        assert_eq!(line, Some(4), "{value}");
+        assert!(
+            reason.contains("too large") || reason == "JSON number out of range",
+            "{reason}"
+        );
+        assert!(puts.is_empty(), "{value}");
+    }
+    for value in [
+        "09",
+        "-08",
+        "+009",
+        "09007199254740991",
         "09007199254740993",
     ] {
         let (result, puts) = send(value).await;
@@ -220,16 +375,56 @@ async fn a_whole_number_that_would_lose_digits_is_refused_here() {
             panic!("{value}: {result:?}");
         };
         assert_eq!(line, Some(4), "{value}");
-        assert!(reason.contains("too large"), "{reason}");
+        assert!(reason.contains("leading zero"), "{reason}");
         assert!(puts.is_empty(), "{value}");
     }
     for (value, sent) in [
+        ("!!str 09", json!("09")),
+        ("0o644", json!(420)),
+        (
+            "[!!float 09, !!str 09, !!float -08]",
+            json!([9.0, "09", -8.0]),
+        ),
+        (
+            "!!str 077777777777777777777777777777777777777777777777777777777",
+            json!("077777777777777777777777777777777777777777777777777777777"),
+        ),
+        ("!!float 09", json!(9.0)),
+        ("!!float '09'", json!(9.0)),
+        (r#"!!float "-08""#, json!(-8.0)),
+        (
+            r#"[!!float '09', "09", !!float "+08"]"#,
+            json!([9.0, "09", 8.0]),
+        ),
+        ("0o89", json!("0o89")),
+        ("!!float -08", json!(-8.0)),
+        ("!!float 0644", json!(644.0)),
+        ("!!float 0o644", json!(420.0)),
+        ("!!float 0x10", json!(16.0)),
+        ("!!float '-0XeF'", json!(-239.0)),
+        ("!!float +0b101", json!(5.0)),
+        ("!!float 0x1fffffffffffff", json!(9007199254740991.0)),
+        ("!!str 0x10", json!("0x10")),
+        ("0x2000000000000e1", json!(144115188075856097_u64)),
+        ("0xFFFFFFFFFFFFFFFF", json!(u64::MAX)),
+        ("-0x8000000000000000", json!(i64::MIN)),
+        (
+            "0b1111111111111111111111111111111111111111111111111111111111111111",
+            json!(u64::MAX),
+        ),
+        ("0xZZ", json!("0xZZ")),
+        ("0b12", json!("0b12")),
+        ("'0x10000000000000000'", json!("0x10000000000000000")),
+        ("!!str 0x10000000000000000", json!("0x10000000000000000")),
+        ("01777777777777777777777", json!(u64::MAX)),
+        ("-01000000000000000000000", json!(i64::MIN)),
+        ("9", json!(9)),
+        ("\"09\"", json!("09")),
+        ("'08'", json!("08")),
+        ("09.5", json!(9.5)),
         ("18446744073709551615", json!(u64::MAX)),
         ("-9223372036854775808", json!(i64::MIN)),
         ("\"18446744073709551616\"", json!("18446744073709551616")),
-        // Read as a float for its leading zero, but none the worse for it.
-        ("09", json!(9.0)),
-        ("09007199254740991", json!(9007199254740991.0)),
         ("9007199254740993", json!(9007199254740993_u64)),
         // Written as a float, by the user or by this app.
         ("1e21", json!(1e21)),
