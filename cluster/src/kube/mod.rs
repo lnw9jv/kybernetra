@@ -31,7 +31,9 @@ pub use manifest::{apply, dry_run, manifest};
 pub use nodes::{COUNT_EVERY, with_pod_counts};
 pub use status::RowSource;
 pub use topology::{READ_DEADLINE, read_within};
-pub use watch::{RESTART_DELAY, Rows, classify_watch, forward_latest, restarting, update_for};
+pub use watch::{
+    RESTART_DELAY, Rows, SHOW_EVERY, classify_watch, forward_latest, restarting, update_for,
+};
 
 pub const UNAUTHORIZED_TEXT: &str =
     "the cluster rejected the credentials, or the credential plugin failed";
