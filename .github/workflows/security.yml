@@ -37,4 +37,9 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo install cargo-deny --locked --version 0.22.3
-      - run: cargo deny --workspace --locked check advisories licenses sources
+      - run: cargo deny --workspace --locked check bans licenses sources
+      - name: Check macOS and Windows advisories without exceptions
+        run: |
+          cargo deny --workspace --locked --target aarch64-apple-darwin --target x86_64-apple-darwin \
+            --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc check advisories
+      - run: cargo deny --workspace --locked --config .github/deny-linux.toml check advisories

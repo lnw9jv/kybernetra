@@ -113,7 +113,13 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   An apply is sent once; only after a 409, with a new version and the same text
   on the object, is it sent again. An unclear answer is never taken for success
   or failure: read the object. Surface conflicts, preserve the draft, and never
-  force ownership.
+  force ownership. Check numeric values only, leaving mapping keys and text
+  such as `0o89` intact. Reject ambiguous unquoted values like `09` before
+  dry run. Use `9` for a decimal number or `"09"` for text. Valid octal
+  file modes such as `0644` remain numbers. Respect explicit `!!str 09` and
+  `!!float 09` tags, including `!!float '09'`. Reject binary, octal and
+  hex integers outside the JSON integer range. For `!!float` with a binary, octal or hex prefix,
+  use that base and reject magnitudes of 2^53 or more before dry run.
 - **Terminal and logs** — Identify the cluster, namespace, Pod, and container
   for each session. Never silently retarget an open session. Close streams
   and release resources when the session ends. A terminal opens with `t` in a
@@ -168,6 +174,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+For dependency checks, use the commands in `.github/workflows/security.yml`.
+CI checks advisories on macOS and Windows with the default policy. Only the
+Linux check uses `.github/deny-linux.toml`. The default policy reports the
+outstanding zbus 5 advisory on FreeBSD and the unfiltered graph.
 
 Run the tests in a debug build. With `--release`, UI tests that need element
 bounds are ignored, because GPUI records them only in debug builds. Mark a new
