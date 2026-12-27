@@ -90,10 +90,10 @@ async fn main() -> io::Result<()> {
                 fixture.deny_services();
                 println!("fixture-topology now answers 403 to every Service request");
             }
-            "recreate-pod" => println!(
-                "checkout Pod replaced; new uid {} (same name)",
-                fixture.recreate_pod()
-            ),
+            "recreate-pod" => {
+                fixture.recreate_pod();
+                println!("checkout Pod replaced (same name, new UID)");
+            }
             "hold-pod" => {
                 fixture.hold_pod_get();
                 println!("armed: the next GET of the checkout Pod waits");

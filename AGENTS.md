@@ -133,6 +133,11 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
 
 ## Safe development and verification
 
+Before changing any file, create a branch for the task from an up-to-date `main`:
+`git fetch origin && git switch -c <task-name> origin/main`. Never work or commit
+directly on `main`. If the tree already has uncommitted changes that are not
+yours, leave them out of your commits.
+
 Use synthetic fixtures or mock Kubernetes responses by default. Do not use the
 developer's current kubeconfig context implicitly for tests. Run live checks
 only against an explicitly designated test cluster. Keep credentials, Secret

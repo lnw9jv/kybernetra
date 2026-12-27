@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      kube:
+        patterns: [kube, k8s-openapi]
+    # Kept at the versions GPUI Kit, GPUI and kube build. This also stops
+    # security updates for them; cargo-deny still reports advisories.
+    ignore:
+      - dependency-name: similar
+      - dependency-name: objc2-app-kit
+      - dependency-name: tokio-tungstenite
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
