@@ -1,5 +1,7 @@
 //! Turns an object as the API returned it into the text the YAML view shows.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 
 use k8s_openapi::ByteString;
@@ -10,6 +12,7 @@ use k8s_openapi::serde_json::{self, Value};
 use kybernetra::logs::clean;
 use kybernetra::manifest::{DraftError, Manifest};
 use kybernetra::session::Failure;
+use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle};
 use serde_saphyr::{SerializerOptions, Spanned};
 
 /// Metadata only the server sets. It is noise to a reader and may not be edited.
@@ -89,12 +92,142 @@ fn reading() -> serde_saphyr::Options {
     options
 }
 
+/// Check scalar values before serde loses their tags or turns an overflowing number into text.
+fn leading_zeros(text: &str) -> Result<Cow<'_, str>, DraftError> {
+    // A mapping alternates keys and values. A sequence only has values.
+    let mut containers: Vec<Option<bool>> = Vec::new();
+    let mut key_errors: HashMap<usize, &str> = HashMap::new();
+    let mut output = String::new();
+    let mut copied = 0;
+    for event in Parser::new_from_str(text) {
+        let (event, span) = event.map_err(|error| DraftError::Invalid {
+            line: Some(error.marker().line() as u64),
+            reason: "this is not valid YAML".into(),
+        })?;
+        // With comments and anchor events off, only collection ends occur between nodes.
+        if !event.is_node() {
+            containers.pop();
+            continue;
+        }
+        let mut key = false;
+        if let Some(Some(next_key)) = containers.last_mut() {
+            key = *next_key;
+            *next_key = !key;
+        }
+        match event {
+            Event::MappingStart { .. } => containers.push(Some(true)),
+            Event::SequenceStart { .. } => containers.push(None),
+            _ => {}
+        }
+        let invalid = |reason: &str| DraftError::Invalid {
+            line: Some(span.start.line() as u64),
+            reason: reason.into(),
+        };
+        if !key
+            && let Some(id) = event.alias_id()
+            && let Some(&reason) = key_errors.get(&id)
+        {
+            return Err(invalid(reason));
+        }
+        let Some((raw, style)) = event.scalar() else {
+            continue;
+        };
+        let tag = event.tag().and_then(|tag| tag.core_suffix());
+        #[allow(clippy::unneeded_struct_pattern)] // Plain gains fields in granit-parser 3.
+        let plain = matches!(style, ScalarStyle::Plain { .. });
+        if (key && event.anchor_id().is_none())
+            || tag == Some("str")
+            || (!plain && tag != Some("float"))
+        {
+            continue;
+        }
+        #[allow(clippy::unneeded_struct_pattern)]
+        let block = matches!(
+            style,
+            ScalarStyle::Literal { .. } | ScalarStyle::Folded { .. }
+        );
+        let raw = if tag == Some("float") {
+            raw.trim()
+        } else {
+            raw
+        };
+        let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        if digits.len() < 2 || !digits.starts_with('0') {
+            continue;
+        }
+        let radix = match digits.as_bytes()[1] {
+            b'x' | b'X' => 16,
+            b'o' | b'O' => 8,
+            b'b' | b'B' => 2,
+            _ => 10,
+        };
+        let digits = if radix == 10 { digits } else { &digits[2..] };
+        let too_large = "this whole number is too large to be sent exactly";
+        if tag == Some("float") && (radix != 10 || digits.bytes().all(|b| b.is_ascii_digit())) {
+            // Normalize explicit floats before the two parser versions infer different bases.
+            if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+                return Err(invalid("invalid floating point"));
+            }
+            let magnitude = u64::from_str_radix(digits, radix).map_err(|_| invalid(too_large))?;
+            if magnitude >= EXACT as u64 {
+                return Err(invalid(too_large));
+            }
+            let missing = || invalid("cannot locate the float");
+            let mut start = span.start.byte_offset().ok_or_else(missing)?;
+            let mut end = span.end.byte_offset().ok_or_else(missing)?;
+            if block {
+                // Keep the block's indentation and line breaks around the number.
+                let body = text.get(start..end).ok_or_else(missing)?;
+                start += body.find(raw).ok_or_else(missing)?;
+                end = start + raw.len();
+            }
+            output.push_str(text.get(copied..start).ok_or_else(missing)?);
+            if raw.starts_with('-') {
+                output.push('-');
+            }
+            output.push_str(&magnitude.to_string());
+            output.push_str(".0");
+            copied = end;
+            continue;
+        }
+        let number = digits.replace('_', "");
+        // Both parsers keep digits outside an explicit base, such as 0o89, as text.
+        if number.is_empty() || !number.chars().all(|c| c.is_digit(radix)) {
+            continue;
+        }
+        let reason = if radix == 10 && number.contains(['8', '9']) {
+            "remove the leading zero for a decimal number or quote the value for text"
+        } else {
+            // A leading zero alone means octal.
+            let radix = if radix == 10 { 8 } else { radix };
+            if let Ok(magnitude) = u64::from_str_radix(&number, radix)
+                && (!raw.starts_with('-') || magnitude <= i64::MIN.unsigned_abs())
+            {
+                continue;
+            }
+            too_large
+        };
+        // An anchored key is text until an alias uses it as a value.
+        if key && let Some(id) = event.anchor_id() {
+            key_errors.insert(id, reason);
+        } else {
+            return Err(invalid(reason));
+        }
+    }
+    if copied == 0 {
+        return Ok(Cow::Borrowed(text));
+    }
+    output.push_str(&text[copied..]);
+    Ok(Cow::Owned(output))
+}
+
 /// `draft` as an object, if it may be sent as an edit of `base`.
 pub(crate) fn check(base: &str, draft: &str) -> Result<Value, DraftError> {
     let invalid = |reason: String| DraftError::Invalid { line: None, reason };
     let base: Value = serde_saphyr::from_str(base)
         .map_err(|_| Failure::Unavailable("this object could not be read as YAML".into()))?;
-    let text = draft;
+    let normalized = leading_zeros(draft)?;
+    let text = normalized.as_ref();
     let draft: Value = serde_saphyr::from_str_with_options(text, reading()).map_err(|error| {
         // The parser may quote what it stumbled over.
         let reason = if is_secret(&base) {
@@ -181,7 +314,9 @@ fn rounded(node: &Spanned<Node>, text: &str) -> Option<u64> {
             let span = node.defined.span();
             let start = usize::try_from(span.byte_offset()?).ok()?;
             let end = start + usize::try_from(span.byte_len()?).ok()?;
-            let whole = !text.get(start..end)?.contains(['.', 'e', 'E']);
+            let raw = text.get(start..end)?;
+            // In hexadecimal, e and E are digits, not exponent markers.
+            let whole = raw.contains("0x") || raw.contains("0X") || !raw.contains(['.', 'e', 'E']);
             whole.then(|| node.defined.line())
         }
         Node::Many(nodes) => nodes.iter().find_map(|node| rounded(node, text)),
