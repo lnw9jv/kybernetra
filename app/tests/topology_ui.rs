@@ -150,6 +150,14 @@ async fn missing_uids_keep_rows_distinct_but_disable_navigation(cx: &mut TestApp
     cx.simulate_keystrokes("down down enter");
     cx.run_until_parked();
     assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("ledger"));
+    let hinted = cx.update(|window, cx| {
+        let keys = shell.read(cx).key_bar(window, cx);
+        keys.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+    });
+    assert!(
+        !hinted.contains(&"\u{21b5}") && !hinted.contains(&"y"),
+        "a row that cannot open offers no key for it: {hinted:?}"
+    );
     let row = cx.debug_bounds("row-checkout").unwrap();
     cx.simulate_click(row.center(), Modifiers::none());
     cx.run_until_parked();
@@ -1377,6 +1385,30 @@ async fn retry_follows_a_namespace_the_context_moved_to(cx: &mut TestAppContext)
     assert_eq!(watched(&cluster).as_deref(), Some("orders"));
     let namespace = shell.read_with(&cx, |s, _| s.navigation().unwrap().namespace.clone());
     assert_eq!(namespace, "orders");
+}
+
+/// A chosen namespace outlives a reconnect; choosing a context starts over.
+#[gpui_kit::test]
+async fn retry_keeps_a_chosen_namespace(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let watched = |cluster: &MockCluster| cluster.watches().last().expect("a watch").1.clone();
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("ns");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(watched(&cluster).as_deref(), Some("default"));
+
+    cluster.move_namespace("orders");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    assert_eq!(watched(&cluster).as_deref(), Some("default"));
+
+    cx.update(|window, cx| shell.update(cx, |s, cx| s.choose_context(0, window, cx)));
+    cx.run_until_parked();
+    assert_eq!(watched(&cluster).as_deref(), Some("orders"));
 }
 
 #[gpui_kit::test]

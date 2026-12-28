@@ -126,6 +126,7 @@ async fn the_picker_scrolls_to_its_highlight(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes(":");
     assert!(shell.read_with(&cx, |s, _| s.picker().is_some()));
+    assert!(cx.debug_bounds("suggestion-0").unwrap().size.height >= px(24.));
     assert!(cx.debug_bounds("suggestion-70").is_some(), "laid out");
     assert!(!inside(&mut cx, "suggestion-70", "suggestions"));
 

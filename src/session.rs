@@ -174,6 +174,9 @@ pub struct Session {
     /// The last kind the user picked, offered again after a context switch.
     /// A default chosen by `default_kind` does not replace it.
     remembered: Option<Resource>,
+    namespace_return: Option<Resource>,
+    /// The user picked the namespace, so a reconnect must not replace it.
+    namespace_chosen: bool,
     next: u64,
     catalog_ticket: Option<Ticket>,
     list_ticket: Option<Ticket>,
@@ -261,6 +264,8 @@ impl Session {
 
     /// Starts loading `context`. Earlier catalog and list tickets stop working.
     pub fn choose_context(&mut self, context: &str, namespace: &str) -> Ticket {
+        self.namespace_chosen = false;
+        self.namespace_return = None;
         self.begin(Target {
             context: context.into(),
             namespace: namespace.into(),
@@ -268,9 +273,10 @@ impl Session {
     }
 
     /// Takes the namespace the connection for `ticket` reported, before its
-    /// catalog arrives. A stale ticket changes nothing.
+    /// catalog arrives. A stale ticket, or a namespace the user picked, leaves
+    /// it as it is.
     pub fn set_namespace(&mut self, ticket: Ticket, namespace: &str) {
-        if self.catalog_ticket != Some(ticket) {
+        if self.catalog_ticket != Some(ticket) || self.namespace_chosen {
             return;
         }
         if let Some(target) = &mut self.target {
@@ -340,8 +346,58 @@ impl Session {
             )
             .then(|| self.begin_list());
         }
+        if !resource.namespaced && nav.selected.namespaced {
+            self.namespace_return = Some(nav.selected.clone());
+        }
         nav.select(resource);
         self.clear_detail(); // unrelated navigation ends the trail
+        Some(self.begin_list())
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        match self.list() {
+            ListState::Ready(rows)
+            | ListState::Disconnected { rows, .. }
+            | ListState::WatchDenied { rows, .. } => rows,
+            _ => &[],
+        }
+    }
+
+    /// Only the current core Namespace table may change the request scope.
+    pub fn choose_namespace(&mut self, origin: Ticket, key: &str) -> Option<Ticket> {
+        if !self.accepts(origin) || !self.nav.as_ref()?.selected.is_namespace() {
+            return None;
+        }
+        let name = self
+            .rows()
+            .iter()
+            .find(|row| !row.uid.is_empty() && row.key() == key && !row.name.is_empty())?
+            .name
+            .clone();
+        let CatalogState::Ready(items) = &self.catalog else {
+            return None;
+        };
+        let nav = self.nav.as_mut()?;
+        nav.namespace.clone_from(&name);
+        self.target.as_mut()?.namespace = name;
+        self.namespace_chosen = true;
+        // A reconnect discovers again, so the kind left behind may be gone.
+        let back = self.namespace_return.take().and_then(|left| {
+            items
+                .iter()
+                .find(|r| r.group == left.group && r.plural == left.plural && r.namespaced)
+        });
+        if let Some(kind) = back
+            .or_else(|| {
+                items
+                    .iter()
+                    .find(|r| r.group == "apps" && r.plural == "deployments" && r.namespaced)
+            })
+            .or_else(|| items.iter().find(|r| r.namespaced))
+            .cloned()
+        {
+            return self.select(kind);
+        }
         Some(self.begin_list())
     }
 

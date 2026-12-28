@@ -139,7 +139,9 @@ are.
 - Columns that `kubectl get` shows only with `-o wide` are left out. In a narrow
   window, so are those there is no room for.
 - The Pods of a node are counted every 30 seconds, without those that have finished.
-- One namespace at a time: the context's own, or `default`.
+- One namespace at a time. It starts as the context's own, or `default`. To choose
+  another, type `:ns` or click the namespace below the context; this needs
+  permission to list namespaces. Cmd-R keeps your choice.
 - Relationships are read for Deployments, ReplicaSets and Pods. They are a
   snapshot; press `r` to read them again.
 - Credential plugins that need a terminal or a prompt are not supported. Cloud

@@ -16,6 +16,7 @@ use kybernetra::session::Row;
 use crate::theme::palette;
 use crate::ui::{SMALL, symbol};
 
+const AGE_WIDTH: f32 = 54.;
 const NONE: &str = "\u{2014}";
 
 /// Every row is one line of this height.
@@ -135,7 +136,7 @@ pub fn layout(table: Pixels, kind: Option<&Resource>, rows: &[Row]) -> Layout {
     let name = wide(longest(&|row| row.name.chars().count())).clamp(110., (space * 0.6).max(110.));
     let mut left = space - 26. - name;
     left -= status.map_or(0., |status| f32::from(status) + 10.);
-    left -= if ready { 56. } else { 0. } + if age { 46. } else { 0. };
+    left -= if ready { 56. } else { 0. } + if age { AGE_WIDTH + 10. } else { 0. };
     let titles = rows.first().map(|row| row.extra.columns.iter());
     let mut extra = Vec::new();
     for (ix, column) in titles.into_iter().flatten().enumerate() {
@@ -186,7 +187,7 @@ impl Layout {
             cells.push(extra(*ix).flex_none().w(*width));
         }
         if self.age {
-            cells.push(age.flex_none().w(px(36.)).text_right());
+            cells.push(age.flex_none().w(px(AGE_WIDTH)).text_right());
         }
         cells
     }
@@ -280,7 +281,9 @@ pub(crate) fn row_cells(
                 .when(column.number, |cell| cell.text_right())
                 .child(clipped(("extra", ix), text.into(), tip))
         },
-        cell("age").text_color(muted).child(cells.age),
+        cell("age")
+            .text_color(muted)
+            .child(clipped("age", cells.age, None)),
     )
 }
 

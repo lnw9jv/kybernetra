@@ -15,6 +15,13 @@ pub struct Resource {
 }
 
 impl Resource {
+    pub fn is_namespace(&self) -> bool {
+        self.group.is_empty()
+            && self.version == "v1"
+            && self.plural == "namespaces"
+            && !self.namespaced
+    }
+
     /// Discovery identity is independent of display names and aliases.
     pub fn same_kind(&self, other: &Self) -> bool {
         self.group == other.group && self.version == other.version && self.plural == other.plural

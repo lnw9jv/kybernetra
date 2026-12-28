@@ -516,3 +516,35 @@ async fn the_picker_opens_in_the_middle_and_stays_there(cx: &mut TestAppContext)
         cx.simulate_keystrokes("escape");
     }
 }
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn namespace_selection_changes_the_watch(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    cx.simulate_keystrokes("enter");
+    let button = cx.debug_bounds("namespace-button").unwrap();
+    common::click_at(&mut cx, button.center(), 1);
+    cx.run_until_parked();
+    assert_eq!(cluster.watches().last(), Some(&("namespaces".into(), None)));
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(
+        cluster.watches().last(),
+        Some(&("configmaps".into(), Some("default".into())))
+    );
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("ns");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let row = cx.debug_bounds("row-payments").unwrap();
+    common::click_at(&mut cx, row.center(), 1);
+    assert_eq!(
+        cluster.watches().last(),
+        Some(&("configmaps".into(), Some("payments".into())))
+    );
+}

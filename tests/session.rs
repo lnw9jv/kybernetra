@@ -1156,3 +1156,106 @@ fn a_connection_names_the_namespace_until_its_catalog_arrives() {
     session.set_namespace(ticket, "late");
     assert_eq!(namespace(&session), "orders", "the catalog is in");
 }
+
+#[test]
+fn only_a_current_core_namespace_row_can_switch_scope() {
+    let ns = kind("", "namespaces", false);
+    let other = kind("example.org", "namespaces", false);
+    let (mut session, old) = loaded(&[common::deployments(), ns.clone(), other.clone()]);
+    let origin = session.origin().unwrap();
+    let snapshot = || {
+        WatchUpdate::Snapshot(vec![Row {
+            namespace: None,
+            ..row("payments")
+        }])
+    };
+    let list = session.select(other).unwrap();
+    session.apply_list(list, snapshot());
+    assert!(session.choose_namespace(origin, "uid-payments").is_none());
+    let list = session.select(ns.clone()).unwrap();
+    session.apply_list(list, snapshot());
+    assert!(session.choose_namespace(origin, "uid-gone").is_none());
+    session.choose_namespace(origin, "uid-payments").unwrap();
+    assert!(!session.apply_list(old, snapshot()));
+    assert!(!session.apply_list(list, snapshot()));
+    assert_eq!(
+        session.navigation().unwrap().request_namespace(),
+        Some("payments")
+    );
+    let next = session.choose_context("b", "default");
+    let list = session.apply_catalog(next, catalog(&[ns])).unwrap();
+    session.apply_list(list, snapshot());
+    assert!(session.choose_namespace(origin, "uid-payments").is_none());
+    assert_eq!(session.target().unwrap().namespace, "default");
+}
+
+#[test]
+fn choosing_a_namespace_returns_to_the_last_namespaced_kind() {
+    let ns = kind("", "namespaces", false);
+    let pods = kind("", "pods", true);
+    let (mut session, _) = loaded(&[
+        common::configmaps(),
+        ns.clone(),
+        pods.clone(),
+        common::nodes(),
+    ]);
+    session.select(common::configmaps());
+    session.select(ns.clone());
+    session.select(pods.clone());
+    session.select(common::nodes());
+    let list = session.select(ns).unwrap();
+    session.apply_list(
+        list,
+        WatchUpdate::Snapshot(vec![Row {
+            namespace: None,
+            ..row("payments")
+        }]),
+    );
+    session
+        .choose_namespace(session.origin().unwrap(), "uid-payments")
+        .unwrap();
+    assert!(session.shows_kind(&pods));
+    assert_eq!(
+        session.navigation().unwrap().request_namespace(),
+        Some("payments")
+    );
+}
+
+#[test]
+fn a_retry_in_namespaces_still_returns_to_the_kind_left_behind() {
+    let ns = kind("", "namespaces", false);
+    let pods = kind("", "pods", true);
+    let all = [
+        common::deployments(),
+        pods.clone(),
+        common::configmaps(),
+        ns,
+    ];
+    let rows = || {
+        WatchUpdate::Snapshot(vec![Row {
+            namespace: None,
+            ..row("payments")
+        }])
+    };
+    // Leaves ConfigMaps for Namespaces, reconnects, then chooses there.
+    let choose = |after: &[Resource], switch: bool| {
+        let (mut session, _) = loaded(&all);
+        session.select(common::configmaps());
+        session.select(all[3].clone()).unwrap();
+        let ticket = if switch {
+            session.choose_context("b", "ns")
+        } else {
+            session.retry().unwrap()
+        };
+        let list = session.apply_catalog(ticket, catalog(after)).unwrap();
+        session.apply_list(list, rows());
+        session
+            .choose_namespace(session.origin().unwrap(), "uid-payments")
+            .unwrap();
+        session.navigation().unwrap().selected.plural.clone()
+    };
+    assert_eq!(choose(&all, false), "configmaps");
+    let gone = [common::deployments(), pods, all[3].clone()];
+    assert_eq!(choose(&gone, false), "deployments", "no longer discovered");
+    assert_eq!(choose(&all, true), "deployments", "not another context's");
+}
