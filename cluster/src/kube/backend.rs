@@ -293,6 +293,7 @@ impl Backend for KubeBackend {
     ) -> BoxStream<'static, WatchUpdate> {
         let action = match namespace {
             Some(ns) if resource.namespaced => format!("list {} in {ns}", resource.plural),
+            None if resource.namespaced => format!("list {} in all namespaces", resource.plural),
             _ => format!("list {}", resource.plural),
         };
         // Everything else is watched as the server prints it: a table of Secrets

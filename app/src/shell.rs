@@ -1,6 +1,7 @@
 //! The main window view: one navigation state for every panel.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,19 +24,22 @@ use gpui_kit::{
 use kybernetra::catalog::{Resource, suggestion_labels};
 use kybernetra::health::{Level, age};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
-use kybernetra::navigation::Navigation;
+use kybernetra::navigation::{Navigation, Scope};
 use kybernetra::picker::{Event as PickerEvent, Picker};
 use kybernetra::sections::Group;
 use kybernetra::session::{
     Back, CatalogState, DetailState, DetailTicket, Failure, ListState, Row, Session, Skipped,
-    Ticket,
+    Ticket, Trouble, Why,
 };
 use kybernetra::topology::{Kind, ObjectRef};
-use kybernetra_cluster::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
+use kybernetra_cluster::{
+    Backend, Connector, ContextEntry, ContextId, Discovery, Source, watch_together,
+};
 
 use crate::chrome::{self, list_state, place, surface};
 use crate::context_menu::{self, ContextMenu, MenuSummary};
 use crate::logs::{LogPane, LogSummary, Reading, end_text};
+use crate::namespace_menu::{self, NamespaceMenu};
 use crate::sidebar::{self, Groups, Line};
 use crate::table::{self, Layout, ROW, cells, heading, layout, now};
 use crate::tabs::{MAX_TERMINALS, Tabs};
@@ -55,6 +59,7 @@ actions!(
         PickerCancel,
         Retry,
         SwitchContext,
+        ChooseNamespace,
         ToggleKeyHints,
         SelectorUp,
         SelectorDown,
@@ -62,6 +67,7 @@ actions!(
         MenuUp,
         MenuDown,
         MenuConfirm,
+        MenuToggle,
         MenuCancel,
         ListUp,
         ListDown,
@@ -125,6 +131,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("?", ToggleKeyHints, Some("Shell")),
         // There it is text, as in a terminal.
         KeyBinding::new("?", gpui_kit::NoAction, Some("Picker")),
+        KeyBinding::new("?", gpui_kit::NoAction, Some("NamespaceMenu")),
         KeyBinding::new("?", gpui_kit::NoAction, Some("YamlDraft")),
         KeyBinding::new("?", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
         KeyBinding::new("cmd-k", SwitchContext, Some("Shell")),
@@ -139,6 +146,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", MenuDown, Some("ContextMenu")),
         KeyBinding::new("enter", MenuConfirm, Some("ContextMenu")),
         KeyBinding::new("escape", MenuCancel, Some("ContextMenu")),
+        KeyBinding::new("n", ChooseNamespace, Some("ResourceTable")),
+        KeyBinding::new("n", ChooseNamespace, Some("Details")),
+        KeyBinding::new("up", MenuUp, Some("NamespaceMenu > Input")),
+        KeyBinding::new("down", MenuDown, Some("NamespaceMenu > Input")),
+        KeyBinding::new("enter", MenuConfirm, Some("NamespaceMenu > Input")),
+        // No name of a namespace has a space in it.
+        KeyBinding::new("space", MenuToggle, Some("NamespaceMenu > Input")),
+        KeyBinding::new("escape", MenuCancel, Some("NamespaceMenu > Input")),
         // The table and the details panel are separate contexts, so each
         // keeps its own highlight. The picker's input sits outside both.
         KeyBinding::new("up", ListUp, Some("ResourceTable")),
@@ -257,9 +272,20 @@ pub fn list_message(session: &Session) -> Option<String> {
         {
             Some("No resources".into())
         }
+        // With all of them in trouble, nothing is known to be empty.
+        (CatalogState::Ready(_), ListState::Partial { rows, troubles })
+            if rows.is_empty()
+                && (session.navigation())
+                    .is_some_and(|nav| troubles.len() < nav.scope.names().len()) =>
+        {
+            Some("No resources in the other namespaces".into())
+        }
         (
             CatalogState::Ready(_),
-            ListState::Ready(_) | ListState::Disconnected { .. } | ListState::WatchDenied { .. },
+            ListState::Ready(_)
+            | ListState::Disconnected { .. }
+            | ListState::WatchDenied { .. }
+            | ListState::Partial { .. },
         ) => None,
         _ => Some("Loading\u{2026}".into()),
     }
@@ -278,8 +304,42 @@ pub fn stale_banner(session: &Session) -> Option<String> {
         ListState::WatchDenied { reason, .. } => Some(format!(
             "Live updates are off (access denied: {reason}). Choose the kind again to reload."
         )),
+        ListState::Partial { troubles, .. } => Some(partial_banner(troubles)),
         _ => None,
     }
+}
+
+/// Names each namespace in trouble, those with the same one together.
+fn partial_banner(troubles: &[Trouble]) -> String {
+    let mut parts: Vec<(String, Vec<&str>)> = Vec::new();
+    for trouble in troubles {
+        let what = match &trouble.why {
+            // Its text names the one namespace, which would keep them apart.
+            Why::Failed(Failure::Forbidden(_)) => "Access denied".into(),
+            Why::Failed(Failure::Disconnected(reason)) => {
+                format!("Disconnected ({reason}), last known rows, reconnecting\u{2026}")
+            }
+            Why::Failed(failure) => failure_message(failure),
+            Why::NotWatched => "Live updates are off (access denied)".into(),
+        };
+        match parts.iter_mut().find(|(said, _)| *said == what) {
+            Some((_, names)) => names.push(&trouble.namespace),
+            None => parts.push((what, vec![&trouble.namespace])),
+        }
+    }
+    let parts = parts.iter();
+    let mut text = parts
+        .map(|(what, names)| format!("{}: {what}", names.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let rejected = |t: &Trouble| matches!(t.why, Why::Failed(Failure::Unauthorized(_)));
+    if troubles.iter().any(rejected) {
+        // Only a new connection reads the credentials again.
+        text += ". Reconnect (\u{2318}R) to retry.";
+    } else if troubles.iter().any(|trouble| !trouble.is_retried()) {
+        text += ". Choose the kind again to retry.";
+    }
+    text
 }
 
 struct PickerUi {
@@ -302,6 +362,8 @@ struct KeyHints {
     _task: Task<()>,
 }
 
+/// Between two updates of a table read in several namespaces.
+const SEVERAL_PAUSE: Duration = Duration::from_millis(100);
 const HINTS_STAY: Duration = Duration::from_secs(5);
 const HINTS_FADE_IN: Duration = Duration::from_millis(150);
 const HINTS_FADE_OUT: Duration = Duration::from_millis(500);
@@ -380,6 +442,8 @@ pub struct Shell {
     context_menu: Option<ContextMenu>,
     /// Where what opens the menu was last drawn.
     menu_anchor: Rc<Cell<Bounds<Pixels>>>,
+    namespace_menu: Option<NamespaceMenu>,
+    namespace_anchor: Rc<Cell<Bounds<Pixels>>>,
     groups: Groups,
     /// The key of the Cmd shortcut that did something and may still be down, so
     /// that it does nothing more.
@@ -548,6 +612,8 @@ impl Shell {
             opaque,
             context_menu: None,
             menu_anchor: Rc::default(),
+            namespace_menu: None,
+            namespace_anchor: Rc::default(),
             groups: Groups::default(),
             held: None,
             escape_held: false,
@@ -624,6 +690,7 @@ impl Shell {
         const ENTER: &str = "\u{21b5}";
         const CANCEL: (&str, &str) = ("esc", "Cancel");
         const CLOSE: (&str, &str) = ("\u{2318}W", "Close");
+        const NAMESPACE: (&str, &str) = ("n", "Namespace");
         const CHOOSE: [(&str, &str); 3] = [MOVE, (ENTER, "Choose"), CANCEL];
         if let Some(terminal) = self.tabs.shown() {
             let terminal = terminal.read(cx);
@@ -649,6 +716,9 @@ impl Shell {
         }
         if self.context_menu.is_some() {
             return vec![MOVE, (ENTER, "Connect"), CANCEL];
+        }
+        if self.namespace_menu.is_some() {
+            return vec![MOVE, ("space", "Tick"), (ENTER, "Choose"), CANCEL];
         }
         if self.picker.is_some() {
             return vec![MOVE, (ENTER, "Open"), CANCEL];
@@ -698,6 +768,7 @@ impl Shell {
                 ("\u{21e5}", "Table"),
                 (":", "Go to kind"),
             ]);
+            keys.extend(self.has_namespaces().then_some(NAMESPACE));
         } else {
             if !self.session.rows().is_empty() {
                 keys.push(MOVE);
@@ -715,6 +786,7 @@ impl Shell {
             if self.session.navigation().is_some() {
                 keys.push((":", "Go to kind"));
             }
+            keys.extend(self.has_namespaces().then_some(NAMESPACE));
         }
         // Whatever Resources shows.
         keys.extend([("\u{2318}K", "Switch context"), ("\u{2318}R", "Reconnect")]);
@@ -784,6 +856,7 @@ impl Shell {
         // for the panel.
         let lost_focus = self.picker.is_some()
             || self.context_menu.is_some()
+            || self.namespace_menu.is_some()
             || self.logs.is_some()
             || self.yaml.is_some()
             || self.picking.is_some();
@@ -807,6 +880,7 @@ impl Shell {
         if self.picker.take().is_some() {
             self.restore_picker_focus(window, cx);
         }
+        self.close_namespace_menu(window, cx);
         let from = window.focused(cx);
         let focus = cx.focus_handle();
         let focus_out = cx.on_focus_out(&focus, window, |_, _, window, cx| {
@@ -865,7 +939,179 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether the kind on screen is one of a namespace.
+    fn has_namespaces(&self) -> bool {
+        let nav = self.session.navigation();
+        nav.is_some_and(|nav| nav.selected.namespaced)
+    }
+
+    /// Opens the menu of namespaces and reads them for as long as it is open.
+    pub fn open_namespace_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(nav) = self
+            .session
+            .navigation()
+            .filter(|nav| nav.selected.namespaced)
+        else {
+            return;
+        };
+        if self.namespace_menu.is_some()
+            || self.context_menu.is_some()
+            || self.picker.is_some()
+            || self.logs.is_some()
+            || self.yaml.is_some()
+            || self.picking.is_some()
+            || self.tabs.shown().is_some()
+        {
+            return;
+        }
+        let current = nav.scope.clone();
+        let ticked = current.names();
+        // The kubeconfig may name another one since the contexts were listed.
+        let own = self
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.namespace());
+        let own = own.or_else(|| Some(self.contexts[self.context_in_use()?].namespace.clone()));
+        let mut known = Vec::from_iter(ticked.clone());
+        known.extend(own.filter(|own| !ticked.contains(own)));
+        let first = ticked.first().cloned();
+        let kind = self
+            .items()
+            .iter()
+            .find(|kind| kind.is_namespace())
+            .cloned();
+        let updates = kind.zip(self.backend.clone());
+        let updates = updates.map(|(kind, backend)| backend.watch(&kind, None));
+        let trouble = updates
+            .is_none()
+            .then(|| "The cluster does not list its namespaces".into());
+        let task = updates.map(|mut updates| {
+            cx.spawn(async move |this, cx| {
+                while let Some(update) = updates.next().await {
+                    let shown = this.update(cx, |this, cx| {
+                        if let Some(menu) = &mut this.namespace_menu {
+                            menu.update(update, cx);
+                            cx.notify();
+                        }
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search namespaces"));
+        let query_changes = cx.subscribe(&input, |this, _, event, cx| {
+            if let (InputEvent::Change, Some(menu)) = (event, &mut this.namespace_menu) {
+                menu.moved = false;
+                menu.refresh(None, cx);
+                cx.notify();
+            }
+        });
+        let from = window.focused(cx);
+        let focus = cx.focus_handle();
+        let focus_out = cx.on_focus_out(&focus, window, |_, _, window, cx| {
+            // As for the picker: another app in front is no reason to close.
+            if window.is_window_active() {
+                cx.defer_in(window, |this, window, cx| {
+                    this.close_namespace_menu(window, cx)
+                });
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let mut menu = NamespaceMenu {
+            input,
+            focus,
+            scroll: UniformListScrollHandle::new(),
+            from,
+            current,
+            ticked,
+            touched: false,
+            known,
+            listed: None,
+            trouble,
+            choices: Vec::new(),
+            highlight: 0,
+            moved: false,
+            _task: task,
+            _query_changes: query_changes,
+            _focus_out: focus_out,
+        };
+        menu.refresh(Some(first), cx);
+        self.namespace_menu = Some(menu);
+        cx.notify();
+    }
+
+    /// What the menu of namespaces offers, `None` for all of them, and which of
+    /// them Enter would choose.
+    pub fn namespace_menu(&self) -> Option<(&[Option<String>], usize)> {
+        let menu = self.namespace_menu.as_ref()?;
+        Some((&menu.choices, menu.highlight))
+    }
+
+    /// The names ticked in the menu of namespaces.
+    pub fn ticked_namespaces(&self) -> Option<&BTreeSet<String>> {
+        self.namespace_menu.as_ref().map(|menu| &menu.ticked)
+    }
+
+    pub(crate) fn namespace_rows(
+        &self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui_kit::Stateful<Div>> {
+        let menu = self.namespace_menu.as_ref();
+        menu.map_or_else(Vec::new, |menu| menu.rows(range, cx))
+    }
+
+    pub(crate) fn focus_namespace_query(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.namespace_menu {
+            menu.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    pub(crate) fn close_namespace_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.namespace_menu.take() else {
+            return;
+        };
+        // Unless something else was given the keys meanwhile.
+        if menu.input.focus_handle(cx).is_focused(window) {
+            match menu.from {
+                Some(from) => from.focus(window, cx),
+                None => self.focus_resources(window, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shows the kind on screen in `scope`.
+    pub fn choose_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_namespace_menu(window, cx);
+        let origin = self.origin();
+        let ticket = origin.and_then(|origin| self.session.choose_scope(origin, scope));
+        if ticket.is_some() {
+            self.finish_selection(ticket, true, cx);
+            self.table_focus.focus(window, cx);
+        }
+    }
+
+    fn choose_namespace_action(
+        &mut self,
+        _: &ChooseNamespace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_namespace_menu(window, cx);
+    }
+
     fn menu_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.namespace_menu {
+            if let Some(to) = Self::step(Some(menu.highlight), menu.choices.len(), down) {
+                menu.highlight = to;
+                menu.moved = true;
+                menu.show_highlight();
+            }
+            return cx.notify();
+        }
         let count = self.contexts.len();
         let Some(menu) = &mut self.context_menu else {
             return;
@@ -896,8 +1142,27 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(menu) = &self.context_menu {
+        if let Some(menu) = &self.namespace_menu {
+            if let Some(scope) = menu.confirmed(cx) {
+                self.choose_scope(scope, window, cx);
+            }
+        } else if let Some(menu) = &self.context_menu {
             self.choose_from_menu(menu.highlight, window, cx);
+        }
+    }
+
+    pub(crate) fn menu_toggle(&mut self, _: &MenuToggle, _: &mut Window, cx: &mut Context<Self>) {
+        // All namespaces have no box: Space there must not cost the ticks.
+        let choice = self.namespace_menu.as_ref().and_then(|m| m.highlighted());
+        if let Some(name) = choice.flatten() {
+            self.tick_namespace(name, cx);
+        }
+    }
+
+    pub(crate) fn tick_namespace(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.namespace_menu {
+            menu.toggle(name, cx);
+            cx.notify();
         }
     }
 
@@ -908,6 +1173,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.escape_held = true;
+        self.close_namespace_menu(window, cx);
         self.close_context_menu(window, cx);
     }
 
@@ -979,6 +1245,7 @@ impl Shell {
         self.backend = None;
         self.picker = None;
         self.context_menu = None;
+        self.namespace_menu = None;
         self.clear_highlights();
     }
 
@@ -1049,8 +1316,9 @@ impl Shell {
         let (Some(backend), Some(nav)) = (self.backend.clone(), self.session.navigation()) else {
             return;
         };
-        let namespace = nav.request_namespace().map(str::to_owned);
-        let mut updates = backend.watch(&nav.selected, namespace.as_deref());
+        let namespaces = nav.request_namespaces();
+        let several = namespaces.len() > 1;
+        let mut updates = watch_together(&*backend, &nav.selected, &namespaces);
         self.list_task = Some(cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
                 let applied = this.update(cx, |this, cx| {
@@ -1061,6 +1329,10 @@ impl Shell {
                 });
                 if applied.is_err() {
                     break;
+                }
+                if several {
+                    // Each watch is paced, but not all of them together.
+                    cx.background_executor().timer(SEVERAL_PAUSE).await;
                 }
             }
         }));
@@ -1766,6 +2038,7 @@ impl Shell {
                 self.restore_picker_focus(window, cx);
             }
             self.close_context_menu(window, cx);
+            self.close_namespace_menu(window, cx);
             // Right after a shell was left, nothing in Resources has them yet.
             if !self.landing_focus.is_focused(window) {
                 // The question about a container was asked from the panel.
@@ -2667,29 +2940,7 @@ impl Shell {
                 self.context_menu.is_some(),
                 cx,
             ))
-            .child(self.anchor())
-        });
-        let namespace = self.session.navigation().map(|nav| {
-            let label = format!("NS · {}", nav.namespace);
-            if let Some(resource) = items.iter().find(|r| r.is_namespace()).cloned() {
-                sidebar::kind(
-                    items.len(),
-                    &resource,
-                    label,
-                    nav.selected.is_namespace(),
-                    "namespace-button".into(),
-                    cx,
-                )
-                .on_click(cx.listener(once(move |this, window, cx| {
-                    if !this.swallowed_click() {
-                        this.select(resource.clone(), cx);
-                        this.table_focus.focus(window, cx);
-                    }
-                })))
-                .into_any_element()
-            } else {
-                div().flex_none().truncate().child(label).into_any_element()
-            }
+            .child(Self::anchor(&self.menu_anchor))
         });
         let sidebar = v_flex()
             .flex_none()
@@ -2697,7 +2948,6 @@ impl Shell {
             .h_full()
             .px(px(8.))
             .children(context.map(|context| div().flex_none().child(context)))
-            .children(namespace)
             .child(
                 v_flex()
                     .id("sidebar")
@@ -2715,7 +2965,9 @@ impl Shell {
         // A disconnect before the first list has read nothing yet.
         let read = match self.session.list() {
             ListState::Ready(_) | ListState::WatchDenied { .. } => true,
-            ListState::Disconnected { rows, .. } => !rows.is_empty(),
+            ListState::Disconnected { rows, .. } | ListState::Partial { rows, .. } => {
+                !rows.is_empty()
+            }
             _ => false,
         };
         if self.scroll_row.get() && read {
@@ -2758,7 +3010,20 @@ impl Shell {
             || matches!(self.session.list(), ListState::Failed(_));
         let banner = stale_banner(&self.session);
         let selected = chosen.as_ref();
-        let layout = Rc::new(layout(self.table_width(window), selected, rows));
+        let width = self.table_width(window);
+        let nav = self.session.navigation();
+        let namespaces = nav.is_some_and(|nav| nav.mixes_namespaces());
+        let layout = Rc::new(layout(width, selected, rows, namespaces));
+        let namespace = nav.filter(|nav| nav.selected.namespaced).map(|nav| {
+            let open = self.namespace_menu.is_some();
+            namespace_menu::field(&nav.scope, open, width * 0.45, cx)
+                .child(Self::anchor(&self.namespace_anchor))
+                .on_click(cx.listener(once(|this, window, cx| {
+                    if !this.swallowed_click() {
+                        this.open_namespace_menu(window, cx);
+                    }
+                })))
+        });
         let table = v_flex()
             .debug_selector(|| "resource-table".into())
             .track_focus(&self.table_focus)
@@ -2771,7 +3036,9 @@ impl Shell {
             .flex_1()
             .min_w(px(120.))
             .h_full()
-            .children(selected.map(|kind| table::title(heading(kind, &items, rows), read, cx)))
+            .children(
+                selected.map(|kind| table::title(heading(kind, &items, rows), read, namespace, cx)),
+            )
             .child(table::head(&layout, rows, cx))
             .children(banner.map(|text| note("stale-banner", Level::Warning, text, cx)))
             .children(
@@ -2868,7 +3135,13 @@ impl Shell {
         (range.start.min(end)..end)
             .map(|ix| {
                 let row = &rows[ix];
-                let name = row.name.clone();
+                // Two may share a name, and only the namespace tells them apart.
+                let name = match &row.namespace {
+                    Some(namespace) if layout.namespace.is_some() => {
+                        format!("{namespace}/{}", row.name)
+                    }
+                    _ => row.name.clone(),
+                };
                 let key = row.key().into_owned();
                 let said = cells(row, kind, opens, now);
                 h_flex()
@@ -3257,8 +3530,8 @@ fn details_width(window: &Window) -> Pixels {
 
 impl Shell {
     /// Notes where its parent is, for the menu to open below it.
-    fn anchor(&self) -> impl IntoElement + use<> {
-        let at = self.menu_anchor.clone();
+    fn anchor(at: &Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement + use<> {
+        let at = at.clone();
         canvas(move |bounds, _, _| at.set(bounds), |_, _, _, _| ())
             .absolute()
             // Without this it would lie after its siblings, not over its parent.
@@ -3302,7 +3575,7 @@ impl Render for Shell {
                     self.context_menu.is_some(),
                     rgb(palette(cx).glass_dim).into(),
                 ))
-                .child(self.anchor())
+                .child(Self::anchor(&self.menu_anchor))
         });
         let help = icon_button(
             "title-keys",
@@ -3331,6 +3604,12 @@ impl Render for Shell {
             .w(context_menu::width(at.size.width))
             .left(at.left())
             .top(at.bottom() + px(4.))
+        });
+        let namespace_menu = self.namespace_menu.as_ref().map(|menu| {
+            let at = self.namespace_anchor.get();
+            // The anchor lies within the border of the field.
+            let left = (at.right() + px(1.) - namespace_menu::WIDTH).max(px(PICKER_MARGIN));
+            menu.render(window, cx).left(left).top(at.bottom() + px(4.))
         });
         let hints = self.key_hints.as_ref().map(|hints| {
             let leaving = hints.leaving;
@@ -3466,6 +3745,7 @@ impl Render for Shell {
                 h_flex()
                     .key_context("ResourceView")
                     .on_action(cx.listener(Self::open_picker))
+                    .on_action(cx.listener(Self::choose_namespace_action))
                     .flex_1()
                     .min_h_0()
                     .pr(px(6.))
@@ -3491,5 +3771,11 @@ impl Render for Shell {
             .children(picker)
             .children(menu.is_some().then(|| ContextMenu::backdrop(cx)))
             .children(menu)
+            .children(
+                namespace_menu
+                    .is_some()
+                    .then(|| NamespaceMenu::backdrop(cx)),
+            )
+            .children(namespace_menu)
     }
 }

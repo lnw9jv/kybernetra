@@ -49,6 +49,7 @@ mod tests {
     fn every_icon_of_a_button_can_be_drawn() {
         let views = [
             include_str!("logs.rs"),
+            include_str!("namespace_menu.rs"),
             include_str!("shell.rs"),
             include_str!("terminal.rs"),
             include_str!("ui.rs"),

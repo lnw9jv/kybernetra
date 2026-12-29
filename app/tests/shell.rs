@@ -18,7 +18,7 @@ async fn shell_starts_in_staging_payments_deployments(cx: &mut TestAppContext) {
     shell.read_with(&cx, |shell, _| {
         let nav = shell.navigation().expect("connected");
         assert_eq!(nav.context, "staging (demo)");
-        assert_eq!(nav.request_namespace(), Some("payments"));
+        assert_eq!(nav.request_namespaces(), [Some("payments")]);
         assert_eq!(nav.selected.plural, "deployments");
     });
 }
@@ -36,7 +36,7 @@ async fn sidebar_select_updates_table_rows(cx: &mut TestAppContext) {
     shell.read_with(&cx, |shell, _| {
         let nav = shell.navigation().expect("connected");
         assert_eq!(nav.selected.plural, "configmaps");
-        assert_eq!(nav.request_namespace(), Some("payments"));
+        assert_eq!(nav.request_namespaces(), [Some("payments")]);
         assert_eq!(nav.context, "staging (demo)");
         let ListState::Ready(rows) = shell.session().list() else {
             panic!("rows not loaded: {:?}", shell.session().list());

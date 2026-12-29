@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::catalog::Resource;
 use crate::columns::Extra;
 use crate::health::Health;
-use crate::navigation::Navigation;
+use crate::navigation::{Navigation, Scope};
 use crate::topology::{Branch, ObjectRef, Snapshot, TopologyError, resolve};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -124,6 +124,34 @@ pub enum WatchUpdate {
     /// The list was read but watching it is refused: its rows are still the
     /// user's to see, though they will not change. Carries what was refused.
     WatchDenied(String),
+    /// Of several namespaces read together, some have trouble. The rows are of
+    /// all that could be read.
+    Partial {
+        rows: Vec<Row>,
+        troubles: Vec<Trouble>,
+    },
+}
+
+/// What is wrong with one of several namespaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trouble {
+    pub namespace: String,
+    pub why: Why,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Its last rows stay when it is only disconnected, and are dropped otherwise.
+    Failed(Failure),
+    /// Its rows will not change; see [`WatchUpdate::WatchDenied`].
+    NotWatched,
+}
+
+impl Trouble {
+    /// Whether the watch tries again by itself.
+    pub fn is_retried(&self) -> bool {
+        matches!(self.why, Why::Failed(Failure::Disconnected(_)))
+    }
 }
 
 /// Proof that a result belongs to the latest request. Only [`Session`] makes them.
@@ -133,7 +161,7 @@ pub struct Ticket(u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub context: String,
-    pub namespace: String,
+    pub scope: Scope,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -161,6 +189,11 @@ pub enum ListState {
         rows: Vec<Row>,
         reason: String,
     },
+    /// See [`WatchUpdate::Partial`].
+    Partial {
+        rows: Vec<Row>,
+        troubles: Vec<Trouble>,
+    },
     Failed(Failure),
 }
 
@@ -175,7 +208,7 @@ pub struct Session {
     /// A default chosen by `default_kind` does not replace it.
     remembered: Option<Resource>,
     namespace_return: Option<Resource>,
-    /// The user picked the namespace, so a reconnect must not replace it.
+    /// The user picked the scope, so a reconnect must not replace it.
     namespace_chosen: bool,
     next: u64,
     catalog_ticket: Option<Ticket>,
@@ -268,7 +301,7 @@ impl Session {
         self.namespace_return = None;
         self.begin(Target {
             context: context.into(),
-            namespace: namespace.into(),
+            scope: Scope::one(namespace),
         })
     }
 
@@ -280,7 +313,7 @@ impl Session {
             return;
         }
         if let Some(target) = &mut self.target {
-            target.namespace = namespace.into();
+            target.scope = Scope::one(namespace);
         }
     }
 
@@ -317,7 +350,7 @@ impl Session {
         let target = self.target.as_ref()?;
         self.nav = Some(Navigation {
             context: target.context.clone(),
-            namespace: target.namespace.clone(),
+            scope: target.scope.clone(),
             selected,
         });
         Some(self.begin_list())
@@ -340,11 +373,7 @@ impl Session {
         if nav.selected.same_kind(&resource) {
             // The failed watch has ended; choosing the kind again is the way
             // to try once more without reloading the catalog.
-            return matches!(
-                self.list,
-                ListState::Failed(_) | ListState::WatchDenied { .. }
-            )
-            .then(|| self.begin_list());
+            return self.ended().then(|| self.begin_list());
         }
         if !resource.namespaced && nav.selected.namespaced {
             self.namespace_return = Some(nav.selected.clone());
@@ -358,7 +387,8 @@ impl Session {
         match self.list() {
             ListState::Ready(rows)
             | ListState::Disconnected { rows, .. }
-            | ListState::WatchDenied { rows, .. } => rows,
+            | ListState::WatchDenied { rows, .. }
+            | ListState::Partial { rows, .. } => rows,
             _ => &[],
         }
     }
@@ -377,9 +407,8 @@ impl Session {
         let CatalogState::Ready(items) = &self.catalog else {
             return None;
         };
-        let nav = self.nav.as_mut()?;
-        nav.namespace.clone_from(&name);
-        self.target.as_mut()?.namespace = name;
+        self.nav.as_mut()?.scope = Scope::one(name.as_str());
+        self.target.as_mut()?.scope = Scope::one(name);
         self.namespace_chosen = true;
         // A reconnect discovers again, so the kind left behind may be gone.
         let back = self.namespace_return.take().and_then(|left| {
@@ -401,6 +430,32 @@ impl Session {
         Some(self.begin_list())
     }
 
+    /// Lists the kind on screen in `scope`. `None` when `origin` is stale, the kind
+    /// is cluster-scoped, or the list of that scope is already running.
+    pub fn choose_scope(&mut self, origin: Ticket, scope: Scope) -> Option<Ticket> {
+        if !self.accepts(origin) {
+            return None;
+        }
+        let nav = self.nav.as_mut().filter(|nav| nav.selected.namespaced)?;
+        self.namespace_chosen = true; // even when it is the one in use
+        if nav.scope == scope {
+            return self.ended().then(|| self.begin_list());
+        }
+        nav.scope.clone_from(&scope);
+        self.target.as_mut()?.scope = scope;
+        self.clear_detail(); // its object may not be in the new list
+        Some(self.begin_list())
+    }
+
+    /// Whether a watch gave up, so that choosing the same again retries it.
+    fn ended(&self) -> bool {
+        match &self.list {
+            ListState::Failed(_) | ListState::WatchDenied { .. } => true,
+            ListState::Partial { troubles, .. } => troubles.iter().any(|t| !t.is_retried()),
+            _ => false,
+        }
+    }
+
     /// Returns `false`, changing nothing, when `ticket` is not the latest list request.
     pub fn apply_list(&mut self, ticket: Ticket, update: WatchUpdate) -> bool {
         if self.list_ticket != Some(ticket) {
@@ -410,6 +465,16 @@ impl Session {
             WatchUpdate::Snapshot(rows) => {
                 self.reconcile_detail(&rows);
                 ListState::Ready(rows)
+            }
+            WatchUpdate::Partial { rows, troubles } => {
+                // Rows missing from a namespace in trouble prove nothing.
+                let shown = self.detail.as_ref().map(|detail| detail.source());
+                let known =
+                    shown.is_some_and(|o| troubles.iter().all(|t| t.namespace != o.namespace));
+                if known {
+                    self.reconcile_detail(&rows);
+                }
+                ListState::Partial { rows, troubles }
             }
             WatchUpdate::Failed(Failure::Disconnected(reason)) => {
                 let rows = match std::mem::take(&mut self.list) {
@@ -494,17 +559,11 @@ impl Session {
     /// The row of `object` in the current table.
     pub fn row_of(&self, object: &ObjectRef) -> Option<&Row> {
         let nav = self.nav.as_ref()?;
-        let (ListState::Ready(rows)
-        | ListState::Disconnected { rows, .. }
-        | ListState::WatchDenied { rows, .. }) = &self.list
-        else {
-            return None;
-        };
         let listed = !object.name.is_empty()
             && !object.uid.is_empty()
             && nav.selected.same_kind(&object.resource)
-            && nav.namespace == object.namespace;
-        rows.iter().filter(|_| listed).find(|row| {
+            && nav.scope.contains(&object.namespace);
+        self.rows().iter().filter(|_| listed).find(|row| {
             row.name == object.name
                 && row.uid == object.uid
                 && row.namespace.as_deref() == Some(object.namespace.as_str())

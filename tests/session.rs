@@ -4,7 +4,12 @@ use common::ApplyCatalog as _;
 use std::sync::Arc;
 
 use kybernetra::catalog::Resource;
-use kybernetra::session::{CatalogState, Failure, ListState, Row, Session, Skipped, WatchUpdate};
+use kybernetra::navigation::Scope;
+use kybernetra::session::{
+    CatalogState, DetailState, Failure, ListState, Row, Session, Skipped, Ticket, Trouble,
+    WatchUpdate, Why,
+};
+use kybernetra::topology::ObjectRef;
 
 fn kind(group: &str, plural: &str, namespaced: bool) -> Resource {
     common::resource(group, plural, plural, &[], namespaced)
@@ -244,7 +249,7 @@ fn choose_context_resets_navigation_and_list() {
     assert!(matches!(session.catalog(), CatalogState::Loading));
     let target = session.target().expect("target");
     assert_eq!(
-        (target.context.as_str(), target.namespace.as_str()),
+        (target.context.as_str(), target.scope.title().as_str()),
         ("b", "other")
     );
 }
@@ -408,9 +413,9 @@ fn cluster_scoped_kind_keeps_namespace() {
     let (mut session, _) = loaded(&[common::deployments(), common::nodes()]);
     session.select(common::nodes());
 
-    assert_eq!(session.navigation().unwrap().request_namespace(), None);
-    assert_eq!(session.target().unwrap().namespace, "ns");
-    assert_eq!(session.navigation().unwrap().namespace, "ns");
+    assert_eq!(session.navigation().unwrap().request_namespaces(), [None]);
+    assert_eq!(session.target().unwrap().scope, Scope::one("ns"));
+    assert_eq!(session.navigation().unwrap().scope, Scope::one("ns"));
 }
 
 #[test]
@@ -1143,7 +1148,7 @@ fn a_connection_names_the_namespace_until_its_catalog_arrives() {
     let mut session = Session::default();
     let stale = session.choose_context("a", "payments");
     let ticket = session.retry().expect("a target");
-    let namespace = |s: &Session| s.target().expect("target").namespace.clone();
+    let namespace = |s: &Session| s.target().expect("target").scope.title();
 
     session.set_namespace(stale, "orders");
     assert_eq!(namespace(&session), "payments", "a stale connection");
@@ -1151,7 +1156,10 @@ fn a_connection_names_the_namespace_until_its_catalog_arrives() {
     session.set_namespace(ticket, "orders");
     session.apply_catalog(ticket, catalog(&[common::deployments()]));
     assert_eq!(namespace(&session), "orders");
-    assert_eq!(session.navigation().expect("nav").namespace, "orders");
+    assert_eq!(
+        session.navigation().expect("nav").scope,
+        Scope::one("orders")
+    );
 
     session.set_namespace(ticket, "late");
     assert_eq!(namespace(&session), "orders", "the catalog is in");
@@ -1179,14 +1187,14 @@ fn only_a_current_core_namespace_row_can_switch_scope() {
     assert!(!session.apply_list(old, snapshot()));
     assert!(!session.apply_list(list, snapshot()));
     assert_eq!(
-        session.navigation().unwrap().request_namespace(),
-        Some("payments")
+        session.navigation().unwrap().request_namespaces(),
+        [Some("payments")]
     );
     let next = session.choose_context("b", "default");
     let list = session.apply_catalog(next, catalog(&[ns])).unwrap();
     session.apply_list(list, snapshot());
     assert!(session.choose_namespace(origin, "uid-payments").is_none());
-    assert_eq!(session.target().unwrap().namespace, "default");
+    assert_eq!(session.target().unwrap().scope, Scope::one("default"));
 }
 
 #[test]
@@ -1216,8 +1224,8 @@ fn choosing_a_namespace_returns_to_the_last_namespaced_kind() {
         .unwrap();
     assert!(session.shows_kind(&pods));
     assert_eq!(
-        session.navigation().unwrap().request_namespace(),
-        Some("payments")
+        session.navigation().unwrap().request_namespaces(),
+        [Some("payments")]
     );
 }
 
@@ -1258,4 +1266,148 @@ fn a_retry_in_namespaces_still_returns_to_the_kind_left_behind() {
     let gone = [common::deployments(), pods, all[3].clone()];
     assert_eq!(choose(&gone, false), "deployments", "no longer discovered");
     assert_eq!(choose(&all, true), "deployments", "not another context's");
+}
+
+fn in_namespace(namespace: &str, name: &str) -> Row {
+    Row {
+        namespace: Some(namespace.into()),
+        uid: format!("uid-{namespace}-{name}"),
+        ..row(name)
+    }
+}
+
+/// `x` in `ns` and in `other`, on screen together.
+fn all_namespaces(items: &[Resource]) -> (Session, Ticket) {
+    let (mut session, old) = loaded(items);
+    let origin = session.origin().expect("origin");
+    let list = session
+        .choose_scope(origin, Scope::All)
+        .expect("a new list");
+    assert!(!session.apply_list(old, WatchUpdate::Snapshot(vec![])));
+    let rows = vec![in_namespace("ns", "x"), in_namespace("other", "x")];
+    assert!(session.apply_list(list, WatchUpdate::Snapshot(rows)));
+    (session, origin)
+}
+
+#[test]
+fn a_row_of_all_namespaces_keeps_its_own() {
+    let (mut session, origin) = all_namespaces(&[common::deployments()]);
+    assert!(session.navigation().unwrap().mixes_namespaces());
+    for namespace in ["ns", "other"] {
+        let source = session.object_ref(&in_namespace(namespace, "x")).unwrap();
+        assert_eq!(source.namespace, namespace);
+        assert!(session.open_object(origin, source.clone()).is_some());
+        assert_eq!(session.detail().unwrap().source(), &source);
+    }
+    let list = session.choose_scope(origin, Scope::one("other")).unwrap();
+    assert!(session.detail().is_none(), "another scope ends the trail");
+    session.apply_list(
+        list,
+        WatchUpdate::Snapshot(vec![in_namespace("other", "x")]),
+    );
+    let gone = ObjectRef {
+        resource: common::deployments(),
+        namespace: "ns".into(),
+        name: "x".into(),
+        uid: "uid-ns-x".into(),
+    };
+    assert!(session.open_object(origin, gone).is_none());
+}
+
+#[test]
+fn a_same_named_object_elsewhere_does_not_stand_in_for_one_that_went() {
+    let (mut session, _) = loaded(&[common::deployments()]);
+    let origin = session.origin().unwrap();
+    let list = session.choose_scope(origin, Scope::All).unwrap();
+    let other = in_namespace("other", "x");
+    let both = vec![in_namespace("ns", "x"), other.clone()];
+    session.apply_list(list, WatchUpdate::Snapshot(both));
+    let source = session.object_ref(&in_namespace("ns", "x")).unwrap();
+    session.open_object(origin, source.clone()).unwrap();
+    session.apply_list(list, WatchUpdate::Snapshot(vec![other]));
+    assert_eq!(session.detail(), Some(&DetailState::Gone(source)));
+}
+
+#[test]
+fn all_namespaces_outlive_another_kind_and_a_retry_but_not_a_context() {
+    let items = [common::deployments(), common::configmaps(), common::nodes()];
+    let (mut session, _) = all_namespaces(&items);
+    let all = |s: &Session| s.navigation().unwrap().mixes_namespaces();
+    session.select(common::nodes()).unwrap();
+    assert!(!all(&session), "nodes have no namespace");
+    session.select(common::configmaps()).unwrap();
+    assert!(all(&session));
+
+    let ticket = session.retry().unwrap();
+    session.set_namespace(ticket, "moved");
+    session.apply_catalog(ticket, catalog(&items)).unwrap();
+    assert!(all(&session));
+
+    let ticket = session.choose_context("b", "own");
+    session.apply_catalog(ticket, catalog(&items)).unwrap();
+    assert_eq!(
+        session.navigation().unwrap().request_namespaces(),
+        [Some("own")]
+    );
+}
+
+#[test]
+fn a_scope_is_chosen_only_on_the_current_screen_of_a_namespaced_kind() {
+    let items = [common::deployments(), common::nodes()];
+    let (mut session, list) = loaded(&items);
+    let origin = session.origin().unwrap();
+    // The one in use: nothing to list again, but a retry must now keep it.
+    assert!(session.choose_scope(origin, Scope::one("ns")).is_none());
+    session.apply_list(
+        list,
+        WatchUpdate::Failed(Failure::Forbidden("cannot list".into())),
+    );
+    assert!(session.choose_scope(origin, Scope::one("ns")).is_some());
+    session.select(common::nodes()).unwrap();
+    assert!(session.choose_scope(origin, Scope::All).is_none());
+
+    let ticket = session.retry().unwrap();
+    session.set_namespace(ticket, "moved");
+    session.apply_catalog(ticket, catalog(&items)).unwrap();
+    assert_eq!(session.navigation().unwrap().scope, Scope::one("ns"));
+    session.select(common::deployments());
+    assert!(
+        session.choose_scope(origin, Scope::All).is_none(),
+        "stale origin"
+    );
+}
+
+/// The panel shows `ns/x`, of a table of `ns` and `other`.
+#[test]
+fn an_object_is_gone_only_when_its_own_namespace_was_read() {
+    let (mut session, _) = loaded(&[common::deployments()]);
+    let origin = session.origin().unwrap();
+    let both = Scope::of(["ns".into(), "other".into()].into()).unwrap();
+    let list = session.choose_scope(origin, both.clone()).unwrap();
+    let mine = in_namespace("ns", "x");
+    let rows = vec![mine.clone(), in_namespace("other", "x")];
+    session.apply_list(list, WatchUpdate::Snapshot(rows));
+    let source = session.object_ref(&mine).unwrap();
+    session.open_object(origin, source.clone()).unwrap();
+
+    let without = |namespace: &str, failure| WatchUpdate::Partial {
+        rows: vec![],
+        troubles: vec![Trouble {
+            namespace: namespace.into(),
+            why: Why::Failed(failure),
+        }],
+    };
+    let down = Failure::Disconnected("reset".into());
+    session.apply_list(list, without("ns", down.clone()));
+    assert_eq!(
+        session.detail(),
+        Some(&DetailState::Loading(source.clone()))
+    );
+    assert!(session.choose_scope(origin, both.clone()).is_none());
+    session.apply_list(list, without("other", down));
+    assert_eq!(session.detail(), Some(&DetailState::Gone(source)));
+
+    // One that gave up is tried again by choosing the same.
+    session.apply_list(list, without("ns", Failure::Forbidden("no".into())));
+    assert!(session.choose_scope(origin, both).is_some());
 }

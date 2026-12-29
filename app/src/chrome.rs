@@ -96,7 +96,7 @@ pub(crate) fn fill(cx: &App) -> Hsla {
 pub struct Place {
     pub context: Option<String>,
     /// The one being connected to, even before the catalog loads or when it
-    /// fails. `None` for a cluster-scoped kind.
+    /// fails, or what several are called. `None` for a cluster-scoped kind.
     pub namespace: Option<String>,
     pub kind: Option<String>,
 }
@@ -111,10 +111,10 @@ pub fn place(session: &Session) -> Place {
     };
     let (namespace, kind) = match session.navigation() {
         Some(nav) => (
-            nav.request_namespace().map(str::to_owned),
+            nav.selected.namespaced.then(|| nav.scope.title()),
             Some(kind_title(&nav.selected, items)),
         ),
-        None => (Some(target.namespace.clone()), None),
+        None => (Some(target.scope.title()), None),
     };
     Place {
         context: Some(target.context.clone()),
@@ -130,6 +130,14 @@ pub fn list_state(session: &Session) -> (&'static str, Level) {
         (_, ListState::Ready(_)) => ("Live", Level::Good),
         (_, ListState::Disconnected { .. }) => ("Reconnecting", Level::Warning),
         (_, ListState::WatchDenied { .. }) => ("Not updating", Level::Warning),
+        (_, ListState::Partial { troubles, .. }) => {
+            let state = if troubles.iter().any(|trouble| trouble.is_retried()) {
+                "Reconnecting"
+            } else {
+                "Incomplete"
+            };
+            (state, Level::Warning)
+        }
         // Discovery is done and found nothing to list.
         (CatalogState::Ready(_), ListState::Idle) => ("Nothing to list", Level::Neutral),
         _ => ("Connecting", Level::Neutral),

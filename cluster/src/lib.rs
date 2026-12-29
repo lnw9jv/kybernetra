@@ -19,9 +19,11 @@ use kybernetra::topology::{
 
 pub mod kube;
 mod manifest;
+mod merged;
 pub mod mock;
 mod router;
 
+pub use merged::watch_together;
 pub use router::Router;
 
 fn validate_source(source: &ObjectRef) -> Result<(), TopologyError> {

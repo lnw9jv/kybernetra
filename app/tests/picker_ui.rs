@@ -70,7 +70,7 @@ async fn typed_cm_enter_opens_configmaps(cx: &mut TestAppContext) {
         let nav = shell.navigation().expect("connected");
         assert_eq!(nav.selected.plural, "configmaps");
         assert_eq!(nav.context, "staging (demo)");
-        assert_eq!(nav.request_namespace(), Some("payments"));
+        assert_eq!(nav.request_namespaces(), [Some("payments")]);
     });
     let focused = cx.update(|window, cx| shell.read(cx).table_focus().is_focused(window));
     assert!(focused, "a confirmed kind change focuses the table");
@@ -375,7 +375,7 @@ async fn demo_aliases_open_rs_and_svc(cx: &mut TestAppContext) {
     shell.read_with(&cx, |shell, _| {
         let nav = shell.navigation().expect("connected");
         assert_eq!(nav.context, "staging (demo)");
-        assert_eq!(nav.request_namespace(), Some("payments"));
+        assert_eq!(nav.request_namespaces(), [Some("payments")]);
     });
 }
 
@@ -528,8 +528,9 @@ async fn namespace_selection_changes_the_watch(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(":");
     cx.simulate_input("cm");
     cx.simulate_keystrokes("enter");
-    let button = cx.debug_bounds("namespace-button").unwrap();
-    common::click_at(&mut cx, button.center(), 1);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("ns");
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(cluster.watches().last(), Some(&("namespaces".into(), None)));
     cx.simulate_keystrokes("down enter");

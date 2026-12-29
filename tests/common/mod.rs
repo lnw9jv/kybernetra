@@ -48,7 +48,7 @@ pub fn fixtures() -> Vec<Resource> {
 pub fn staging_payments() -> Navigation {
     Navigation {
         context: "staging".into(),
-        namespace: "payments".into(),
+        scope: kybernetra::navigation::Scope::one("payments"),
         selected: deployments(),
     }
 }

@@ -49,6 +49,14 @@ ready and what is wrong. Lists update as resources change. If a
 disconnect is detected, the last known rows stay visible while the app
 reconnects.
 
+The field over the table shows which namespace it lists. Click it or press `n` to
+choose another, or all namespaces at once. To see several together, up to ten, tick
+their boxes or press Space on each, then press Enter. If some of them cannot be read,
+a line over the rows names them and the others are still shown. The field starts as the context's own, or
+`default`. Type to search the list. If you may not list namespaces, type the full
+name of yours instead. Cmd-R and going to another kind keep your choice; another
+context starts with its own.
+
 ### Permissions it needs
 
 Browsing only reads. This Role covers the whole path from a Deployment to its
@@ -77,6 +85,11 @@ list needs `list` and `watch`, through a ClusterRole if it is cluster-scoped.
 Finding out which kinds exist uses API discovery, which Kubernetes allows every
 signed-in user by default. A kind you may not read says "Access denied"; the
 rest keeps working.
+
+Showing all namespaces at once needs `list` and `watch` on the kind through a
+ClusterRole and a ClusterRoleBinding. The menu of namespaces needs the same on
+`namespaces`. Without them, choose or type the names of yours: several namespaces are
+read one by one, so a Role in each is enough.
 
 Changing an object as YAML needs `get` and `update` on its kind. Grant it
 separately, and only where you mean to edit. For ConfigMaps:
@@ -139,9 +152,8 @@ are.
 - Columns that `kubectl get` shows only with `-o wide` are left out. In a narrow
   window, so are those there is no room for.
 - The Pods of a node are counted every 30 seconds, without those that have finished.
-- One namespace at a time. It starts as the context's own, or `default`. To choose
-  another, type `:ns` or click the namespace below the context; this needs
-  permission to list namespaces. Cmd-R keeps your choice.
+- The table lists up to ten namespaces, or all of them. The choice is forgotten when
+  the app closes.
 - Relationships are read for Deployments, ReplicaSets and Pods. They are a
   snapshot; press `r` to read them again.
 - Credential plugins that need a terminal or a prompt are not supported. Cloud
