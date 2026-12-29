@@ -51,8 +51,10 @@ struct State {
     forbidden: HashSet<Key>,
     /// Kinds that may be listed in one namespace, but not in all.
     forbidden_in_all: HashSet<Key>,
-    /// Kinds whose next watch starts disconnected, with the reason.
-    offline: HashMap<Key, String>,
+    /// Kinds that may not be listed in this one namespace.
+    forbidden_in: HashSet<(Key, String)>,
+    /// Kinds whose next watch starts disconnected, with the reason, or silent.
+    offline: HashMap<Key, Option<String>>,
     /// The namespace the next connections report, as an edited kubeconfig would.
     namespace: Option<String>,
     watchers: Vec<Watcher>,
@@ -176,6 +178,12 @@ impl MockCluster {
         self.state().forbidden_in_all.insert(key(group, plural));
     }
 
+    /// New watches of this kind in `namespace` report `Forbidden` and end.
+    pub fn forbid_in(&self, group: &str, plural: &str, namespace: &str) {
+        let at = (key(group, plural), namespace.into());
+        self.state().forbidden_in.insert(at);
+    }
+
     /// Like [`forbid`](Self::forbid), and open watches of this kind fail now.
     pub fn revoke(&self, group: &str, plural: &str) {
         self.forbid(group, plural);
@@ -195,11 +203,28 @@ impl MockCluster {
             .retain(|w| w.key != key || w.tx.unbounded_send(failed.clone()).is_ok());
     }
 
+    /// Like [`disconnect`](Self::disconnect), for the watches of one namespace.
+    pub fn disconnect_in(&self, group: &str, plural: &str, namespace: &str, reason: &str) {
+        let key = key(group, plural);
+        let failed = WatchUpdate::Failed(Failure::Disconnected(reason.into()));
+        self.state().watchers.retain(|w| {
+            w.key != key
+                || w.namespace.as_deref() != Some(namespace)
+                || w.tx.unbounded_send(failed.clone()).is_ok()
+        });
+    }
+
     /// The next watch of this kind reports a dropped connection before its
     /// first rows; [`set_rows`](Self::set_rows) then delivers them.
     pub fn disconnect_next_watch(&self, group: &str, plural: &str, reason: &str) {
         let key = key(group, plural);
-        self.state().offline.insert(key, reason.into());
+        self.state().offline.insert(key, Some(reason.into()));
+    }
+
+    /// The next watch of this kind says nothing, as a slow cluster does, until
+    /// [`set_rows`](Self::set_rows).
+    pub fn silence_next_watch(&self, group: &str, plural: &str) {
+        self.state().offline.insert(key(group, plural), None);
     }
 
     /// Connections report `namespace` from now on, as a kubeconfig whose
@@ -642,7 +667,11 @@ impl Backend for MockCluster {
             .watches
             .push((resource.plural.clone(), namespace.map(str::to_owned)));
         let in_all = resource.namespaced && namespace.is_none();
-        if state.forbidden.contains(&key) || in_all && state.forbidden_in_all.contains(&key) {
+        let in_this = namespace.map(|namespace| (key.clone(), namespace.to_owned()));
+        if state.forbidden.contains(&key)
+            || in_all && state.forbidden_in_all.contains(&key)
+            || in_this.is_some_and(|at| state.forbidden_in.contains(&at))
+        {
             let what = format!("cannot watch {}", resource.plural);
             let failure = Failure::Forbidden(if in_all {
                 what + " in all namespaces"
@@ -655,15 +684,19 @@ impl Backend for MockCluster {
             // A cluster-scoped kind has no namespace to filter by.
             let namespace = namespace.filter(|_| resource.namespaced).map(str::to_owned);
             let first = match state.offline.remove(&key) {
-                Some(reason) => WatchUpdate::Failed(Failure::Disconnected(reason)),
-                None => WatchUpdate::Snapshot(
+                Some(reason) => {
+                    reason.map(|reason| WatchUpdate::Failed(Failure::Disconnected(reason)))
+                }
+                None => Some(WatchUpdate::Snapshot(
                     state
                         .rows
                         .get(&key)
                         .map_or_else(Vec::new, |rows| in_namespace(rows, namespace.as_deref())),
-                ),
+                )),
             };
-            let _ = tx.unbounded_send(first);
+            if let Some(first) = first {
+                let _ = tx.unbounded_send(first);
+            }
             state.watchers.push(Watcher { key, namespace, tx });
         }
         rx.boxed()

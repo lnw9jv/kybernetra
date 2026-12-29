@@ -1,4 +1,4 @@
-//! Choosing the namespace of the table, or all of them, from the field over it.
+//! Choosing the namespaces of the table, one, several or all, from the field over it.
 
 mod common;
 
@@ -141,9 +141,9 @@ async fn the_scope_stays_with_other_kinds_and_a_reconnect(cx: &mut TestAppContex
     cx.simulate_keystrokes("cmd-k");
     keys(&mut cx, "down enter");
     let namespace = shell.read_with(&cx, |shell, _| {
-        shell.session().target().unwrap().namespace.clone()
+        shell.session().target().unwrap().scope.title()
     });
-    assert_eq!(namespace.as_deref(), Some("payments"));
+    assert_eq!(namespace, "payments");
 }
 
 #[gpui_kit::test]
@@ -294,11 +294,11 @@ async fn a_late_list_moves_the_highlight_to_the_best_match(cx: &mut TestAppConte
         });
         cluster.set_rows("", "namespaces", rows.collect());
     };
-    let late = || cluster.disconnect_next_watch("", "namespaces", "late");
+    let late = || cluster.silence_next_watch("", "namespaces");
     late();
     keys(&mut cx, "n");
     type_in(&mut cx, "pay");
-    assert_eq!(menu(&shell, &cx), offers(&["payments", "pay"], 0));
+    assert_eq!(menu(&shell, &cx), offers(&["payments"], 0));
     listed(&["pay", "payments"]);
     cx.run_until_parked();
     assert_eq!(menu(&shell, &cx), offers(&["pay", "payments"], 0));
@@ -310,7 +310,7 @@ async fn a_late_list_moves_the_highlight_to_the_best_match(cx: &mut TestAppConte
     keys(&mut cx, "n");
     type_in(&mut cx, "a");
     keys(&mut cx, "down down");
-    assert_eq!(menu(&shell, &cx), offers(&["*", "pay", "payments", "a"], 2));
+    assert_eq!(menu(&shell, &cx), offers(&["*", "pay", "payments"], 2));
     listed(&["alpha", "pay", "payments"]);
     cx.run_until_parked();
     assert_eq!(
@@ -351,4 +351,366 @@ async fn a_log_and_a_terminal_are_of_the_pod_in_its_own_namespace(cx: &mut TestA
             ("default", "checkout-6f5c-qrstu")
         );
     }
+}
+
+/// `shared` in each of three namespaces, and only there.
+async fn open_three(cx: &mut TestAppContext) -> (Entity<Shell>, VisualTestContext, MockCluster) {
+    let (shell, cx, cluster) = open(cx).await;
+    let named = |name: &str| Row {
+        name: name.into(),
+        uid: format!("uid-{name}"),
+        ..Default::default()
+    };
+    let names = ["default", "orders", "payments"];
+    cluster.set_rows("", "namespaces", names.map(named).into());
+    cluster.set_rows("apps", "deployments", names.map(shared).into());
+    cx.run_until_parked();
+    (shell, cx, cluster)
+}
+
+fn shared(namespace: &str) -> Row {
+    Row {
+        name: "shared".into(),
+        namespace: Some(namespace.into()),
+        uid: format!("uid-{namespace}-shared"),
+        ..Default::default()
+    }
+}
+
+/// Several watches are shown together at most every 100 ms.
+fn wait(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+}
+
+fn ticked(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
+    shell.read_with(cx, |shell, _| {
+        Vec::from_iter(shell.ticked_namespaces().expect("a menu").clone())
+    })
+}
+
+/// The scope, and what is said over and in place of the rows.
+fn said(shell: &Entity<Shell>, cx: &VisualTestContext) -> (String, Option<String>, Option<String>) {
+    shell.read_with(cx, |shell, _| {
+        let session = shell.session();
+        (
+            session.target().unwrap().scope.title(),
+            kybernetra_app::shell::stale_banner(session),
+            kybernetra_app::shell::list_message(session),
+        )
+    })
+}
+
+/// The namespaces of the watches opened since the first `before`.
+fn watched(cluster: &MockCluster, before: usize) -> Vec<String> {
+    let watches = cluster.watches().split_off(before).into_iter();
+    watches.map(|(_, ns)| ns.unwrap_or("*".into())).collect()
+}
+
+#[gpui_kit::test]
+async fn two_of_three_namespaces_by_keyboard(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open_three(cx).await;
+    let idle = cluster.active_requests();
+    keys(&mut cx, "n");
+    assert_eq!(ticked(&shell, &cx), ["payments"], "the one in use");
+    // A tick survives another query, and Space never gets into it.
+    type_in(&mut cx, "def");
+    let before = cluster.watches().len();
+    keys(&mut cx, "space");
+    assert_eq!(menu(&shell, &cx), offers(&["default"], 0));
+    assert_eq!(ticked(&shell, &cx), ["default", "payments"]);
+    assert_eq!(shown(&shell, &cx), ["payments"], "nothing chosen yet");
+    assert_eq!(cluster.watches().len(), before);
+    keys(&mut cx, "enter");
+    assert_eq!(watched(&cluster, before), ["default", "payments"]);
+    assert_eq!(shown(&shell, &cx), ["default", "payments"]);
+    assert_eq!(said(&shell, &cx), ("2 namespaces".into(), None, None));
+    assert_eq!(cluster.active_requests(), idle + 1, "the old watch closed");
+
+    // Each `shared` is the one of its own namespace.
+    keys(&mut cx, "down enter");
+    assert_eq!(opened(&shell, &cx).as_deref(), Some("default/shared"));
+    keys(&mut cx, "escape down enter");
+    assert_eq!(opened(&shell, &cx).as_deref(), Some("payments/shared"));
+
+    // Opening the menu and pressing Enter keeps both, a moved highlight does not.
+    let before = cluster.watches().len();
+    keys(&mut cx, "n enter");
+    assert_eq!(said(&shell, &cx).0, "2 namespaces");
+    assert_eq!(watched(&cluster, before), ["*"], "only the menu's own");
+    keys(&mut cx, "n down enter");
+    assert_eq!(shown(&shell, &cx), ["orders"]);
+    assert_eq!(cluster.active_requests(), idle, "both watches closed");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn two_of_three_namespaces_by_mouse(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = open_three(cx).await;
+    click(&mut cx, "namespace-button");
+    assert!(cx.debug_bounds("namespace-show").is_none());
+    click(&mut cx, "namespace-tick-2");
+    click(&mut cx, "namespace-tick-3");
+    assert_eq!(ticked(&shell, &cx), ["orders"]);
+    click(&mut cx, "namespace-tick-1");
+    assert_eq!(shown(&shell, &cx), ["payments"], "nothing chosen yet");
+    click(&mut cx, "namespace-show");
+    assert_eq!(menu(&shell, &cx), None);
+    assert_eq!(shown(&shell, &cx), ["default", "orders"]);
+    assert!(cx.debug_bounds("row-default/shared").is_some());
+    // A click on a name is that one alone, whatever is ticked.
+    click(&mut cx, "namespace-button");
+    click(&mut cx, "namespace-tick-3");
+    click(&mut cx, "namespace-2");
+    assert_eq!(shown(&shell, &cx), ["orders"]);
+    click(&mut cx, "namespace-button");
+    click(&mut cx, "namespace-tick-3");
+    click(&mut cx, "namespace-0");
+    assert_eq!(said(&shell, &cx).0, "All namespaces");
+}
+
+#[gpui_kit::test]
+async fn ticks_and_then_escape_read_nothing(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open_three(cx).await;
+    keys(&mut cx, "n");
+    let (before, open) = (cluster.watches().len(), cluster.active_requests());
+    keys(&mut cx, "up space up space escape");
+    assert_eq!(cluster.watches().len(), before);
+    assert_eq!(
+        cluster.active_requests(),
+        open - 1,
+        "only the menu's closed"
+    );
+    assert_eq!(said(&shell, &cx).0, "payments");
+    keys(&mut cx, "n");
+    assert_eq!(ticked(&shell, &cx), ["payments"], "the ticks are forgotten");
+    // Without any tick, Enter means the highlighted one.
+    keys(&mut cx, "space");
+    assert!(ticked(&shell, &cx).is_empty());
+    keys(&mut cx, "up enter");
+    assert_eq!(shown(&shell, &cx), ["orders"]);
+}
+
+#[gpui_kit::test]
+async fn several_stay_with_other_kinds_and_a_reconnect(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open_three(cx).await;
+    let idle = cluster.active_requests();
+    keys(&mut cx, "n up space enter");
+    for (kind, watches) in [("no", &["*"][..]), ("po", &["orders", "payments"])] {
+        let before = cluster.watches().len();
+        keys(&mut cx, ":");
+        type_in(&mut cx, kind);
+        keys(&mut cx, "enter");
+        assert_eq!(watched(&cluster, before), watches, "{kind}");
+        assert_eq!(cluster.active_requests(), idle + watches.len() - 1);
+    }
+    let before = cluster.watches().len();
+    cluster.move_namespace("elsewhere");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    assert_eq!(watched(&cluster, before), ["orders", "payments"]);
+
+    cx.simulate_keystrokes("cmd-k");
+    keys(&mut cx, "down enter");
+    assert_eq!(said(&shell, &cx).0, "payments", "another context's own");
+}
+
+#[gpui_kit::test]
+async fn a_refused_namespace_is_named_and_the_others_are_shown(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open_three(cx).await;
+    cluster.forbid_in("apps", "deployments", "orders");
+    keys(&mut cx, "n up space enter");
+    assert_eq!(shown(&shell, &cx), ["payments"]);
+    let refused = "orders: Access denied. Choose the kind again to retry.";
+    let expected = |message: Option<&str>| {
+        let message = message.map(str::to_owned);
+        ("2 namespaces".to_string(), Some(refused.into()), message)
+    };
+    assert_eq!(said(&shell, &cx), expected(None));
+    let state = shell.read_with(&cx, |shell, _| {
+        kybernetra_app::chrome::list_state(shell.session()).0
+    });
+    assert_eq!(state, "Incomplete");
+    // Empty is said only of what was read.
+    cluster.set_rows("apps", "deployments", vec![]);
+    wait(&mut cx);
+    let none = "No resources in the other namespaces";
+    assert_eq!(said(&shell, &cx), expected(Some(none)));
+
+    cluster.forbid_in("apps", "deployments", "payments");
+    cx.simulate_keystrokes("cmd-r");
+    cx.run_until_parked();
+    let all = "Access denied: cannot read this kind in orders, payments";
+    let expected = ("2 namespaces".into(), None, Some(all.into()));
+    assert_eq!(said(&shell, &cx), expected);
+}
+
+#[gpui_kit::test]
+async fn a_namespace_that_drops_keeps_its_rows_and_its_open_object(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open(cx).await;
+    keys(&mut cx, "n up space enter down enter");
+    assert_eq!(opened(&shell, &cx).as_deref(), Some("default/checkout"));
+    cluster.disconnect_in("apps", "deployments", "default", "reset");
+    wait(&mut cx);
+    assert_eq!(shown(&shell, &cx), ["default", "payments"]);
+    let down = "default: Disconnected (reset), last known rows, reconnecting\u{2026}";
+    let expected = ("2 namespaces".into(), Some(down.into()), None);
+    assert_eq!(said(&shell, &cx), expected);
+    let gone = |cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let detail = shell.session().detail().expect("a panel");
+            matches!(detail, kybernetra::session::DetailState::Gone(_))
+        })
+    };
+    assert!(!gone(&cx));
+    // Back again, and by now it really is gone.
+    cluster.set_rows("apps", "deployments", vec![shared("payments")]);
+    wait(&mut cx);
+    assert_eq!(shown(&shell, &cx), ["payments"]);
+    assert_eq!(said(&shell, &cx), ("2 namespaces".into(), None, None));
+    assert!(gone(&cx));
+}
+
+/// Many watches change at once: the table is drawn once for all, not once for each.
+#[gpui_kit::test]
+async fn changes_of_several_wait_for_each_other(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open_three(cx).await;
+    keys(&mut cx, "n up space enter");
+    cluster.set_rows("apps", "deployments", vec![shared("orders")]);
+    cx.run_until_parked();
+    assert_eq!(shown(&shell, &cx), ["orders", "payments"], "too soon");
+    wait(&mut cx);
+    assert_eq!(shown(&shell, &cx), ["orders"]);
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn no_more_than_ten_can_be_ticked(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open(cx).await;
+    let rows = (0..12).map(|ix| Row {
+        name: format!("team-{ix:02}"),
+        uid: format!("uid-{ix}"),
+        ..Default::default()
+    });
+    cluster.set_rows("", "namespaces", rows.collect());
+    keys(&mut cx, "n");
+    type_in(&mut cx, "team");
+    for ix in 0..12 {
+        assert_eq!(cx.debug_bounds("namespace-menu-full").is_some(), ix >= 9);
+        keys(&mut cx, "space down");
+    }
+    // Nine, with `payments`: in use, though the cluster no longer lists it.
+    let picked = ticked(&shell, &cx);
+    assert_eq!((picked.len(), picked[9].as_str()), (10, "team-08"));
+    keys(&mut cx, "enter");
+    assert_eq!(said(&shell, &cx).0, "10 namespaces");
+}
+
+#[gpui_kit::test]
+async fn typed_names_can_be_ticked_without_a_list(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open(cx).await;
+    cluster.forbid("", "namespaces");
+    keys(&mut cx, "n");
+    type_in(&mut cx, "team-a");
+    keys(&mut cx, "space");
+    assert_eq!(menu(&shell, &cx), offers(&["team-a"], 0));
+    for _ in 0..6 {
+        keys(&mut cx, "backspace");
+    }
+    assert_eq!(menu(&shell, &cx), offers(&["*", "payments", "team-a"], 0));
+    let before = cluster.watches().len();
+    keys(&mut cx, "enter");
+    assert_eq!(watched(&cluster, before), ["payments", "team-a"]);
+}
+
+/// `pay` is a namespace of its own, not the beginning of the one in use.
+#[gpui_kit::test]
+async fn space_ticks_the_name_that_was_typed(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open(cx).await;
+    cluster.forbid("", "namespaces");
+    keys(&mut cx, "n");
+    type_in(&mut cx, "pay");
+    keys(&mut cx, "space");
+    assert_eq!(ticked(&shell, &cx), ["pay", "payments"]);
+    let before = cluster.watches().len();
+    keys(&mut cx, "enter");
+    assert_eq!(watched(&cluster, before), ["pay", "payments"]);
+}
+
+#[test]
+fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
+    use kybernetra::navigation::Scope;
+    use kybernetra::session::{Failure, Session, Skipped, Trouble, WatchUpdate, Why};
+
+    let mut session = Session::default();
+    let ticket = session.choose_context("a", "orders");
+    let kind = kybernetra::catalog::Resource {
+        group: "apps".into(),
+        version: "v1".into(),
+        kind: "Deployment".into(),
+        singular: "deployment".into(),
+        plural: "deployments".into(),
+        short_names: vec![],
+        namespaced: true,
+    };
+    session.apply_discovery(ticket, Ok(vec![kind].into()), Skipped::default());
+    let both = Scope::of(["orders".into(), "payments".into()].into()).unwrap();
+    let list = session.choose_scope(session.origin().unwrap(), both);
+    let trouble = |namespace: &str, failure| Trouble {
+        namespace: namespace.into(),
+        why: Why::Failed(failure),
+    };
+    let troubles = vec![
+        trouble("orders", Failure::Forbidden("no".into())),
+        trouble("payments", Failure::Unauthorized("token rejected".into())),
+    ];
+    let update = WatchUpdate::Partial {
+        rows: vec![],
+        troubles,
+    };
+    assert!(session.apply_list(list.unwrap(), update));
+    assert_eq!(
+        kybernetra_app::shell::stale_banner(&session).as_deref(),
+        Some(
+            "orders: Access denied; payments: Authentication failed: token rejected. \
+             Reconnect (\u{2318}R) to retry."
+        )
+    );
+    // Nothing was read, so nothing is said to be empty.
+    assert_eq!(kybernetra_app::shell::list_message(&session), None);
+}
+
+/// `a` and `all` can be namespaces too, and what is ticked is not lost to them.
+#[gpui_kit::test]
+async fn a_typed_beginning_of_all_namespaces_is_ticked_as_a_name(cx: &mut TestAppContext) {
+    for name in ["a", "all"] {
+        let (shell, mut cx, cluster) = open(cx).await;
+        cluster.forbid("", "namespaces");
+        keys(&mut cx, "n");
+        type_in(&mut cx, name);
+        keys(&mut cx, "space");
+        assert_eq!(ticked(&shell, &cx), [name, "payments"]);
+        let before = cluster.watches().len();
+        keys(&mut cx, "enter");
+        assert_eq!(watched(&cluster, before), [name, "payments"]);
+    }
+}
+
+#[gpui_kit::test]
+async fn space_on_all_namespaces_keeps_the_ticks(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = open_three(cx).await;
+    keys(&mut cx, "n up space");
+    type_in(&mut cx, "a");
+    assert_eq!(menu(&shell, &cx).unwrap().0[0], "*");
+    keys(&mut cx, "space");
+    assert_eq!(ticked(&shell, &cx), ["orders", "payments"]);
+    keys(&mut cx, "enter");
+    assert_eq!(shown(&shell, &cx), ["orders", "payments"]);
 }

@@ -47,15 +47,19 @@ Treat command mode and live completion as one feature.
 or YAML view, in the title bar. Nothing connects or closes until another context
 is chosen there.
 
-A list is read in one namespace or in all of them (`Navigation::namespace` is `None`).
+A list is read in one namespace, in up to ten, or in all of them (`navigation::Scope`).
 The field over the table, or `n` in the table or the panel, opens a menu of all
-namespaces and each one, narrowed by typing. It reads the namespaces only while it
+namespaces and each one, narrowed by typing. A click on a name, or Enter, shows it
+alone. Its check box or Space ticks it and changes nothing until Enter or the button. It reads the namespaces only while it
 is open. A cluster-scoped kind has no such field. When the namespaces cannot be
 listed, and only then, a typed name is taken as it is. In Namespaces, a click on a
 row or Enter returns to a namespaced table in that namespace. The scope outlives a
 change of kind and Cmd-R, not a change of context. All namespaces are one
 cluster-wide list and watch; its refusal says so and is never shown as an empty
-table. The table then has a Namespace column, which outlasts Age and Ready in a
+table. Several are a watch each, which `cluster::watch_together` makes one table, first
+shown when each has answered and then updated at most once per 100 ms. The banner
+names those in trouble (`ListState::Partial`); a row missing from one of them never
+means that its object is gone. With several or all, the table has a Namespace column, which outlasts Age and Ready in a
 narrow window. Whatever acts on an object takes the namespace from its row, never
 from the navigation.
 

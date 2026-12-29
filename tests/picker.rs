@@ -83,7 +83,7 @@ fn enter_opens_configmaps_in_same_namespace() {
     assert!(!picker.is_open());
     assert_eq!(nav.selected.plural, "configmaps");
     assert_eq!(nav.context, "staging");
-    assert_eq!(nav.request_namespace(), Some("payments"));
+    assert_eq!(nav.request_namespaces(), [Some("payments")]);
 }
 
 #[test]

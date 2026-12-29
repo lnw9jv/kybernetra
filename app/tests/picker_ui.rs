@@ -70,7 +70,7 @@ async fn typed_cm_enter_opens_configmaps(cx: &mut TestAppContext) {
         let nav = shell.navigation().expect("connected");
         assert_eq!(nav.selected.plural, "configmaps");
         assert_eq!(nav.context, "staging (demo)");
-        assert_eq!(nav.request_namespace(), Some("payments"));
+        assert_eq!(nav.request_namespaces(), [Some("payments")]);
     });
     let focused = cx.update(|window, cx| shell.read(cx).table_focus().is_focused(window));
     assert!(focused, "a confirmed kind change focuses the table");
@@ -375,7 +375,7 @@ async fn demo_aliases_open_rs_and_svc(cx: &mut TestAppContext) {
     shell.read_with(&cx, |shell, _| {
         let nav = shell.navigation().expect("connected");
         assert_eq!(nav.context, "staging (demo)");
-        assert_eq!(nav.request_namespace(), Some("payments"));
+        assert_eq!(nav.request_namespaces(), [Some("payments")]);
     });
 }
 

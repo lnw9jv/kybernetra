@@ -15,13 +15,13 @@ use kube::runtime::watcher::{self, Event};
 use kybernetra::catalog::Resource;
 use kybernetra::health::{Health, Level};
 use kybernetra::logs::{LogEnd, LogEvent, LogRequest};
-use kybernetra::session::{Failure, Row, WatchUpdate};
+use kybernetra::session::{Failure, Row, Trouble, WatchUpdate, Why};
 use kybernetra::topology::{ObjectRef, TopologyError};
 use kybernetra_cluster::kube::{
     AbortOnDrop, Io, KubeBackend, KubeConnector, Rows, classify_watch, forward_latest, restarting,
     update_for,
 };
-use kybernetra_cluster::{Backend, Connector, ContextEntry, Source};
+use kybernetra_cluster::{Backend, Connector, ContextEntry, Source, watch_together};
 use serde_json::{Value, json};
 use support::{client_and_handle, hang, json_response, serve, status};
 use tokio::runtime::{Builder, Handle};
@@ -1809,4 +1809,97 @@ async fn a_refused_list_of_all_namespaces_says_so() {
         let text = format!("cannot list {} in all namespaces", resource.plural);
         assert_eq!(told, Some(WatchUpdate::Failed(Failure::Forbidden(text))));
     }
+}
+
+// ---- several namespaces ----------------------------------------------------
+
+/// Lists `x` in each namespace but `closed`, which is refused. Watches are held.
+/// The paths of the lists and of the watches, in the order they came.
+fn serve_namespaces(mut handle: support::MockHandle) -> Arc<std::sync::Mutex<[Vec<String>; 2]>> {
+    let paths = Arc::new(std::sync::Mutex::new([vec![], vec![]]));
+    let seen = paths.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Some((request, send)) = handle.next_request().await {
+            let uri = request.uri();
+            let is_watch = uri.query().is_some_and(|q| q.contains("watch=true"));
+            let path = uri.path().to_owned();
+            seen.lock().unwrap()[usize::from(is_watch)].push(path.clone());
+            let namespace = path.split('/').nth(4).unwrap_or_default();
+            if is_watch {
+                held.push(send);
+            } else if namespace == "closed" {
+                let refused = status("", 403, "Forbidden", "SYNTHETIC");
+                send.send_response(json_response(403, &refused.body));
+            } else {
+                let mut list = list_body(&["x"]);
+                list["items"][0]["metadata"]["namespace"] = json!(namespace);
+                list["items"][0]["metadata"]["uid"] = json!(format!("u-{namespace}"));
+                send.send_response(json_response(200, &list));
+            }
+        }
+    });
+    paths
+}
+
+async fn becomes(what: &str, check: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never: {what}"));
+}
+
+#[tokio::test]
+async fn several_namespaces_are_read_one_by_one_and_closed_together() {
+    let path = |namespace: &str| format!("/api/v1/namespaces/{namespace}/configmaps");
+    // Without duplicates: this server prints no tables, so each list is asked twice.
+    let sorted = |paths: &[String]| {
+        let mut paths = paths.to_vec();
+        paths.sort();
+        paths.dedup();
+        paths
+    };
+    let (client, handle) = client_and_handle();
+    let paths = serve_namespaces(handle);
+    let backend = backend(client);
+    let scope = [Some("a"), Some("b"), Some("closed")];
+    let mut together = watch_together(&*backend, &configmaps(), &scope);
+
+    let Some(WatchUpdate::Partial { rows, troubles }) = next(&mut together).await else {
+        panic!("expected the rows of two and the refusal of one");
+    };
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|row| (row.namespace.as_deref().unwrap(), row.name.as_str()))
+        .collect();
+    assert_eq!(shown, [("a", "x"), ("b", "x")]);
+    let refused = Failure::Forbidden("cannot list configmaps in closed".into());
+    let refused = Trouble {
+        namespace: "closed".into(),
+        why: Why::Failed(refused),
+    };
+    assert_eq!(troubles, [refused]);
+
+    becomes("two open watches", || paths.lock().unwrap()[1].len() == 2).await;
+    let seen = paths.lock().unwrap().clone();
+    assert_eq!(sorted(&seen[0]), [path("a"), path("b"), path("closed")]);
+    assert_eq!(sorted(&seen[1]), [path("a"), path("b")]);
+    becomes("the refused one ended", || backend.active_requests() == 2).await;
+
+    // Another scope: the app drops the old stream, then opens the new one.
+    drop(together);
+    becomes_zero(&backend).await;
+    let before = paths.lock().unwrap()[0].len();
+    let scope = [Some("b"), Some("c")];
+    let mut together = watch_together(&*backend, &configmaps(), &scope);
+    let Some(WatchUpdate::Snapshot(rows)) = next(&mut together).await else {
+        panic!("expected the rows of both");
+    };
+    assert_eq!(rows.len(), 2);
+    let seen = paths.lock().unwrap().clone();
+    assert_eq!(sorted(&seen[0][before..]), [path("b"), path("c")]);
+    assert_eq!(backend.active_requests(), 2);
 }

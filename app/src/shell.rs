@@ -1,6 +1,7 @@
 //! The main window view: one navigation state for every panel.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,15 +24,17 @@ use gpui_kit::{
 use kybernetra::catalog::{Resource, suggestion_labels};
 use kybernetra::health::{Level, age};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
-use kybernetra::navigation::Navigation;
+use kybernetra::navigation::{Navigation, Scope};
 use kybernetra::picker::{Event as PickerEvent, Picker};
 use kybernetra::sections::Group;
 use kybernetra::session::{
     Back, CatalogState, DetailState, DetailTicket, Failure, ListState, Row, Session, Skipped,
-    Ticket,
+    Ticket, Trouble, Why,
 };
 use kybernetra::topology::{Kind, ObjectRef};
-use kybernetra_cluster::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
+use kybernetra_cluster::{
+    Backend, Connector, ContextEntry, ContextId, Discovery, Source, watch_together,
+};
 
 use crate::chrome::{self, list_state, place, surface};
 use crate::context_menu::{self, ContextMenu, MenuSummary};
@@ -64,6 +67,7 @@ actions!(
         MenuUp,
         MenuDown,
         MenuConfirm,
+        MenuToggle,
         MenuCancel,
         ListUp,
         ListDown,
@@ -147,6 +151,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", MenuUp, Some("NamespaceMenu > Input")),
         KeyBinding::new("down", MenuDown, Some("NamespaceMenu > Input")),
         KeyBinding::new("enter", MenuConfirm, Some("NamespaceMenu > Input")),
+        // No name of a namespace has a space in it.
+        KeyBinding::new("space", MenuToggle, Some("NamespaceMenu > Input")),
         KeyBinding::new("escape", MenuCancel, Some("NamespaceMenu > Input")),
         // The table and the details panel are separate contexts, so each
         // keeps its own highlight. The picker's input sits outside both.
@@ -266,9 +272,20 @@ pub fn list_message(session: &Session) -> Option<String> {
         {
             Some("No resources".into())
         }
+        // With all of them in trouble, nothing is known to be empty.
+        (CatalogState::Ready(_), ListState::Partial { rows, troubles })
+            if rows.is_empty()
+                && (session.navigation())
+                    .is_some_and(|nav| troubles.len() < nav.scope.names().len()) =>
+        {
+            Some("No resources in the other namespaces".into())
+        }
         (
             CatalogState::Ready(_),
-            ListState::Ready(_) | ListState::Disconnected { .. } | ListState::WatchDenied { .. },
+            ListState::Ready(_)
+            | ListState::Disconnected { .. }
+            | ListState::WatchDenied { .. }
+            | ListState::Partial { .. },
         ) => None,
         _ => Some("Loading\u{2026}".into()),
     }
@@ -287,8 +304,42 @@ pub fn stale_banner(session: &Session) -> Option<String> {
         ListState::WatchDenied { reason, .. } => Some(format!(
             "Live updates are off (access denied: {reason}). Choose the kind again to reload."
         )),
+        ListState::Partial { troubles, .. } => Some(partial_banner(troubles)),
         _ => None,
     }
+}
+
+/// Names each namespace in trouble, those with the same one together.
+fn partial_banner(troubles: &[Trouble]) -> String {
+    let mut parts: Vec<(String, Vec<&str>)> = Vec::new();
+    for trouble in troubles {
+        let what = match &trouble.why {
+            // Its text names the one namespace, which would keep them apart.
+            Why::Failed(Failure::Forbidden(_)) => "Access denied".into(),
+            Why::Failed(Failure::Disconnected(reason)) => {
+                format!("Disconnected ({reason}), last known rows, reconnecting\u{2026}")
+            }
+            Why::Failed(failure) => failure_message(failure),
+            Why::NotWatched => "Live updates are off (access denied)".into(),
+        };
+        match parts.iter_mut().find(|(said, _)| *said == what) {
+            Some((_, names)) => names.push(&trouble.namespace),
+            None => parts.push((what, vec![&trouble.namespace])),
+        }
+    }
+    let parts = parts.iter();
+    let mut text = parts
+        .map(|(what, names)| format!("{}: {what}", names.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let rejected = |t: &Trouble| matches!(t.why, Why::Failed(Failure::Unauthorized(_)));
+    if troubles.iter().any(rejected) {
+        // Only a new connection reads the credentials again.
+        text += ". Reconnect (\u{2318}R) to retry.";
+    } else if troubles.iter().any(|trouble| !trouble.is_retried()) {
+        text += ". Choose the kind again to retry.";
+    }
+    text
 }
 
 struct PickerUi {
@@ -311,6 +362,8 @@ struct KeyHints {
     _task: Task<()>,
 }
 
+/// Between two updates of a table read in several namespaces.
+const SEVERAL_PAUSE: Duration = Duration::from_millis(100);
 const HINTS_STAY: Duration = Duration::from_secs(5);
 const HINTS_FADE_IN: Duration = Duration::from_millis(150);
 const HINTS_FADE_OUT: Duration = Duration::from_millis(500);
@@ -665,7 +718,7 @@ impl Shell {
             return vec![MOVE, (ENTER, "Connect"), CANCEL];
         }
         if self.namespace_menu.is_some() {
-            return CHOOSE.into();
+            return vec![MOVE, ("space", "Tick"), (ENTER, "Choose"), CANCEL];
         }
         if self.picker.is_some() {
             return vec![MOVE, (ENTER, "Open"), CANCEL];
@@ -911,15 +964,17 @@ impl Shell {
         {
             return;
         }
-        let current = nav.namespace.clone();
+        let current = nav.scope.clone();
+        let ticked = current.names();
         // The kubeconfig may name another one since the contexts were listed.
         let own = self
             .backend
             .as_ref()
             .and_then(|backend| backend.namespace());
         let own = own.or_else(|| Some(self.contexts[self.context_in_use()?].namespace.clone()));
-        let mut known: Vec<String> = current.iter().cloned().chain(own).collect();
-        known.dedup();
+        let mut known = Vec::from_iter(ticked.clone());
+        known.extend(own.filter(|own| !ticked.contains(own)));
+        let first = ticked.first().cloned();
         let kind = self
             .items()
             .iter()
@@ -969,7 +1024,9 @@ impl Shell {
             focus,
             scroll: UniformListScrollHandle::new(),
             from,
-            current: current.clone(),
+            current,
+            ticked,
+            touched: false,
             known,
             listed: None,
             trouble,
@@ -980,7 +1037,7 @@ impl Shell {
             _query_changes: query_changes,
             _focus_out: focus_out,
         };
-        menu.refresh(Some(current), cx);
+        menu.refresh(Some(first), cx);
         self.namespace_menu = Some(menu);
         cx.notify();
     }
@@ -990,6 +1047,11 @@ impl Shell {
     pub fn namespace_menu(&self) -> Option<(&[Option<String>], usize)> {
         let menu = self.namespace_menu.as_ref()?;
         Some((&menu.choices, menu.highlight))
+    }
+
+    /// The names ticked in the menu of namespaces.
+    pub fn ticked_namespaces(&self) -> Option<&BTreeSet<String>> {
+        self.namespace_menu.as_ref().map(|menu| &menu.ticked)
     }
 
     pub(crate) fn namespace_rows(
@@ -1021,16 +1083,11 @@ impl Shell {
         cx.notify();
     }
 
-    /// Shows the kind on screen in `namespace`, or in all for `None`.
-    pub fn choose_namespace(
-        &mut self,
-        namespace: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Shows the kind on screen in `scope`.
+    pub fn choose_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.close_namespace_menu(window, cx);
         let origin = self.origin();
-        let ticket = origin.and_then(|origin| self.session.choose_scope(origin, namespace));
+        let ticket = origin.and_then(|origin| self.session.choose_scope(origin, scope));
         if ticket.is_some() {
             self.finish_selection(ticket, true, cx);
             self.table_focus.focus(window, cx);
@@ -1086,11 +1143,26 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let Some(menu) = &self.namespace_menu {
-            if let Some(namespace) = menu.highlighted() {
-                self.choose_namespace(namespace, window, cx);
+            if let Some(scope) = menu.confirmed(cx) {
+                self.choose_scope(scope, window, cx);
             }
         } else if let Some(menu) = &self.context_menu {
             self.choose_from_menu(menu.highlight, window, cx);
+        }
+    }
+
+    pub(crate) fn menu_toggle(&mut self, _: &MenuToggle, _: &mut Window, cx: &mut Context<Self>) {
+        // All namespaces have no box: Space there must not cost the ticks.
+        let choice = self.namespace_menu.as_ref().and_then(|m| m.highlighted());
+        if let Some(name) = choice.flatten() {
+            self.tick_namespace(name, cx);
+        }
+    }
+
+    pub(crate) fn tick_namespace(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.namespace_menu {
+            menu.toggle(name, cx);
+            cx.notify();
         }
     }
 
@@ -1244,8 +1316,9 @@ impl Shell {
         let (Some(backend), Some(nav)) = (self.backend.clone(), self.session.navigation()) else {
             return;
         };
-        let namespace = nav.request_namespace().map(str::to_owned);
-        let mut updates = backend.watch(&nav.selected, namespace.as_deref());
+        let namespaces = nav.request_namespaces();
+        let several = namespaces.len() > 1;
+        let mut updates = watch_together(&*backend, &nav.selected, &namespaces);
         self.list_task = Some(cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
                 let applied = this.update(cx, |this, cx| {
@@ -1256,6 +1329,10 @@ impl Shell {
                 });
                 if applied.is_err() {
                     break;
+                }
+                if several {
+                    // Each watch is paced, but not all of them together.
+                    cx.background_executor().timer(SEVERAL_PAUSE).await;
                 }
             }
         }));
@@ -2888,7 +2965,9 @@ impl Shell {
         // A disconnect before the first list has read nothing yet.
         let read = match self.session.list() {
             ListState::Ready(_) | ListState::WatchDenied { .. } => true,
-            ListState::Disconnected { rows, .. } => !rows.is_empty(),
+            ListState::Disconnected { rows, .. } | ListState::Partial { rows, .. } => {
+                !rows.is_empty()
+            }
             _ => false,
         };
         if self.scroll_row.get() && read {
@@ -2933,11 +3012,11 @@ impl Shell {
         let selected = chosen.as_ref();
         let width = self.table_width(window);
         let nav = self.session.navigation();
-        let namespaces = nav.is_some_and(|nav| nav.shows_all_namespaces());
+        let namespaces = nav.is_some_and(|nav| nav.mixes_namespaces());
         let layout = Rc::new(layout(width, selected, rows, namespaces));
         let namespace = nav.filter(|nav| nav.selected.namespaced).map(|nav| {
             let open = self.namespace_menu.is_some();
-            namespace_menu::field(nav.namespace.as_deref(), open, width * 0.45, cx)
+            namespace_menu::field(&nav.scope, open, width * 0.45, cx)
                 .child(Self::anchor(&self.namespace_anchor))
                 .on_click(cx.listener(once(|this, window, cx| {
                     if !this.swallowed_click() {
