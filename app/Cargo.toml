@@ -7,6 +7,10 @@ publish = false
 # gpui-macros 0.3.0 calls str::trim_prefix, stable since Rust 1.100.
 rust-version = "1.100"
 
+[features]
+# Timing marks for the performance baseline. Never in an ordinary build.
+baseline = ["kybernetra-cluster/baseline"]
+
 [dependencies]
 kybernetra = { path = ".." }
 kybernetra-cluster = { path = "../cluster" }
@@ -23,3 +27,11 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
 [dev-dependencies]
 gpui-kit = { version = "=1.1.0", features = ["test-support"] }
 serde_json = "1"
+
+[[example]]
+name = "baseline_app"
+required-features = ["baseline"]
+
+[[test]]
+name = "baseline_ui"
+required-features = ["baseline"]

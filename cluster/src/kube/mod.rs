@@ -2,6 +2,8 @@
 //! error mapping. Nothing here reads `~/.kube/config` or connects on its own.
 
 mod backend;
+#[cfg(feature = "baseline")]
+pub mod baseline;
 mod contexts;
 mod discovery;
 mod exec;

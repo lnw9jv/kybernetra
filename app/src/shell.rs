@@ -453,6 +453,8 @@ pub struct Shell {
     key_hints: Option<KeyHints>,
     /// The key that asked for them is still down.
     ask_held: bool,
+    #[cfg(feature = "baseline")]
+    baseline: crate::baseline::Probe,
 }
 
 /// What the picker's own query line, padding and border take besides the list,
@@ -619,6 +621,8 @@ impl Shell {
             escape_held: false,
             key_hints: None,
             ask_held: false,
+            #[cfg(feature = "baseline")]
+            baseline: Default::default(),
         }
     }
 
@@ -798,6 +802,11 @@ impl Shell {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    #[cfg(feature = "baseline")]
+    pub fn baseline(&self) -> &crate::baseline::Probe {
+        &self.baseline
     }
 
     /// `None` until a context is chosen and its catalog has loaded.
@@ -1259,6 +1268,8 @@ impl Shell {
     fn connect(&mut self, entry: ContextEntry, ticket: Ticket, cx: &mut Context<Self>) {
         self.release_context();
 
+        #[cfg(feature = "baseline")]
+        self.baseline.connects();
         let connector = self.connector.clone();
         self.catalog_task = Some(cx.spawn(async move |this, cx| {
             let result: Result<Discovery, Failure> = match connector.connect(&entry).await {
@@ -1302,6 +1313,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if let Some(list_ticket) = self.session.apply_discovery(ticket, result, skipped) {
+            #[cfg(feature = "baseline")]
+            self.baseline.catalog_installed(skipped);
             self.start_list(list_ticket, cx);
         }
         cx.notify();
@@ -1316,6 +1329,8 @@ impl Shell {
         let (Some(backend), Some(nav)) = (self.backend.clone(), self.session.navigation()) else {
             return;
         };
+        #[cfg(feature = "baseline")]
+        self.baseline.list_starts(ticket, &nav.selected);
         let namespaces = nav.request_namespaces();
         let several = namespaces.len() > 1;
         let mut updates = watch_together(&*backend, &nav.selected, &namespaces);
@@ -1323,6 +1338,8 @@ impl Shell {
             while let Some(update) = updates.next().await {
                 let applied = this.update(cx, |this, cx| {
                     this.session.apply_list(ticket, update);
+                    #[cfg(feature = "baseline")]
+                    this.baseline.list_changed(ticket, this.session.list());
                     // A snapshot may have refused the read that was running.
                     this.sync_detail_task();
                     cx.notify();
@@ -3132,6 +3149,8 @@ impl Shell {
         let hover = cx.theme().list_hover;
         let now = now();
         let end = range.end.min(rows.len());
+        #[cfg(feature = "baseline")]
+        let first = range.start;
         (range.start.min(end)..end)
             .map(|ix| {
                 let row = &rows[ix];
@@ -3171,6 +3190,13 @@ impl Shell {
                         )))
                     })
                     .children(table::row_cells(layout, kind, row, said, cx))
+                    .map(|row| {
+                        #[cfg(feature = "baseline")]
+                        if ix == first {
+                            return row.children(self.baseline.over_row());
+                        }
+                        row
+                    })
             })
             .collect()
     }

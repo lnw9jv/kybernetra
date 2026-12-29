@@ -1,5 +1,7 @@
 //! Native GPUI window for Kybernetra. All GPUI types live in this crate.
 
+#[cfg(feature = "baseline")]
+pub mod baseline;
 mod chooser;
 pub mod chrome;
 pub mod context_menu;

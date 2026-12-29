@@ -1,0 +1,249 @@
+diff --git a/app/Cargo.toml b/app/Cargo.toml
+index 50a8786..c8255ee 100644
+--- a/app/Cargo.toml
++++ b/app/Cargo.toml
+@@ -7,6 +7,10 @@ publish = false
+ # gpui-macros 0.3.0 calls str::trim_prefix, stable since Rust 1.100.
+ rust-version = "1.100"
+ 
++[features]
++# Timing marks for the performance baseline. Never in an ordinary build.
++baseline = ["kybernetra-cluster/baseline"]
++
+ [dependencies]
+ kybernetra = { path = ".." }
+ kybernetra-cluster = { path = "../cluster" }
+@@ -23,3 +27,11 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std
+ [dev-dependencies]
+ gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+ serde_json = "1"
++
++[[example]]
++name = "baseline_app"
++required-features = ["baseline"]
++
++[[test]]
++name = "baseline_ui"
++required-features = ["baseline"]
+diff --git a/app/examples/baseline_app.rs b/app/examples/baseline_app.rs
+index df59145..2be7382 100644
+--- a/app/examples/baseline_app.rs
++++ b/app/examples/baseline_app.rs
+@@ -19,7 +19,6 @@ use futures::StreamExt as _;
+ use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+ use gpui_kit::{AnyWindowHandle, App, AppContext as _, AsyncApp, Entity, QuitMode, px, size};
+ use kybernetra::catalog::Resource;
+-use kybernetra::navigation::Scope;
+ use kybernetra::session::{CatalogState, ListState};
+ use kybernetra_app::shell::Shell;
+ use kybernetra_cluster::kube::baseline::{Point, RECORDER};
+@@ -44,6 +43,9 @@ fn main() {
+     let path = args.next().unwrap_or_else(|| give_up("which kubeconfig?"));
+     let case = args.next().and_then(|name| BaselineCase::parse(&name));
+     let case = case.unwrap_or_else(|| give_up("the case is one, all or discovery"));
++    if case == BaselineCase::All {
++        give_up("this app cannot show all namespaces");
++    }
+     let io = Arc::new(Io::new().unwrap_or_else(|error| give_up(error)));
+     // The fixture alone: neither the demo contexts nor `$KUBECONFIG`.
+     let contexts = kube::from_paths(vec![path.into()], &io).ok().flatten();
+@@ -207,10 +209,6 @@ impl Driver {
+         if !discovery {
+             self.drive(|shell, window, cx| shell.choose_context(0, window, cx))?;
+             self.deployments().await?;
+-            if self.case == BaselineCase::All {
+-                self.drive(|shell, window, cx| shell.choose_scope(Scope::All, window, cx))?;
+-                self.deployments().await?;
+-            }
+         }
+         say("ready");
+         if self.commands.next().await.as_deref() != Some("start") {
+diff --git a/app/src/lib.rs b/app/src/lib.rs
+index f8cbb56..abbeeef 100644
+--- a/app/src/lib.rs
++++ b/app/src/lib.rs
+@@ -1,5 +1,7 @@
+ //! Native GPUI window for Kybernetra. All GPUI types live in this crate.
+ 
++#[cfg(feature = "baseline")]
++pub mod baseline;
+ mod chooser;
+ pub mod chrome;
+ pub mod context_menu;
+diff --git a/app/src/shell.rs b/app/src/shell.rs
+index 6b7d6c4..39085d5 100644
+--- a/app/src/shell.rs
++++ b/app/src/shell.rs
+@@ -389,6 +389,8 @@ pub struct Shell {
+     key_hints: Option<KeyHints>,
+     /// The key that asked for them is still down.
+     ask_held: bool,
++    #[cfg(feature = "baseline")]
++    baseline: crate::baseline::Probe,
+ }
+ 
+ /// What the picker's own query line, padding and border take besides the list,
+@@ -553,6 +555,8 @@ impl Shell {
+             escape_held: false,
+             key_hints: None,
+             ask_held: false,
++            #[cfg(feature = "baseline")]
++            baseline: Default::default(),
+         }
+     }
+ 
+@@ -728,6 +732,11 @@ impl Shell {
+         &self.session
+     }
+ 
++    #[cfg(feature = "baseline")]
++    pub fn baseline(&self) -> &crate::baseline::Probe {
++        &self.baseline
++    }
++
+     /// `None` until a context is chosen and its catalog has loaded.
+     pub fn navigation(&self) -> Option<&Navigation> {
+         self.session.navigation()
+@@ -992,6 +1001,8 @@ impl Shell {
+     fn connect(&mut self, entry: ContextEntry, ticket: Ticket, cx: &mut Context<Self>) {
+         self.release_context();
+ 
++        #[cfg(feature = "baseline")]
++        self.baseline.connects();
+         let connector = self.connector.clone();
+         self.catalog_task = Some(cx.spawn(async move |this, cx| {
+             let result: Result<Discovery, Failure> = match connector.connect(&entry).await {
+@@ -1035,6 +1046,8 @@ impl Shell {
+         cx: &mut Context<Self>,
+     ) {
+         if let Some(list_ticket) = self.session.apply_discovery(ticket, result, skipped) {
++            #[cfg(feature = "baseline")]
++            self.baseline.catalog_installed(skipped);
+             self.start_list(list_ticket, cx);
+         }
+         cx.notify();
+@@ -1049,12 +1062,16 @@ impl Shell {
+         let (Some(backend), Some(nav)) = (self.backend.clone(), self.session.navigation()) else {
+             return;
+         };
++        #[cfg(feature = "baseline")]
++        self.baseline.list_starts(ticket, &nav.selected);
+         let namespace = nav.request_namespace().map(str::to_owned);
+         let mut updates = backend.watch(&nav.selected, namespace.as_deref());
+         self.list_task = Some(cx.spawn(async move |this, cx| {
+             while let Some(update) = updates.next().await {
+                 let applied = this.update(cx, |this, cx| {
+                     this.session.apply_list(ticket, update);
++                    #[cfg(feature = "baseline")]
++                    this.baseline.list_changed(ticket, this.session.list());
+                     // A snapshot may have refused the read that was running.
+                     this.sync_detail_task();
+                     cx.notify();
+@@ -2865,6 +2882,8 @@ impl Shell {
+         let hover = cx.theme().list_hover;
+         let now = now();
+         let end = range.end.min(rows.len());
++        #[cfg(feature = "baseline")]
++        let first = range.start;
+         (range.start.min(end)..end)
+             .map(|ix| {
+                 let row = &rows[ix];
+@@ -2898,6 +2917,13 @@ impl Shell {
+                         )))
+                     })
+                     .children(table::row_cells(layout, kind, row, said, cx))
++                    .map(|row| {
++                        #[cfg(feature = "baseline")]
++                        if ix == first {
++                            return row.children(self.baseline.over_row());
++                        }
++                        row
++                    })
+             })
+             .collect()
+     }
+diff --git a/cluster/Cargo.toml b/cluster/Cargo.toml
+index e890fa7..bdaba82 100644
+--- a/cluster/Cargo.toml
++++ b/cluster/Cargo.toml
+@@ -6,6 +6,10 @@ license = "MIT"
+ publish = false
+ rust-version = "1.100"
+ 
++[features]
++# Timing marks for the performance baseline. Never in an ordinary build.
++baseline = []
++
+ [dependencies]
+ kybernetra = { path = ".." }
+ futures = "0.3"
+@@ -31,4 +35,18 @@ tower-test = "0.4.0"
+ hyper = { version = "1", features = ["http1", "server"] }
+ hyper-util = { version = "0.1", features = ["tokio"] }
+ http-body-util = "0.1"
+-tokio = { version = "1", features = ["io-util", "net", "test-util"] }
++tokio = { version = "1", features = ["io-std", "io-util", "net", "process", "signal", "test-util"] }
++
++[[example]]
++name = "baseline_backend"
++required-features = ["baseline"]
++
++[[example]]
++name = "baseline_run"
++required-features = ["baseline"]
++# Examples are not tested unless they say so.
++test = true
++
++[[test]]
++name = "baseline_marks"
++required-features = ["baseline"]
+diff --git a/cluster/examples/baseline_run.rs b/cluster/examples/baseline_run.rs
+index f310077..e2cd660 100644
+--- a/cluster/examples/baseline_run.rs
++++ b/cluster/examples/baseline_run.rs
+@@ -25,7 +25,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+ use tokio::signal::unix::{SignalKind, signal};
+ use tokio::time::{sleep, timeout};
+ 
+-const SERIES: &[&str] = &["app/one", "backend/all", "app/all", "app/discovery"];
++const SERIES: &[&str] = &["app/one", "backend/all", "app/discovery"];
+ const SAMPLES: usize = 5;
+ const CLIENT_LIMIT: Duration = Duration::from_secs(120);
+ const CPU_WINDOW: Duration = Duration::from_secs(10);
+diff --git a/cluster/src/kube/backend.rs b/cluster/src/kube/backend.rs
+index ea15797..9eb36df 100644
+--- a/cluster/src/kube/backend.rs
++++ b/cluster/src/kube/backend.rs
+@@ -493,8 +493,18 @@ where
+         + Sync
+         + 'static,
+ {
++    #[cfg(feature = "baseline")]
++    let marks = super::baseline::list_marks::<K>(&super::baseline::RECORDER);
+     restarting(
+-        move || watcher(api.clone(), watch_config(true)).boxed(),
++        move || {
++            let events = watcher(api.clone(), watch_config(true));
++            #[cfg(feature = "baseline")]
++            let events = {
++                let mut marks = marks();
++                events.inspect(move |event| marks.see(event))
++            };
++            events.boxed()
++        },
+         action,
+         RESTART_DELAY,
+     )
+diff --git a/cluster/src/kube/mod.rs b/cluster/src/kube/mod.rs
+index c53be6f..1299331 100644
+--- a/cluster/src/kube/mod.rs
++++ b/cluster/src/kube/mod.rs
+@@ -2,6 +2,8 @@
+ //! error mapping. Nothing here reads `~/.kube/config` or connects on its own.
+ 
+ mod backend;
++#[cfg(feature = "baseline")]
++pub mod baseline;
+ mod contexts;
+ mod discovery;
+ mod exec;
