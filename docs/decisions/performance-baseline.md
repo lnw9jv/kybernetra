@@ -1,7 +1,6 @@
 # Performance baseline: synthetic load, measured from outside
 
-Status: The harness is ready (2026-12-29). There are no accepted results yet: they need
-a clean commit. See [What is still open](#what-is-still-open).
+Status: Complete. See [medians and raw samples](baseline-results/README.md).
 
 ## Decision
 
@@ -95,10 +94,19 @@ before the context is.
 Compare a series only with itself. `backend/all` has no window, so it says nothing about
 the app, and proves nothing about one watch per namespace.
 
-## What is still open
+## Results
 
-- Two runs of `app/one`, `backend/all` and `app/discovery` on `620df67`, before all
-  namespaces could be shown. Its app cannot show them, so there is no `app/all`.
-- Two runs of all four series on the commit with M6.1.
-- Then the raw tables, the difference between the medians of two runs, and whether the
-  cost of the cluster-wide watch speaks against [the decision](all-namespaces.md).
+On the same Apple M4, single-namespace first-paint medians were 342.0 and 333.0 ms
+before M6.1 and 340.1 and 333.7 ms after it. Variation between runs exceeds the
+change in either paired measurement. Backend cluster-wide snapshot medians were
+285.0 and 285.1 ms before and 280.7 and 286.2 ms after.
+
+Keep the [cluster-wide watch](all-namespaces.md). On 6ac971f the app painted
+10,000 Pods across 100 namespaces in 340.5 and 339.6 ms. Median loaded RSS was
+123.6 and 122.9 MiB. At 100 changes per second CPU use was 21.9% and 23.3% of one
+core. After ten round trips median RSS was 130.0 and 129.9 MiB. This establishes
+a baseline for that view. We did not measure separate watches per namespace
+or real network latency.
+
+The [reports](baseline-results/README.md) include the discarded attempt.
+Use a distinct output filename for each invocation to retain all attempts.
