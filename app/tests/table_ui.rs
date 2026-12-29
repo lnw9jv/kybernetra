@@ -188,6 +188,10 @@ async fn a_wide_table_gives_status_more_room(cx: &mut TestAppContext) {
     // `CreateContainerConfigError` takes 169 px, and its symbol 15.
     assert!(width(&mut cx, 1_160.) >= px(186.));
     assert!(width(&mut cx, 800.) >= px(144.));
+    // A creation time at the Unix epoch produces a five-digit day count.
+    let age = cx.debug_bounds("row-age-checkout-7d9f-abcde").unwrap();
+    assert!(age.size.width >= px(48.));
+    assert!(age.right() <= cx.debug_bounds("resource-table").unwrap().right());
 }
 
 #[test]

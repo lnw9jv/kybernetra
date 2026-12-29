@@ -366,3 +366,46 @@ the Role in the README. The API server's audit log recorded that account.
   closed every connection within 2 s, and the server had no request left open.
 - With the container down, the node had already removed the run before it, and
   `kubectl logs -p` failed the same way.
+
+## Release check (2026-12-28)
+
+M4's check, and M5.1's check of namespace navigation, at `457e68c` in a debug
+build on macOS 27.3.1 (26C91). The cluster was Kubernetes v1.37.0 in a
+disposable kind 0.33.0 cluster (rootless Podman). The API server's audit log
+recorded the app's service account. It was bound to `cluster-admin`, so RBAC was
+not what kept it from writing, except in the two access cases below, where it was
+bound to `view`.
+
+M4, rejected and approved edits of a test ConfigMap:
+
+- The mock request traces in `cluster/tests/kube_dry_run.rs` and
+  `app/tests/yaml_draft_ui.rs` passed with the whole workspace (837 tests).
+- A discarded draft and a discarded review, after its dry run, stored nothing.
+- Invalid YAML, which was not sent, a dry run refused as invalid, one refused for
+  access, a competing edit and a replaced object stored nothing either. Each kept
+  the draft and said why.
+- Access removed between review and Apply: one update, answered 403, not sent
+  again. The draft was kept.
+- An approved edit: one dry run, then one update. Only that ConfigMap's
+  `resourceVersion` and value changed, and `r` showed the stored value.
+- In all, the app sent 9 updates: 7 dry runs, the refused one and the approved
+  one. No other write, no subresource and no Secret request.
+
+M5.1, namespace navigation:
+
+- Nothing was sent before a context was chosen.
+- Picker rows keep their height, also in a small window, and `:cm` opened
+  ConfigMaps in the current namespace.
+- Known limit: with a Thai keyboard layout `:` opened the picker, but the `c` and
+  `m` keys typed Thai letters there, so the driver put the text `cm` in. `:cm`
+  needs an English input source, as `AGENTS.md` says.
+- The sidebar showed the namespace. Choosing one in Namespaces returned to the
+  kind it was chosen from, and Cmd-R kept it over the kubeconfig's. Without a
+  choice, Cmd-R took up a changed kubeconfig namespace. Another context started
+  in its own.
+- A five-digit age (`20089d`) stayed on one line, in a full and a small window.
+  A test relay backdated `creationTimestamp` to get it.
+
+Not tried: applying with `cmd-enter` in the native app, as the driver could not
+release Cmd between presses (the button was used, and tests cover the key), and
+the service account limited to the README's Role.

@@ -699,14 +699,14 @@ impl Shell {
                 (":", "Go to kind"),
             ]);
         } else {
-            if !self.rows().is_empty() {
+            if !self.session.rows().is_empty() {
                 keys.push(MOVE);
             }
             let row = self.highlighted_row();
-            if row.is_some() && self.opens_rows() {
+            if row.is_some_and(|row| self.can_open(row)) {
                 keys.push((ENTER, "Open"));
             }
-            if row.is_some() {
+            if row.is_some_and(|row| self.session.any_object_ref(row).is_some()) {
                 keys.push(("y", "YAML"));
             }
             if self.session.detail().is_some() {
@@ -1074,14 +1074,23 @@ impl Shell {
         self.picker.as_ref().map(|ui| &ui.input)
     }
 
-    /// The only path that changes the kind; sidebar clicks and the picker use
-    /// it. Choosing the kind already shown keeps its running watch.
+    /// Sidebar and picker selections keep a running watch on the same kind.
     pub fn select(&mut self, resource: Resource, cx: &mut Context<Self>) {
         let changed = !self.session.shows_kind(&resource);
-        if let Some(ticket) = self.session.select(resource) {
+        let ticket = self.session.select(resource);
+        self.finish_selection(ticket, changed, cx);
+    }
+
+    fn finish_selection(
+        &mut self,
+        ticket: Option<Ticket>,
+        reset_highlights: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ticket) = ticket {
             self.sync_detail_task(); // a new kind ends the trail
             // Choosing the kind again only retries its list; the trail stays.
-            if changed {
+            if reset_highlights {
                 self.row_highlight = None;
                 self.link_highlight = None;
             }
@@ -1212,19 +1221,10 @@ impl Shell {
         self.table_scroll.0.borrow().base_handle.clone()
     }
 
-    fn rows(&self) -> &[Row] {
-        match self.session.list() {
-            ListState::Ready(rows)
-            | ListState::Disconnected { rows, .. }
-            | ListState::WatchDenied { rows, .. } => rows,
-            _ => &[],
-        }
-    }
-
     /// The row Enter would open, if it is still in the table.
     pub fn highlighted_row(&self) -> Option<&Row> {
         let key = self.row_highlight.as_deref()?;
-        self.rows().iter().find(|row| row.key() == key)
+        self.session.rows().iter().find(|row| row.key() == key)
     }
 
     /// The link Enter would follow, if the snapshot on screen still has it.
@@ -1237,11 +1237,16 @@ impl Shell {
         self.session.detail().map(view::links).unwrap_or_default()
     }
 
-    /// Only the kinds topology understands open a panel; other tables stay plain.
+    /// Namespace rows switch scope. Topology rows open a panel.
     fn opens_rows(&self) -> bool {
         self.session
             .navigation()
-            .is_some_and(|nav| Kind::of(&nav.selected).is_some())
+            .is_some_and(|nav| nav.selected.is_namespace() || Kind::of(&nav.selected).is_some())
+    }
+
+    /// A row without a name and UID cannot be told apart, so nothing opens it.
+    fn can_open(&self, row: &Row) -> bool {
+        self.opens_rows() && self.session.any_object_ref(row).is_some()
     }
 
     /// The next index when the arrow is pressed. Nothing highlighted yet:
@@ -1264,7 +1269,7 @@ impl Shell {
             .as_ref()
             .filter(|(key, ..)| self.row_highlight.as_ref() == Some(key))
             .map(|(_, ix, _)| *ix);
-        let rows = self.rows();
+        let rows = self.session.rows();
         let current = rows
             .iter()
             .position(|row| self.row_highlight.as_deref() == Some(row.key().as_ref()));
@@ -1356,7 +1361,13 @@ impl Shell {
         let Some(origin) = origin.filter(|_| self.opens_rows()) else {
             return;
         };
+        if let Some(ticket) = self.session.choose_namespace(origin, key) {
+            self.finish_selection(Some(ticket), true, cx);
+            self.table_focus.focus(window, cx);
+            return;
+        }
         let Some(source) = self
+            .session
             .rows()
             .iter()
             .find(|row| row.key() == key)
@@ -2443,6 +2454,7 @@ impl Shell {
             };
             h_flex()
                 .id(("suggestion", ix))
+                .flex_none()
                 .debug_selector(|| format!("suggestion-{ix}"))
                 .gap_3()
                 .px_3()
@@ -2657,12 +2669,35 @@ impl Shell {
             ))
             .child(self.anchor())
         });
+        let namespace = self.session.navigation().map(|nav| {
+            let label = format!("NS · {}", nav.namespace);
+            if let Some(resource) = items.iter().find(|r| r.is_namespace()).cloned() {
+                sidebar::kind(
+                    items.len(),
+                    &resource,
+                    label,
+                    nav.selected.is_namespace(),
+                    "namespace-button".into(),
+                    cx,
+                )
+                .on_click(cx.listener(once(move |this, window, cx| {
+                    if !this.swallowed_click() {
+                        this.select(resource.clone(), cx);
+                        this.table_focus.focus(window, cx);
+                    }
+                })))
+                .into_any_element()
+            } else {
+                div().flex_none().truncate().child(label).into_any_element()
+            }
+        });
         let sidebar = v_flex()
             .flex_none()
             .w(sidebar_width(window))
             .h_full()
             .px(px(8.))
             .children(context.map(|context| div().flex_none().child(context)))
+            .children(namespace)
             .child(
                 v_flex()
                     .id("sidebar")
@@ -2674,7 +2709,7 @@ impl Shell {
                     .children(lines),
             );
 
-        let rows = self.rows();
+        let rows = self.session.rows();
         // Rows of the right kind are in once a list was read; a row that is not
         // among them is gone, and the request must not wait for it to return.
         // A disconnect before the first list has read nothing yet.
@@ -2823,7 +2858,7 @@ impl Shell {
         has_keys: bool,
         cx: &mut Context<Self>,
     ) -> Vec<gpui_kit::Stateful<Div>> {
-        let rows = self.rows();
+        let rows = self.session.rows();
         let Some(kind) = self.session.navigation().map(|nav| &nav.selected) else {
             return Vec::new();
         };
@@ -2853,17 +2888,15 @@ impl Shell {
                             row.hover(|row| row.bg(hover))
                         }
                     })
-                    .when(
-                        opens && !row.name.is_empty() && !row.uid.is_empty(),
-                        |row| {
-                            row.on_click(cx.listener(once(move |this, window, cx| {
+                    .when(self.can_open(row), |element| {
+                        element.cursor_pointer().on_click(cx.listener(once(
+                            move |this, window, cx| {
                                 if !this.swallowed_click() {
                                     this.open_row(origin, &key, window, cx);
                                 }
-                            })))
-                        },
-                    )
-                    .when(opens, |row| row.cursor_pointer())
+                            },
+                        )))
+                    })
                     .children(table::row_cells(layout, kind, row, said, cx))
             })
             .collect()

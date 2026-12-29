@@ -1095,6 +1095,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
         kind("apps", "ReplicaSet", "replicasets", "rs", true),
         kind("", "Pod", "pods", "po", true),
         kind("", "Service", "services", "svc", true),
+        kind("", "Namespace", "namespaces", "ns", false),
         kind("", "Node", "nodes", "no", false),
         kind("a.example", "Widget", "widgets", "wd", true),
         kind("b.example", "Widget", "widgets", "wd", true),
@@ -1169,7 +1170,8 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
         }
         cluster.set_rows("", "nodes", rows);
     };
-    let other_rows: [(&str, &str, &[&str]); 2] = [
+    let other_rows: [(&str, &str, &[&str]); 3] = [
+        ("", "namespaces", &["default", "payments"]),
         ("a.example", "widgets", &["widget-alpha"]),
         ("b.example", "widgets", &["widget-beta"]),
     ];
@@ -1207,6 +1209,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
         &[
             other_rows[0],
             other_rows[1],
+            other_rows[2],
             ("slow.example", "slowwidgets", &["slow-widget"]),
         ],
     );

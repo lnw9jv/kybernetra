@@ -45,7 +45,9 @@ Treat command mode and live completion as one feature.
 
 `cmd-k` opens a menu of contexts, below the context in the sidebar or, in a log
 or YAML view, in the title bar. Nothing connects or closes until another context
-is chosen there. The start screen is shown only at launch. Its demo contexts come
+is chosen there. The namespace below the context opens Namespaces when discovered. There, click
+a row or press Enter to return to a namespaced table in that namespace.
+The start screen is shown only at launch. Its demo contexts come
 first, so that a stray Enter reaches no real cluster.
 
 `kybernetra::sections` groups the sidebar. API groups that Kubernetes does not
@@ -163,7 +165,7 @@ without connecting and labels `current-context` without selecting it. It
 connects only to the context you choose. Credential plugins are found on
 the `PATH` the app inherits, so start it from a shell until it has a bundle. `cmd-k` switches context and
 `cmd-r` reconnects the current one, reading the kubeconfig again: renewed
-credentials and a changed namespace are used, but a context that now points at
+credentials are used, as is a changed namespace unless you picked one, but a context that now points at
 another server or CA, as a recreated local cluster does, or changes its proxy
 or TLS settings, needs an app restart.
 
