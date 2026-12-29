@@ -101,6 +101,11 @@ pub struct Place {
     pub kind: Option<String>,
 }
 
+/// What a scope is called: a namespace, or `None` for all of them.
+pub(crate) fn namespace_title(namespace: Option<&str>) -> String {
+    namespace.unwrap_or("All namespaces").into()
+}
+
 pub fn place(session: &Session) -> Place {
     let Some(target) = session.target() else {
         return Place::default();
@@ -111,10 +116,12 @@ pub fn place(session: &Session) -> Place {
     };
     let (namespace, kind) = match session.navigation() {
         Some(nav) => (
-            nav.request_namespace().map(str::to_owned),
+            nav.selected
+                .namespaced
+                .then(|| namespace_title(nav.namespace.as_deref())),
             Some(kind_title(&nav.selected, items)),
         ),
-        None => (Some(target.namespace.clone()), None),
+        None => (Some(namespace_title(target.namespace.as_deref())), None),
     };
     Place {
         context: Some(target.context.clone()),

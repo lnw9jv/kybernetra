@@ -49,6 +49,8 @@ struct State {
     catalog: Vec<Resource>,
     rows: HashMap<Key, Vec<Row>>,
     forbidden: HashSet<Key>,
+    /// Kinds that may be listed in one namespace, but not in all.
+    forbidden_in_all: HashSet<Key>,
     /// Kinds whose next watch starts disconnected, with the reason.
     offline: HashMap<Key, String>,
     /// The namespace the next connections report, as an edited kubeconfig would.
@@ -64,8 +66,9 @@ struct State {
     containers: HashMap<String, Vec<Container>>,
     containers_failure: Option<LogEnd>,
     containers_hold: Option<oneshot::Receiver<()>>,
-    /// Objects as the API would return them. A row without one has a bare one.
-    manifests: HashMap<(Key, String), Value>,
+    /// Objects as the API would return them, by kind, namespace and name. A row
+    /// without one has a bare one.
+    manifests: HashMap<(Key, String, String), Value>,
     manifest_failure: Option<TopologyError>,
     manifest_hold: Option<oneshot::Receiver<()>>,
     manifest_reads: usize,
@@ -168,6 +171,11 @@ impl MockCluster {
         self.state().forbidden.insert(key(group, plural));
     }
 
+    /// New watches of this kind in all namespaces report `Forbidden` and end.
+    pub fn forbid_in_all_namespaces(&self, group: &str, plural: &str) {
+        self.state().forbidden_in_all.insert(key(group, plural));
+    }
+
     /// Like [`forbid`](Self::forbid), and open watches of this kind fail now.
     pub fn revoke(&self, group: &str, plural: &str) {
         self.forbid(group, plural);
@@ -265,10 +273,11 @@ impl MockCluster {
         Gate { tx }
     }
 
+    /// In the namespace its metadata names.
     pub fn set_manifest(&self, group: &str, plural: &str, name: &str, object: Value) {
-        self.state()
-            .manifests
-            .insert((key(group, plural), name.into()), object);
+        let namespace = object["metadata"]["namespace"].as_str().unwrap_or_default();
+        let at = (key(group, plural), namespace.into(), name.into());
+        self.state().manifests.insert(at, object);
     }
 
     /// The next read of an object's YAML fails with `error`.
@@ -481,7 +490,8 @@ fn live(state: &State, object: &ObjectRef) -> Result<Value, TopologyError> {
     if row.uid != object.uid {
         return Err(TopologyError::Replaced);
     }
-    let known = state.manifests.get(&(key, object.name.clone())).cloned();
+    let at = (key, object.namespace.clone(), object.name.clone());
+    let known = state.manifests.get(&at).cloned();
     Ok(known.unwrap_or_else(|| {
         let mut metadata = json!({"name": row.name, "uid": row.uid});
         if let Some(namespace) = &row.namespace {
@@ -631,8 +641,14 @@ impl Backend for MockCluster {
         state
             .watches
             .push((resource.plural.clone(), namespace.map(str::to_owned)));
-        if state.forbidden.contains(&key) {
-            let failure = Failure::Forbidden(format!("cannot watch {}", resource.plural));
+        let in_all = resource.namespaced && namespace.is_none();
+        if state.forbidden.contains(&key) || in_all && state.forbidden_in_all.contains(&key) {
+            let what = format!("cannot watch {}", resource.plural);
+            let failure = Failure::Forbidden(if in_all {
+                what + " in all namespaces"
+            } else {
+                what
+            });
             let _ = tx.unbounded_send(WatchUpdate::Failed(failure));
             // `tx` drops here, so the stream ends after that item.
         } else {
@@ -745,9 +761,8 @@ impl Backend for MockCluster {
                 .map_err(ApplyError::from)
                 .and_then(|(after, _)| {
                     let key = key(&object.resource.group, &object.resource.plural);
-                    state
-                        .manifests
-                        .insert((key, object.name.clone()), after.clone());
+                    let at = (key, object.namespace.clone(), object.name.clone());
+                    state.manifests.insert(at, after.clone());
                     Ok(render(after)?)
                 }),
         };
@@ -862,6 +877,7 @@ fn container(name: &str, kind: ContainerKind, restarts: u32) -> Container {
 
 /// A Deployment of the demo with what belongs to it.
 struct Workload {
+    namespace: &'static str,
     app: &'static str,
     /// Of its ReplicaSet.
     hash: &'static str,
@@ -1007,13 +1023,17 @@ fn kind(group: &str, kind: &str, plural: &str, short: &str, namespaced: bool) ->
 }
 
 /// The table row's UID. Topology facts reuse it, so a link and a row agree.
-fn uid(resource: &Resource, name: &str) -> String {
+fn uid(resource: &Resource, namespace: &str, name: &str) -> String {
     let group = if resource.group.is_empty() {
         "core"
     } else {
         &resource.group
     };
-    format!("{name}.{}.{group}", resource.plural)
+    let uid = format!("{name}.{}.{group}", resource.plural);
+    match namespace {
+        "default" => format!("{uid}.default"),
+        _ => uid,
+    }
 }
 
 fn rows(resource: &Resource, namespace: &str, names: &[&str]) -> Vec<Row> {
@@ -1022,7 +1042,7 @@ fn rows(resource: &Resource, namespace: &str, names: &[&str]) -> Vec<Row> {
         .map(|name| Row {
             name: (*name).into(),
             namespace: resource.namespaced.then(|| namespace.into()),
-            uid: uid(resource, name),
+            uid: uid(resource, namespace, name),
             ..Default::default()
         })
         .collect()
@@ -1048,6 +1068,7 @@ const fn workload(
     pods: &'static [DemoPod],
 ) -> Workload {
     Workload {
+        namespace: "payments",
         app,
         hash,
         age: Duration::from_secs(age),
@@ -1061,7 +1082,7 @@ const fn pod(suffix: &'static str, waiting: Option<(&'static str, u32)>) -> Demo
 }
 
 /// At least one of each level, so that the demo shows what each looks like.
-const STAGING: [Workload; 5] = [
+const STAGING: [Workload; 6] = [
     workload("checkout", "7d9f", 12 * 24 * HOUR, 1, &[pod("abcde", None)]),
     workload("ledger", "5c4b", 40 * 24 * HOUR, 1, &[pod("fghij", None)]),
     workload(
@@ -1082,6 +1103,11 @@ const STAGING: [Workload; 5] = [
             pod("x8vzt", Some(("CrashLoopBackOff", 14))),
         ],
     ),
+    // The same name in another namespace, which only the namespace tells apart.
+    Workload {
+        namespace: "default",
+        ..workload("checkout", "6f5c", 2 * 24 * HOUR, 1, &[pod("qrstu", None)])
+    },
 ];
 
 const SLOW: Workload = workload("slow-checkout", "6b8d", HOUR, 1, &[pod("xk2lm", None)]);
@@ -1113,13 +1139,20 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
             let names: Vec<&str> = facts.iter().map(|f| f.object.name.as_str()).collect();
             let mut rows = rows(resource, "payments", &names);
             for (ix, (row, fact)) in rows.iter_mut().zip(&facts).enumerate() {
-                let of = |work: &&Workload| fact.labels.get("app").is_some_and(|a| a == work.app);
+                row.namespace = Some(fact.object.namespace.clone());
+                row.uid.clone_from(&fact.object.uid);
+                let of = |work: &&Workload| {
+                    work.namespace == fact.object.namespace
+                        && fact.labels.get("app").is_some_and(|a| a == work.app)
+                };
                 if let Some(work) = workloads.iter().find(of) {
                     row.created = i64::try_from(now.saturating_sub(work.age).as_secs()).ok();
                     row.health = work.health(kind, &row.name);
                     row.extra = work.extra(kind, &row.name, ix);
                 }
             }
+            // As the kube backend sorts them.
+            rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
             cluster.set_rows(&resource.group, &resource.plural, rows);
             cluster.set_facts(kind, facts);
         }
@@ -1223,35 +1256,34 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     (contexts, connector)
 }
 
-/// The objects of `workloads`, in `payments`.
 /// Each of `workloads` gets a Deployment, ReplicaSet, ConfigMap and Service and
 /// its Pods, and the table rows come from them.
 fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Facts>)> {
-    let object = |kind: Kind, name: &str| ObjectRef {
+    let object = |ns: &str, kind: Kind, name: &str| ObjectRef {
         resource: kind.find(catalog).expect("demo kind").clone(),
-        namespace: "payments".into(),
+        namespace: ns.into(),
         name: name.into(),
-        uid: uid(kind.find(catalog).expect("demo kind"), name),
+        uid: uid(kind.find(catalog).expect("demo kind"), ns, name),
     };
-    let plain = |kind: Kind, name: &str, app: &str| Facts {
-        object: object(kind, name),
+    let plain = |ns: &str, kind: Kind, name: &str, app: &str| Facts {
+        object: object(ns, kind, name),
         labels: BTreeMap::from([("app".to_string(), app.to_string())]),
         owners: vec![],
         pod: None,
         service_selector: None,
     };
-    let owned = |kind: Kind, name: &str, app: &str, owner: (Kind, &str)| {
-        let o = object(owner.0, owner.1);
+    let owned = |ns: &str, kind: Kind, name: &str, app: &str, owner: (Kind, &str)| {
+        let o = object(ns, owner.0, owner.1);
         Facts {
             owners: vec![Owner {
                 uid: o.uid,
                 group: o.resource.group,
                 kind: o.resource.kind,
             }],
-            ..plain(kind, name, app)
+            ..plain(ns, kind, name, app)
         }
     };
-    let pod = |name: &str, app: &str, rs: &str| Facts {
+    let pod = |ns: &str, name: &str, app: &str, rs: &str| Facts {
         pod: Some(PodFacts {
             config_maps_by_volume: BTreeMap::from([(
                 "config".into(),
@@ -1265,42 +1297,45 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
                 path: format!("/etc/{app}"),
             }],
         }),
-        ..owned(Kind::Pod, name, app, (Kind::ReplicaSet, rs))
+        ..owned(ns, Kind::Pod, name, app, (Kind::ReplicaSet, rs))
     };
-    let service = |name: &str| Facts {
+    let service = |ns: &str, name: &str| Facts {
         service_selector: Some(BTreeMap::from([("app".to_string(), name.to_string())])),
-        ..plain(Kind::Service, name, name)
+        ..plain(ns, Kind::Service, name, name)
     };
-    let each = |make: &dyn Fn(&str, &str) -> Facts| {
-        let facts = workloads.iter().map(|work| make(work.app, work.hash));
+    let each = |make: &dyn Fn(&str, &str, &str) -> Facts| {
+        let facts = workloads
+            .iter()
+            .map(|work| make(work.namespace, work.app, work.hash));
         facts.collect::<Vec<_>>()
     };
     let pods = workloads.iter().flat_map(|work| {
         let set = format!("{}-{}", work.app, work.hash);
         work.pods
             .iter()
-            .map(move |p| (work.pod_name(p), work.app, set.clone()))
+            .map(move |p| (work.namespace, work.pod_name(p), work.app, set.clone()))
     });
     vec![
         (
             Kind::Deployment,
-            each(&|app, _| plain(Kind::Deployment, app, app)),
+            each(&|ns, app, _| plain(ns, Kind::Deployment, app, app)),
         ),
         (
             Kind::ReplicaSet,
-            each(&|app, hash| {
+            each(&|ns, app, hash| {
                 let name = format!("{app}-{hash}");
-                owned(Kind::ReplicaSet, &name, app, (Kind::Deployment, app))
+                owned(ns, Kind::ReplicaSet, &name, app, (Kind::Deployment, app))
             }),
         ),
         (
             Kind::Pod,
-            pods.map(|(name, app, set)| pod(&name, app, &set)).collect(),
+            pods.map(|(ns, name, app, set)| pod(ns, &name, app, &set))
+                .collect(),
         ),
         (
             Kind::ConfigMap,
-            each(&|app, _| plain(Kind::ConfigMap, &format!("{app}-config"), app)),
+            each(&|ns, app, _| plain(ns, Kind::ConfigMap, &format!("{app}-config"), app)),
         ),
-        (Kind::Service, each(&|app, _| service(app))),
+        (Kind::Service, each(&|ns, app, _| service(ns, app))),
     ]
 }

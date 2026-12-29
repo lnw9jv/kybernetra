@@ -1384,7 +1384,7 @@ async fn retry_follows_a_namespace_the_context_moved_to(cx: &mut TestAppContext)
 
     assert_eq!(watched(&cluster).as_deref(), Some("orders"));
     let namespace = shell.read_with(&cx, |s, _| s.navigation().unwrap().namespace.clone());
-    assert_eq!(namespace, "orders");
+    assert_eq!(namespace.as_deref(), Some("orders"));
 }
 
 /// A chosen namespace outlives a reconnect; choosing a context starts over.

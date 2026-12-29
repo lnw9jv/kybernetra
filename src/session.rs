@@ -133,7 +133,8 @@ pub struct Ticket(u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub context: String,
-    pub namespace: String,
+    /// `None` for all namespaces.
+    pub namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,7 +176,7 @@ pub struct Session {
     /// A default chosen by `default_kind` does not replace it.
     remembered: Option<Resource>,
     namespace_return: Option<Resource>,
-    /// The user picked the namespace, so a reconnect must not replace it.
+    /// The user picked the namespace, or all of them, so a reconnect must not replace it.
     namespace_chosen: bool,
     next: u64,
     catalog_ticket: Option<Ticket>,
@@ -268,7 +269,7 @@ impl Session {
         self.namespace_return = None;
         self.begin(Target {
             context: context.into(),
-            namespace: namespace.into(),
+            namespace: Some(namespace.into()),
         })
     }
 
@@ -280,7 +281,7 @@ impl Session {
             return;
         }
         if let Some(target) = &mut self.target {
-            target.namespace = namespace.into();
+            target.namespace = Some(namespace.into());
         }
     }
 
@@ -340,11 +341,7 @@ impl Session {
         if nav.selected.same_kind(&resource) {
             // The failed watch has ended; choosing the kind again is the way
             // to try once more without reloading the catalog.
-            return matches!(
-                self.list,
-                ListState::Failed(_) | ListState::WatchDenied { .. }
-            )
-            .then(|| self.begin_list());
+            return self.ended().then(|| self.begin_list());
         }
         if !resource.namespaced && nav.selected.namespaced {
             self.namespace_return = Some(nav.selected.clone());
@@ -377,9 +374,8 @@ impl Session {
         let CatalogState::Ready(items) = &self.catalog else {
             return None;
         };
-        let nav = self.nav.as_mut()?;
-        nav.namespace.clone_from(&name);
-        self.target.as_mut()?.namespace = name;
+        self.nav.as_mut()?.namespace = Some(name.clone());
+        self.target.as_mut()?.namespace = Some(name);
         self.namespace_chosen = true;
         // A reconnect discovers again, so the kind left behind may be gone.
         let back = self.namespace_return.take().and_then(|left| {
@@ -399,6 +395,32 @@ impl Session {
             return self.select(kind);
         }
         Some(self.begin_list())
+    }
+
+    /// Lists the kind on screen in `namespace`, or in all for `None`. `None` when
+    /// `origin` is stale, the kind is cluster-scoped, or the list of that scope
+    /// is already running.
+    pub fn choose_scope(&mut self, origin: Ticket, namespace: Option<String>) -> Option<Ticket> {
+        if !self.accepts(origin) {
+            return None;
+        }
+        let nav = self.nav.as_mut().filter(|nav| nav.selected.namespaced)?;
+        self.namespace_chosen = true; // even when it is the one in use
+        if nav.namespace == namespace {
+            return self.ended().then(|| self.begin_list());
+        }
+        nav.namespace.clone_from(&namespace);
+        self.target.as_mut()?.namespace = namespace;
+        self.clear_detail(); // its object may not be in the new list
+        Some(self.begin_list())
+    }
+
+    /// Whether the watch gave up, so that choosing the same again retries it.
+    fn ended(&self) -> bool {
+        matches!(
+            self.list,
+            ListState::Failed(_) | ListState::WatchDenied { .. }
+        )
     }
 
     /// Returns `false`, changing nothing, when `ticket` is not the latest list request.
@@ -503,7 +525,10 @@ impl Session {
         let listed = !object.name.is_empty()
             && !object.uid.is_empty()
             && nav.selected.same_kind(&object.resource)
-            && nav.namespace == object.namespace;
+            && nav
+                .namespace
+                .as_ref()
+                .is_none_or(|namespace| *namespace == object.namespace);
         rows.iter().filter(|_| listed).find(|row| {
             row.name == object.name
                 && row.uid == object.uid

@@ -528,8 +528,9 @@ async fn namespace_selection_changes_the_watch(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(":");
     cx.simulate_input("cm");
     cx.simulate_keystrokes("enter");
-    let button = cx.debug_bounds("namespace-button").unwrap();
-    common::click_at(&mut cx, button.center(), 1);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("ns");
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(cluster.watches().last(), Some(&("namespaces".into(), None)));
     cx.simulate_keystrokes("down enter");

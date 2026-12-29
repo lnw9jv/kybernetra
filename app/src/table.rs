@@ -14,7 +14,7 @@ use kybernetra::health::{Level, age, has_health, is_node};
 use kybernetra::session::Row;
 
 use crate::theme::palette;
-use crate::ui::{SMALL, symbol};
+use crate::ui::{SMALL, keep_end, symbol};
 
 const AGE_WIDTH: f32 = 54.;
 const NONE: &str = "\u{2014}";
@@ -103,6 +103,8 @@ pub(crate) fn now() -> i64 {
 /// The columns a table has room for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
+    /// Only where the rows can be of several namespaces.
+    pub namespace: Option<Pixels>,
     ready: bool,
     status: Option<Pixels>,
     /// Which of the rows' extra columns, and how wide.
@@ -118,7 +120,9 @@ fn wide(chars: usize) -> f32 {
 
 /// As wide as the longest cell needs, within bounds. The names come first, for they
 /// often differ only at the end, then the extra columns in their order.
-pub fn layout(table: Pixels, kind: Option<&Resource>, rows: &[Row]) -> Layout {
+/// `namespaces` is whether the rows can be of several, and then the column that
+/// tells them apart outlasts Age and Ready.
+pub fn layout(table: Pixels, kind: Option<&Resource>, rows: &[Row], namespaces: bool) -> Layout {
     let with_health = kind.is_some_and(has_health);
     let space = f32::from(table);
     let longest = |text: &dyn Fn(&Row) -> usize| rows.iter().map(text).max().unwrap_or(0);
@@ -131,10 +135,19 @@ pub fn layout(table: Pixels, kind: Option<&Resource>, rows: &[Row]) -> Layout {
         // Beside the text its symbol, and never less than its title.
         px((wide(words) + 15.).max(60.)).min(status_width(table))
     });
-    let ready = with_health && !kind.is_some_and(is_node);
-    let age = show_age(table, with_health);
+    let namespace = namespaces.then(|| {
+        let names = longest(&|row| row.namespace.as_ref().map_or(0, |ns| ns.chars().count()));
+        px(wide(names).clamp(72., (space / 4.).max(72.)))
+    });
+    let taken = 26. + 110. // the narrowest name
+        + namespace.map_or(0., |width| f32::from(width) + 10.)
+        + status.map_or(0., |width| f32::from(width) + 10.);
+    let fits = |more: f32| !namespaces || taken + more <= space;
+    let ready = with_health && !kind.is_some_and(is_node) && fits(56.);
+    let age = show_age(table, with_health) && fits(AGE_WIDTH + 10. + if ready { 56. } else { 0. });
     let name = wide(longest(&|row| row.name.chars().count())).clamp(110., (space * 0.6).max(110.));
     let mut left = space - 26. - name;
+    left -= namespace.map_or(0., |width| f32::from(width) + 10.);
     left -= status.map_or(0., |status| f32::from(status) + 10.);
     left -= if ready { 56. } else { 0. } + if age { AGE_WIDTH + 10. } else { 0. };
     let titles = rows.first().map(|row| row.extra.columns.iter());
@@ -161,6 +174,7 @@ pub fn layout(table: Pixels, kind: Option<&Resource>, rows: &[Row]) -> Layout {
     });
     let extra = extra.collect();
     Layout {
+        namespace,
         ready,
         status,
         extra,
@@ -172,13 +186,19 @@ impl Layout {
     /// The cells of a line: the name takes what the others leave.
     fn line(
         &self,
+        namespace: Div,
         name: Div,
         ready: Div,
         status: Div,
         extra: impl Fn(usize) -> Div,
         age: Div,
     ) -> Vec<Div> {
-        let mut cells = vec![name.flex_1().min_w(px(110.)).truncate()];
+        let mut cells = Vec::new();
+        cells.extend(
+            self.namespace
+                .map(|width| namespace.flex_none().w(width).truncate()),
+        );
+        cells.push(name.flex_1().min_w(px(110.)).truncate());
         if self.ready {
             cells.push(ready.flex_none().w(px(46.)).text_right());
         }
@@ -218,6 +238,7 @@ pub(crate) fn head(layout: &Layout, rows: &[Row], cx: &App) -> Div {
         .text_size(SMALL)
         .text_color(cx.theme().muted_foreground)
         .children(layout.line(
+            div().child("Namespace"),
             div().child("Name"),
             div().child("Ready"),
             div().child("Status"),
@@ -250,6 +271,12 @@ pub(crate) fn row_cells(
         div().debug_selector(move || selector)
     };
     layout.line(
+        // Often only the end tells two of them apart.
+        cell("namespace").text_color(muted).child(keep_end(clipped(
+            "namespace",
+            row.namespace.clone().unwrap_or_default(),
+            None,
+        ))),
         cell("name")
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(px(12.))
@@ -290,6 +317,7 @@ pub(crate) fn row_cells(
 pub(crate) fn title(
     (kind, count, attention): (String, usize, Option<String>),
     counted: bool,
+    namespace: Option<Stateful<Div>>,
     cx: &App,
 ) -> Div {
     h_flex()
@@ -324,4 +352,6 @@ pub(crate) fn title(
                 .child(symbol(Level::Warning, cx))
                 .child(text)
         }))
+        // At the far end, over what it changes.
+        .children(namespace.map(|field| div().flex_1().flex().justify_end().child(field)))
 }

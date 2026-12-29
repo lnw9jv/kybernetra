@@ -1788,3 +1788,25 @@ async fn an_expired_certificate_ends_a_log_with_the_reconnect_text() {
         "{told:?}"
     );
 }
+
+/// One namespace being allowed says nothing of all, so the refusal says which.
+#[tokio::test]
+async fn a_refused_list_of_all_namespaces_says_so() {
+    let kind = |group: &str, kind: &str, plural: &str| Resource {
+        group: group.into(),
+        kind: kind.into(),
+        singular: kind.to_lowercase(),
+        plural: plural.into(),
+        ..configmaps()
+    };
+    // One watched as whole objects and one as a table.
+    for (resource, path) in [
+        (kind("", "Pod", "pods"), "/api/v1/pods"),
+        (configmaps(), "/api/v1/configmaps"),
+    ] {
+        let client = support::serve(vec![support::status(path, 403, "Forbidden", "SYNTHETIC")]);
+        let told = next(&mut backend(client).watch(&resource, None)).await;
+        let text = format!("cannot list {} in all namespaces", resource.plural);
+        assert_eq!(told, Some(WatchUpdate::Failed(Failure::Forbidden(text))));
+    }
+}

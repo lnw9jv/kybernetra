@@ -5,6 +5,7 @@ pub mod chrome;
 pub mod context_menu;
 mod icons;
 pub mod logs;
+mod namespace_menu;
 pub mod shell;
 mod sidebar;
 pub mod table;

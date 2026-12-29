@@ -258,7 +258,7 @@ fn columns_are_as_wide_as_their_cells_and_the_name_comes_first() {
         with_cells("a", ["1", &long, "7"]),
         with_cells("b", ["1", "", "70000000"]),
     ];
-    let extra = |table, rows: &[Row]| layout(px(table), Some(&widgets), rows).extra;
+    let extra = |table, rows: &[Row]| layout(px(table), Some(&widgets), rows, false).extra;
     let wide = extra(1_000., &rows);
     assert_eq!(
         wide.iter().map(|(ix, _)| *ix).collect::<Vec<_>>(),
