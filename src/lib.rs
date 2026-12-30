@@ -10,4 +10,5 @@ pub mod navigation;
 pub mod picker;
 pub mod sections;
 pub mod session;
+pub mod table_view;
 pub mod topology;

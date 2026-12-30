@@ -1,18 +1,23 @@
 //! What the resource table says, and how a row looks.
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::{
-    App, Div, ElementId, FontWeight, InteractiveElement as _, ParentElement as _, Pixels,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div,
+    App, Context, Div, ElementId, FontWeight, InteractiveElement as _, ParentElement as _, Pixels,
+    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px,
 };
 use kybernetra::catalog::{Resource, kind_title};
+use kybernetra::columns::Column;
 use kybernetra::health::{Level, age, has_health, is_node};
 use kybernetra::session::Row;
+use kybernetra::table_view::{SortBy, extra_column, printed_row};
 
+use crate::shell::Shell;
+use crate::table_tools::arrow;
 use crate::theme::palette;
 use crate::ui::{SMALL, keep_end, symbol};
 
@@ -110,6 +115,8 @@ pub struct Layout {
     /// Which of the rows' extra columns, and how wide.
     pub extra: Vec<(usize, Pixels)>,
     age: bool,
+    /// All extra columns of the table, those of its first row that has any.
+    columns: Arc<[Column]>,
 }
 
 /// About how wide `chars` letters are. A cell that is wider after all is cut,
@@ -150,11 +157,12 @@ pub fn layout(table: Pixels, kind: Option<&Resource>, rows: &[Row], namespaces: 
     left -= namespace.map_or(0., |width| f32::from(width) + 10.);
     left -= status.map_or(0., |status| f32::from(status) + 10.);
     left -= if ready { 56. } else { 0. } + if age { AGE_WIDTH + 10. } else { 0. };
-    let titles = rows.first().map(|row| row.extra.columns.iter());
+    let columns = printed_row(rows).map(|row| row.extra.columns.clone());
+    let columns = columns.unwrap_or_default();
     let mut extra = Vec::new();
-    for (ix, column) in titles.into_iter().flatten().enumerate() {
+    for (ix, column) in columns.iter().enumerate() {
         let cells = longest(&|row| {
-            let cell = row.extra.cells.get(ix);
+            let cell = row.extra.cell(&columns, ix);
             cell.map_or(0, |cell| cell.chars().count())
         });
         // In steps, so that one more digit does not move the whole table.
@@ -179,10 +187,16 @@ pub fn layout(table: Pixels, kind: Option<&Resource>, rows: &[Row], namespaces: 
         status,
         extra,
         age,
+        columns,
     }
 }
 
 impl Layout {
+    /// What `row` says in the extra column at `ix`, if it has that column.
+    pub fn cell<'a>(&self, row: &'a Row, ix: usize) -> Option<&'a str> {
+        row.extra.cell(&self.columns, ix)
+    }
+
     /// The cells of a line: the name takes what the others leave.
     fn line(
         &self,
@@ -224,9 +238,44 @@ fn clipped(id: impl Into<ElementId>, text: String, tip: Option<&'static str>) ->
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
-pub(crate) fn head(layout: &Layout, rows: &[Row], cx: &App) -> Div {
-    let columns = rows.first().map(|row| row.extra.columns.clone());
-    let columns = columns.unwrap_or_default();
+/// The titles. A click on one sorts by its column.
+pub(crate) fn head(
+    layout: &Layout,
+    rows: &[Row],
+    sort: Option<&(SortBy, bool)>,
+    cx: &mut Context<Shell>,
+) -> Div {
+    let printed = printed_row(rows);
+    let title = |text: &str, by: Option<SortBy>| {
+        let Some(by) = by else {
+            return div().truncate().child(SharedString::from(text.to_string()));
+        };
+        let sort = sort.filter(|(active, _)| *active == by);
+        // In front, for a narrow column cuts the end.
+        let said = match sort {
+            Some((_, descending)) => format!("{} {text}", arrow(*descending)),
+            None => text.into(),
+        };
+        let does = format!("Sort by {text}");
+        let selector = format!("sort-{}", text.to_lowercase());
+        div().child(
+            div()
+                .id(SharedString::from(format!("sort-{by:?}")))
+                .debug_selector(move || selector)
+                .role(Role::Button)
+                .aria_label(SharedString::from(does))
+                .truncate()
+                .cursor_pointer()
+                .hover(|title| title.text_color(cx.theme().foreground))
+                .child(SharedString::from(said))
+                // Every click counts: a double one goes two steps on.
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.swallowed_click() {
+                        this.sort_by(by.clone(), cx);
+                    }
+                })),
+        )
+    };
     h_flex()
         .flex_none()
         .h(px(26.))
@@ -238,18 +287,19 @@ pub(crate) fn head(layout: &Layout, rows: &[Row], cx: &App) -> Div {
         .text_size(SMALL)
         .text_color(cx.theme().muted_foreground)
         .children(layout.line(
-            div().child("Namespace"),
-            div().child("Name"),
-            div().child("Ready"),
-            div().child("Status"),
+            title("Namespace", Some(SortBy::Namespace)),
+            title("Name", Some(SortBy::Name)),
+            title("Ready", Some(SortBy::Ready)),
+            title("Status", Some(SortBy::Status)),
             |ix| {
-                let column = &columns[ix];
-                div()
+                let Some(row) = printed else {
+                    return div();
+                };
+                let column = &row.extra.columns[ix];
+                title(&column.title, extra_column(row, ix))
                     .when(column.number, |cell| cell.text_right())
-                    .truncate()
-                    .child(SharedString::from(&column.title))
             },
-            div().child("Age"),
+            title("Age", Some(SortBy::Age)),
         ))
 }
 
@@ -296,9 +346,10 @@ pub(crate) fn row_cells(
                     .map(|text| clipped("status", text, None).flex_1().min_w_0()),
             ),
         |ix| {
-            let Some((column, text)) = row.extra.iter().nth(ix) else {
+            let Some(text) = layout.cell(row, ix) else {
                 return div();
             };
+            let column = &layout.columns[ix];
             let known = !text.is_empty();
             let text = if known { text } else { NONE };
             let tip = (!known && is_node(kind) && column.title == "Pods")
@@ -317,6 +368,7 @@ pub(crate) fn row_cells(
 pub(crate) fn title(
     (kind, count, attention): (String, usize, Option<String>),
     counted: bool,
+    matches: Option<usize>,
     namespace: Option<Stateful<Div>>,
     cx: &App,
 ) -> Div {
@@ -340,7 +392,10 @@ pub(crate) fn title(
                 div()
                     .flex_none()
                     .text_color(cx.theme().muted_foreground)
-                    .child(count.to_string()),
+                    .child(match matches {
+                        Some(matches) => format!("{matches} of {count}"),
+                        None => count.to_string(),
+                    }),
             )
         })
         .children(attention.map(|text| {

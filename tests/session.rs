@@ -154,6 +154,28 @@ fn delayed_a1_rows_after_a2_is_ready_are_ignored() {
     assert_eq!(session.list(), &ListState::Ready(vec![next_row]));
 }
 
+/// What is made from the rows is made again when, and only when, it goes up.
+#[test]
+fn the_revision_goes_up_with_every_change_of_the_list() {
+    let (mut session, t1) = loaded(&[kind("", "pods", true), common::configmaps()]);
+    let mut last = session.revision();
+    let mut moved = |session: &Session| {
+        let now = session.revision();
+        std::mem::replace(&mut last, now) != now
+    };
+    assert!(session.apply_list(t1, WatchUpdate::Snapshot(vec![row("x")])));
+    assert!(moved(&session));
+    let lost = Failure::Disconnected("gone".into());
+    assert!(session.apply_list(t1, WatchUpdate::Failed(lost)));
+    assert!(moved(&session));
+    session.select(common::configmaps());
+    assert!(moved(&session));
+    assert!(!session.apply_list(t1, WatchUpdate::Snapshot(vec![row("x")])));
+    assert!(!moved(&session));
+    session.retry();
+    assert!(moved(&session));
+}
+
 #[test]
 fn stale_rows_from_previous_kind_are_ignored() {
     let (mut session, t1) = loaded(&[kind("", "pods", true), common::configmaps()]);

@@ -11,6 +11,7 @@ mod namespace_menu;
 pub mod shell;
 mod sidebar;
 pub mod table;
+pub mod table_tools;
 pub mod tabs;
 pub mod terminal;
 pub mod theme;

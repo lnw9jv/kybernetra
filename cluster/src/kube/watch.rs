@@ -1,6 +1,7 @@
 //! Turning kube's watcher events into the snapshots the session wants.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ::kube::runtime::watcher::{Error, Event};
@@ -36,6 +37,7 @@ fn entry<K: RowSource>(object: &K) -> (String, Row) {
             .map(|time| time.0.as_second()),
         health: object.health(),
         extra: object.extra(),
+        labels: meta.labels.clone().filter(|l| !l.is_empty()).map(Arc::new),
     };
     (row.key().into_owned(), row)
 }

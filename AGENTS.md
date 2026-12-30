@@ -85,6 +85,16 @@ are shown immediately. Flush pending changes before a watch fails or ends.
 Use `KubeBackend::paced` for each watch. It spaces successive attempts to open
 that watch at least one second apart, even if a proxy closes it immediately.
 
+Search, filter and sort work on the rows already loaded and never ask the cluster.
+`table_view::TableView` points into the full snapshot, which stays in `Session`:
+whatever draws a row or acts on one goes through `Shell::table_view`. It follows
+`Session::revision`, which goes up wherever `Session::list` is set. Topology, counts and
+column widths use all rows, not the visible ones. Rows keep labels, and no annotations
+(`docs/decisions/row-labels.md`). A row's element is named by `Row::key`, not its place,
+or a click cut in two by an update opens another row. A column whose text would sort
+wrongly, a time or a size, is not `Column::sortable`. Filters go with another kind,
+scope or context, a sort with another kind or context; Cmd-R keeps both.
+
 ## Look
 
 `theme::Palette` has all colours. Only the window's edges are glass: what is read
@@ -109,6 +119,12 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   selected Pods) are not read yet. Keys:
   - Table: Up/Down highlight; Enter or a click opens a Deployment,
     ReplicaSet, Pod, Service or ConfigMap.
+  - Table: `/` searches: words are parts of a name or namespace, `key=value` is an
+    exact label, and all must match. In the field letters, `:` and `?` are text; Enter
+    goes to the table, Escape clears all filters, then leaves. Escape in the table
+    clears them too. `f` filters by status, `s` sorts, as a click on a heading does, and
+    `c` copies the name, namespace or UID of the highlighted row. Clearing a filter and
+    opening a row take a key pressed anew (`Shell::key_repeats`), whatever it closed.
   - Details: Up/Down highlight a link; Enter or a click follows it; Escape
     goes Back (an open picker closes first); `r` refreshes.
   - Tab and Shift-Tab move between the table and the details panel.
