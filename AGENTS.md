@@ -206,6 +206,11 @@ Tests that build a client use `HTTPS_PROXY`/`https_proxy` as the app does. With
 a SOCKS proxy set they fail, so run
 `env -u HTTPS_PROXY -u https_proxy cargo test --workspace`.
 
+The timing marks of the performance baseline (`docs/decisions/performance-baseline.md`)
+exist only with `--features baseline`. When you change `start_list`, `apply_catalog`,
+`render_rows` or `kube::backend::rows_of`, run Clippy and the tests with it too, as CI
+does. Never compare its times unless they come from release builds on one machine.
+
 Add regression tests for changed behavior. For navigation, cover alias matching,
 ambiguous custom resources, cancellation, focus handling, and stale results
 after context switches. For writes, verify that cancellation and failed dry

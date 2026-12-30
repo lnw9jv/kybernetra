@@ -1,0 +1,2 @@
+# Unchanged empty lines of a patch are a single space.
+*.patch -whitespace

@@ -42,3 +42,9 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
+      # The hooks of the performance baseline must keep compiling. No times are checked.
+      - name: Check the performance baseline
+        run: |
+          unset KUBECONFIG
+          cargo clippy --locked --workspace --all-targets --features baseline -- -D warnings
+          cargo test --locked --workspace --features baseline

@@ -494,8 +494,18 @@ where
         + Sync
         + 'static,
 {
+    #[cfg(feature = "baseline")]
+    let marks = super::baseline::list_marks::<K>(&super::baseline::RECORDER);
     restarting(
-        move || watcher(api.clone(), watch_config(true)).boxed(),
+        move || {
+            let events = watcher(api.clone(), watch_config(true));
+            #[cfg(feature = "baseline")]
+            let events = {
+                let mut marks = marks();
+                events.inspect(move |event| marks.see(event))
+            };
+            events.boxed()
+        },
         action,
         RESTART_DELAY,
     )

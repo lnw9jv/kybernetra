@@ -1,0 +1,213 @@
+//! What the hooks of the performance baseline take for a painted row and for an
+//! installed catalog.
+
+mod common;
+
+#[path = "../../cluster/tests/support/baseline_data.rs"]
+mod baseline_data;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use baseline_data::{KINDS, validate_kinds};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use kybernetra::catalog::Resource;
+use kybernetra::session::{CatalogState, Failure, Row, Skipped};
+use kybernetra_app::shell::Shell;
+use kybernetra_cluster::kube::baseline::{Point::*, RECORDER};
+use kybernetra_cluster::mock::{MockCluster, MockConnector};
+use kybernetra_cluster::{ContextEntry, Source};
+
+/// A process measures one thing at a time.
+static ONE: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE.lock().unwrap_or_else(|failed| failed.into_inner())
+}
+
+fn kind(group: &str, kind: &str) -> Resource {
+    Resource {
+        group: group.into(),
+        version: "v1".into(),
+        kind: kind.into(),
+        singular: kind.to_lowercase(),
+        plural: format!("{}s", kind.to_lowercase()),
+        short_names: vec![],
+        namespaced: true,
+    }
+}
+
+fn rows(names: &[&str]) -> Vec<Row> {
+    let row = |name: &&str| Row {
+        name: name.to_string(),
+        namespace: Some("ns-000".into()),
+        uid: format!("u-{name}"),
+        ..Row::default()
+    };
+    names.iter().map(row).collect()
+}
+
+/// `count` kinds, Pods and Deployments among them.
+fn cluster(count: usize) -> MockCluster {
+    let mut kinds = vec![kind("", "Pod"), kind("apps", "Deployment")];
+    kinds.extend((2..count).map(|ix| kind("load.example", &format!("Widget{ix:03}"))));
+    let cluster = MockCluster::new(kinds);
+    cluster.set_rows("", "pods", rows(&["a", "b"]));
+    cluster.set_rows("apps", "deployments", rows(&["web"]));
+    cluster
+}
+
+async fn open(
+    cx: &mut TestAppContext,
+    cluster: &MockCluster,
+) -> (Entity<Shell>, VisualTestContext) {
+    let entry = ContextEntry {
+        name: "baseline".into(),
+        cluster: "baseline".into(),
+        namespace: "ns-000".into(),
+        source: Source::Demo,
+        current: false,
+    };
+    let mut connector = MockConnector::new();
+    connector.add(&entry, cluster.clone());
+    common::open_with(cx, vec![entry], Arc::new(connector)).await
+}
+
+fn choose(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update_in(cx, |shell, window, cx| shell.choose_context(0, window, cx));
+}
+
+fn select(shell: &Entity<Shell>, cx: &mut VisualTestContext, kind: Resource) {
+    shell.update_in(cx, |shell, _, cx| shell.select(kind, cx));
+}
+
+fn frames(shell: &Entity<Shell>, cx: &VisualTestContext) -> usize {
+    shell.read_with(cx, |shell, _| shell.baseline().frames())
+}
+
+#[gpui_kit::test]
+#[allow(clippy::await_holding_lock)] // each test has an executor of its own
+async fn baseline_visible_row(cx: &mut TestAppContext) {
+    let _alone = alone();
+    let cluster = cluster(2);
+    let (shell, mut cx) = open(cx, &cluster).await;
+    let cx = &mut cx;
+    choose(&shell, cx);
+    cx.run_until_parked();
+
+    // Deployments on the screen are not the measured rows.
+    let run = RECORDER.begin();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(!RECORDER.has(run, FirstRender));
+
+    // Neither is a list that has not answered.
+    cluster.set_rows("", "pods", vec![]);
+    select(&shell, cx, kind("", "Pod"));
+    assert!(!RECORDER.has(run, SnapshotReady) && !RECORDER.has(run, FirstRender));
+    // Nor an empty one: it is complete, and shows no row.
+    cx.run_until_parked();
+    assert!(RECORDER.has(run, SnapshotReady) && !RECORDER.has(run, FirstRender));
+    assert_eq!(frames(&shell, cx), 0);
+
+    cluster.set_rows("", "pods", rows(&["a", "b"]));
+    cx.run_until_parked();
+    assert!(RECORDER.has(run, FirstRender));
+    // One probe, however many rows are in view.
+    let before = frames(&shell, cx);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(frames(&shell, cx), before + 1);
+    let times = RECORDER.finish(run, &[SnapshotReady, FirstRender]);
+    assert_eq!(times.unwrap().len(), 2);
+
+    // The Pods still shown belong to that run, not to the next.
+    let next = RECORDER.begin();
+    cluster.set_rows("", "pods", rows(&["a", "c"]));
+    cx.run_until_parked();
+    assert!(!RECORDER.has(next, SnapshotReady) && !RECORDER.has(next, FirstRender));
+    assert!(frames(&shell, cx) > before + 1, "but its frames count");
+    // Once they are left, nothing of them does.
+    RECORDER.finish(next, &[]).unwrap();
+    select(&shell, cx, kind("apps", "Deployment"));
+    cx.run_until_parked();
+    let left = frames(&shell, cx);
+    select(&shell, cx, kind("", "Pod")); // without a run, as in the switch cycles
+    cx.run_until_parked();
+    assert_eq!(frames(&shell, cx), left);
+}
+
+#[gpui_kit::test]
+#[allow(clippy::await_holding_lock)]
+async fn baseline_catalog(cx: &mut TestAppContext) {
+    let _alone = alone();
+    let cluster = cluster(KINDS);
+    let (shell, mut cx) = open(cx, &cluster).await;
+    let cx = &mut cx;
+    let valid = |cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, _| match shell.session().catalog() {
+            CatalogState::Ready(kinds) => validate_kinds(kinds, shell.session().skipped()),
+            _ => Err("no catalog".into()),
+        })
+    };
+
+    // While it loads, and when it is refused.
+    let run = RECORDER.begin();
+    let gate = cluster.hold();
+    choose(&shell, cx);
+    cx.run_until_parked();
+    assert!(!RECORDER.has(run, Catalog));
+    // An answer to a choice that was made again belongs to the old one.
+    let again = RECORDER.begin();
+    cluster.reject_auth(1);
+    choose(&shell, cx);
+    gate.release();
+    cx.run_until_parked();
+    let failed = shell.read_with(cx, |shell, _| {
+        matches!(
+            shell.session().catalog(),
+            CatalogState::Failed(Failure::Unauthorized(_))
+        )
+    });
+    assert!(failed && !RECORDER.has(again, Catalog));
+
+    // With a group missing the catalog is there, and is not the one to measure.
+    cluster.skip_groups(Skipped {
+        forbidden: 0,
+        unavailable: 1,
+    });
+    choose(&shell, cx);
+    cx.run_until_parked();
+    assert!(!RECORDER.has(again, Catalog) && valid(cx).is_err());
+
+    cluster.skip_groups(Skipped::default());
+    let run = RECORDER.begin();
+    choose(&shell, cx);
+    cx.run_until_parked();
+    assert_eq!(RECORDER.finish(run, &[Catalog]).unwrap().len(), 1);
+    valid(cx).unwrap();
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("widget499");
+    let found = shell.read_with(cx, |shell, _| {
+        let matches = shell.picker().expect("open").matches();
+        matches
+            .iter()
+            .map(|kind| kind.plural.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(found, ["widget499s"]);
+}
+
+#[gpui_kit::test]
+#[allow(clippy::await_holding_lock)]
+async fn baseline_catalog_lacks_a_kind(cx: &mut TestAppContext) {
+    let _alone = alone();
+    let (shell, mut cx) = open(cx, &cluster(KINDS - 1)).await;
+    choose(&shell, &mut cx);
+    cx.run_until_parked();
+    shell.read_with(&cx, |shell, _| {
+        let CatalogState::Ready(kinds) = shell.session().catalog() else {
+            panic!("no catalog");
+        };
+        assert!(validate_kinds(kinds, Skipped::default()).is_err());
+    });
+}

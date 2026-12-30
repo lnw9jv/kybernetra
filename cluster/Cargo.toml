@@ -6,6 +6,10 @@ license = "MIT"
 publish = false
 rust-version = "1.100"
 
+[features]
+# Timing marks for the performance baseline. Never in an ordinary build.
+baseline = []
+
 [dependencies]
 kybernetra = { path = ".." }
 futures = "0.3"
@@ -31,4 +35,18 @@ tower-test = "0.4.0"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-tokio = { version = "1", features = ["io-util", "net", "test-util"] }
+tokio = { version = "1", features = ["io-std", "io-util", "net", "process", "signal", "test-util"] }
+
+[[example]]
+name = "baseline_backend"
+required-features = ["baseline"]
+
+[[example]]
+name = "baseline_run"
+required-features = ["baseline"]
+# Examples are not tested unless they say so.
+test = true
+
+[[test]]
+name = "baseline_marks"
+required-features = ["baseline"]
