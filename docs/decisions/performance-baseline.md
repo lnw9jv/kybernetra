@@ -108,5 +108,8 @@ core. After ten round trips median RSS was 130.0 and 129.9 MiB. This establishes
 a baseline for that view. We did not measure separate watches per namespace
 or real network latency.
 
+For search, filter and sort in M6.2, only `app/one` was run, with `6ac971f` again beside
+it: see [row-labels](row-labels.md#measured).
+
 The [reports](baseline-results/README.md) include the discarded attempt.
 Use a distinct output filename for each invocation to retain all attempts.

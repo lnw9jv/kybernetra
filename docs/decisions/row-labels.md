@@ -1,7 +1,7 @@
 # Labels: kept in the rows, matched in the app
 
-Status: Adopted for M6.2 (2026-12-30) after a preliminary measurement. Two full batches
-of `app/one` on the committed code are still to come.
+Status: Adopted for M6.2 (2026-12-30), and within its budget in two full batches of
+`app/one` on `dfc50b6`.
 
 ## Options
 
@@ -23,6 +23,28 @@ higher median of the [baseline](baseline-results/README.md) for `app/one`: 125,8
 so at most 146,288 KiB.
 
 ## Measured
+
+Two batches of `app/one` on `dfc50b6`, and one of `6ac971f`, from before M6.2, the same
+evening. Medians of five samples, from the [reports](baseline-results/README.md):
+
+| | `6ac971f` | A | B |
+| --- | ---: | ---: | ---: |
+| `first_render_ms` | 325.3 | 326.9 | 318.4 |
+| `rss_loaded_kib` | 125,104 | 135,232 | 134,608 |
+| `rss_cycle_10_kib` | 132,768 | 142,080 | 141,888 |
+| `cpu_churn_percent` | 28.1 | 32.1 | 31.5 |
+
+- Memory passes: 9,424 and 8,800 KiB over the 125,808 of the budget, of 20,480 allowed.
+- The first render is no slower than before.
+- At 100 changes a second M6.2 costs 3.4 to 4.0 percentage points of one core, about an
+  eighth more. No sample of A or B is below the highest of `6ac971f`, 29.2.
+- `6ac971f` itself took 20.1 and 23.1 in M6.0. That difference is not the code. The
+  machine was on battery and without the 5K display this time; which of these it was, or
+  something else, was not tested.
+- There is no budget for processor time yet. M6.3 sets the targets.
+- Nothing was searched, filtered or sorted in these runs. They say nothing about typing.
+
+### Before the code was complete
 
 `--preliminary app/one` on the M4 of the baseline: 10,000 Pods with 8 labels each, one
 sample a run, medians of the runs in KiB and percent. The runs without labels are of the
