@@ -7,6 +7,11 @@ losing the active cluster and namespace.
 
 ## Project status and direction
 
+Track active roadmap status in the [Kybernetra Roadmap GitHub Project](https://github.com/users/lnw9jv/projects/1).
+Each active work item is a repository Issue grouped by its Milestone; update the
+Issue and Project as work progresses. Treat `PLAN.md` as planning context, not
+the live status source.
+
 The app opens on a context selector. Demo contexts use synthetic discovery and
 rows; contexts from `$KUBECONFIG` use kube-rs. Check the current tree and manifests
 before assuming a feature, dependency, or build command exists. The workflows
