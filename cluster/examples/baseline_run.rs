@@ -4,7 +4,8 @@
 //! `cargo run --locked --release -p kybernetra-cluster --features baseline
 //! --example baseline_run -- [--self-check | --preliminary] [<client>/<case>..]`
 //!
-//! Without a series it runs all of [`SERIES`].
+//! Without a series it runs all of [`SERIES`]. `app/one-varied` and `app/all-varied`,
+//! which type into the search field, have to be named.
 //! `--preliminary` takes one sample of each, from uncommitted sources too, and says
 //! so. `--self-check` breaks samples on purpose. Metrics and results are in
 //! `docs/decisions/performance-baseline.md`.
@@ -27,6 +28,17 @@ use tokio::time::{sleep, timeout};
 
 const SERIES: &[&str] = &["app/one", "backend/all", "app/all", "app/discovery"];
 const SAMPLES: usize = 5;
+/// What is typed while: with or without a sort, with or without changes.
+const TYPING: [&str; 4] = [
+    "type-plain-idle",
+    "type-sorted-idle",
+    "type-plain-churn",
+    "type-sorted-churn",
+];
+/// How many keys each of them is.
+const KEYS: usize = 60;
+/// A key is answered in time within this.
+const KEY_LIMIT_MS: f64 = 100.;
 const CLIENT_LIMIT: Duration = Duration::from_secs(120);
 const CPU_WINDOW: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(2);
@@ -70,7 +82,10 @@ impl Series {
             Some((client, BaselineCase::parse(case)?))
         });
         match parts {
-            Some((Client::Backend, BaselineCase::Discovery)) | None => {
+            None => Err(format!("no series {name}")),
+            Some((Client::Backend, case))
+                if case == BaselineCase::Discovery || case.is_varied() =>
+            {
                 Err(format!("no series {name}"))
             }
             Some((client, case)) => Ok(Self { client, case }),
@@ -253,6 +268,28 @@ fn times(series: Series, done: &str) -> Result<(Value, Metrics), String> {
     Ok((done, times))
 }
 
+/// Every key of [`TYPING`], under its name. One that was not painted before the next
+/// is infinitely late.
+fn keys(done: &Value) -> Result<Metrics, String> {
+    let mut keys = Vec::new();
+    for name in TYPING {
+        let times = done["typing"][name]
+            .as_array()
+            .ok_or(format!("no {name}"))?;
+        if times.len() != KEYS {
+            return Err(format!("{} keys of {name} instead of {KEYS}", times.len()));
+        }
+        for time in times {
+            let ms = match time {
+                Value::Null => f64::INFINITY,
+                time => time.as_f64().ok_or(format!("malformed {name}"))?,
+            };
+            keys.push((name.to_string(), ms));
+        }
+    }
+    Ok(keys)
+}
+
 /// Old streams have to close: waits for exactly these watches.
 async fn watches(api: &mut Proc, pods: u64, deployments: u64) -> Result<Value, String> {
     let mut last = Value::Null;
@@ -267,6 +304,26 @@ async fn watches(api: &mut Proc, pods: u64, deployments: u64) -> Result<Value, S
         "{} Pod and {} Deployment watches instead of {pods} and {deployments}",
         last["pods"], last["deployments"]
     ))
+}
+
+/// Waits until every change was sent, and says how many a second there were.
+async fn churned(api: &mut Proc, step: &mut String) -> Result<f64, String> {
+    let status = loop {
+        let status = api.status().await?;
+        if !status["failed"].is_null() {
+            return Err(format!("the changes failed: {}", status["failed"]));
+        }
+        *step = format!("after {} of 1000 changes", status["sent"]);
+        if status["churned"] == true {
+            break status;
+        }
+        sleep(Duration::from_millis(50)).await;
+    };
+    let rate = number(&status, "sent")? / number(&status, "seconds")?;
+    if status["sent"] != 1_000 || !(95. ..=105.).contains(&rate) {
+        return Err(format!("{} changes, {rate:.1} a second", status["sent"]));
+    }
+    Ok(rate)
 }
 
 /// Waits for a killed group to go. Only the answer that there is none is one: a
@@ -423,7 +480,9 @@ impl Runner {
         client.expect("loaded").await?;
         *step = "after the list".into();
         metrics.push(("rss_loaded_kib".into(), rss_kib(&pid).await?));
-        if series.case != BaselineCase::Discovery {
+        if series.case.is_varied() {
+            self.typing(api, client, &pid, &mut metrics, step).await?;
+        } else if series.case != BaselineCase::Discovery {
             self.changes(api, client, &pid, &mut metrics, step).await?;
         }
         let status = api.status().await?;
@@ -452,6 +511,9 @@ impl Runner {
         if series.client == Client::App {
             metrics.push(("display_scale".into(), number(&done, "scale")?));
         }
+        if series.case.is_varied() {
+            metrics.extend(keys(&done)?);
+        }
         Ok(metrics)
     }
 
@@ -474,21 +536,7 @@ impl Runner {
         client.ask("churn-start", "counting").await?;
         api.ask("churn", "churning").await?;
         metrics.push(("cpu_churn_percent".into(), cpu_percent(pid).await?));
-        let status = loop {
-            let status = api.status().await?;
-            if !status["failed"].is_null() {
-                return Err(format!("the changes failed: {}", status["failed"]));
-            }
-            *step = format!("after {} of 1000 changes", status["sent"]);
-            if status["churned"] == true {
-                break status;
-            }
-            sleep(Duration::from_millis(50)).await;
-        };
-        let rate = number(&status, "sent")? / number(&status, "seconds")?;
-        if status["sent"] != 1_000 || !(95. ..=105.).contains(&rate) {
-            return Err(format!("{} changes, {rate:.1} a second", status["sent"]));
-        }
+        let rate = churned(api, step).await?;
         metrics.push(("events_per_second".into(), rate));
         client.ask("churn-complete", "settled").await?;
         sleep(IDLE).await;
@@ -500,6 +548,44 @@ impl Runner {
             watches(api, 1, 0).await?;
             sleep(IDLE).await;
             metrics.push((format!("rss_cycle_{cycle:02}_kib"), rss_kib(pid).await?));
+        }
+        Ok(())
+    }
+
+    /// Types into the search field, idle and during changes. No key may ask the
+    /// cluster for anything, and the changes have to go on until the last of them.
+    async fn typing(
+        &self,
+        api: &mut Proc,
+        client: &mut Proc,
+        pid: &str,
+        metrics: &mut Metrics,
+        step: &mut String,
+    ) -> Result<(), String> {
+        watches(api, 1, 0).await?;
+        for name in TYPING {
+            sleep(IDLE).await;
+            let before = api.status().await?;
+            let churns = name.ends_with("churn");
+            if churns {
+                client.ask("churn-start", "counting").await?;
+                api.ask("churn", "churning").await?;
+            }
+            *step = format!("in {name}");
+            client.ask(name, "typed").await?;
+            let after = api.status().await?;
+            if before["requests"] != after["requests"] {
+                return Err(format!("{name} asked the cluster"));
+            }
+            if churns {
+                if after["churned"] == true {
+                    return Err(format!("the changes ended before {name}"));
+                }
+                churned(api, step).await?;
+                client.ask("churn-complete", "settled").await?;
+            }
+            let after = name.replace("type-", "rss_").replace('-', "_");
+            metrics.push((format!("{after}_kib"), rss_kib(pid).await?));
         }
         Ok(())
     }
@@ -598,6 +684,35 @@ fn table(
         text += "\n";
     }
     (text, valid)
+}
+
+/// The keys of all samples together: a sample alone has too few for a percentile.
+/// Those that were not painted count in the last column only, as too late.
+fn typing_table(results: &[Metrics]) -> String {
+    let mut text = String::from(
+        "| Keys | pressed | painted | p50 ms | p95 ms | max ms | within 100 ms |\n\
+         |---|---:|---:|---:|---:|---:|---:|\n",
+    );
+    for name in TYPING {
+        let of = results.iter().flatten().filter(|(of, _)| of == name);
+        let mut times: Vec<f64> = of.map(|(_, ms)| *ms).collect();
+        times.sort_by(f64::total_cmp);
+        let painted = times.iter().filter(|ms| ms.is_finite()).count();
+        let in_time = times.iter().filter(|ms| **ms <= KEY_LIMIT_MS).count();
+        // The least that so many percent are not above.
+        let at = |percent: usize| times[(painted * percent).div_ceil(100).max(1) - 1];
+        writeln!(
+            text,
+            "| {name} | {} | {painted} | {:.1} | {:.1} | {:.1} | {:.1}% |",
+            times.len(),
+            at(50),
+            at(95),
+            at(100),
+            in_time as f64 * 100. / times.len() as f64,
+        )
+        .unwrap();
+    }
+    text
 }
 
 async fn machine() -> Result<String, String> {
@@ -711,9 +826,18 @@ async fn run(dir: TempDir, args: Vec<String>) -> Result<(), String> {
                 warm_up = result.map(drop);
             }
         }
+        let mut typed = Vec::new();
+        for metrics in results.iter_mut().flatten() {
+            let is_key = |(name, _): &mut (String, f64)| TYPING.contains(&name.as_str());
+            typed.push(metrics.extract_if(.., is_key).collect());
+        }
         let (text, whole) = table(series, samples, warm_up, &results);
         valid &= whole;
         report += &text;
+        if whole && series.case.is_varied() {
+            report += "\n";
+            report += &typing_table(&typed);
+        }
         report += "\n";
     }
     let state = output("git", &["status", "--porcelain"]).await?;
@@ -841,7 +965,37 @@ mod tests {
     }
 
     #[test]
+    fn baseline_run_counts_keys_that_were_never_painted_as_late() {
+        let sample = |late: usize| {
+            let ms = |ix: usize| if ix < late { Value::Null } else { ix.into() };
+            let times: Vec<_> = (0..KEYS).map(ms).collect();
+            TYPING.map(|name| (name.to_string(), times.clone().into()))
+        };
+        let done = |late| serde_json::json!({"typing": serde_json::Map::from_iter(sample(late))});
+        let keys = [keys(&done(0)).unwrap(), keys(&done(30)).unwrap()];
+        let text = typing_table(&keys);
+        // 0 to 59, and 30 to 59 again.
+        let line = "| type-sorted-churn | 120 | 90 | 37.0 | 57.0 | 59.0 | 75.0% |";
+        assert!(text.contains(line), "{text}");
+    }
+
+    #[test]
+    fn baseline_run_wants_every_key() {
+        assert!(keys(&serde_json::json!({})).is_err());
+        let short = serde_json::json!({"typing": {TYPING[0]: [1.0]}});
+        assert_eq!(
+            keys(&short),
+            Err("1 keys of type-plain-idle instead of 60".into())
+        );
+    }
+
+    #[test]
     fn baseline_run_knows_its_own_series() {
+        assert!(Series::parse("app/one-varied").is_ok());
+        assert!(
+            Series::parse("backend/one-varied").is_err(),
+            "it has no search"
+        );
         assert!(SERIES.iter().all(|name| Series::parse(name).is_ok()));
     }
 

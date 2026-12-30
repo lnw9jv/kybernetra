@@ -29,6 +29,7 @@ runner looks, and a new file anywhere else makes the tree unclean.
 | --- | --- |
 | none | Runs `app/one`, `backend/all`, `app/all` and `app/discovery`, on `620df67` without `app/all`: one discarded warm-up, then five fresh clients each. About 15 minutes |
 | `app/one ..` | Runs only the series named |
+| `app/one-varied`, `app/all-varied` | Type into the search field. Only when named; about 5 minutes each |
 | `--preliminary` | One sample each, without a warm-up, from uncommitted sources too. Says that it is no evidence |
 | `--self-check` | Kills the fixture in the middle of a list, stalls a list, stalls the changes and sends a broken result. Each must be rejected and leave nothing running. About a minute |
 
@@ -37,7 +38,8 @@ covered window, so such a sample is rejected. A series with a rejected sample or
 warm-up shows the reason and no median, ends the runner with an error, and has to be run
 again.
 
-To measure `620df67`, take the harness of a commit that has it, here `$HARNESS`, and what
+To measure `620df67`, take the harness of `6ac971f`, here `$HARNESS`: later ones type into
+a search that it does not have. Take what
 that app needs otherwise from [a patch](performance-baseline-620df67.patch). Commit it on
 a branch of its own, which is never merged:
 
@@ -60,6 +62,7 @@ Fixture revision 1, in `cluster/tests/support/baseline_fixture.rs`.
 | --- | --- |
 | `one` | 10,000 Pods in one namespace |
 | `all` | 10,000 Pods, 100 in each of 100 namespaces, with the same names in each |
+| `one-varied`, `all-varied` | As `one` and `all`, but the Pods differ in app name, age, status and one label |
 | `discovery` | 500 kinds: Pods, Deployments, and 498 in 50 groups, 48 of 10 and 2 of 9. 54 requests |
 
 A Pod is about 8.3 KiB of JSON, shaped like a real one. A list is 100 pages of 100,
@@ -91,8 +94,55 @@ before the context is.
 | `requests`, `list_kib` | All the client asked for, and the size of one whole Pod list |
 | `snapshots`, `frames` | Tables made and drawn during the changes. Fewer than the changes, which are shown together at most every 100 ms |
 
+### Typing
+
+In the varied series `api-00004x` is typed and taken back a letter at a time, three
+times over: 60 keys that leave most rows, few, none, and all again. This is done with
+and without a sort by age, idle and during the 100 changes a second.
+
+- A key is due every 130 ms, whether or not the table keeps up. Its time runs from when
+  it was due, so a window too busy to take it counts as slow, until the table was
+  painted with its rows or with the words that there are none.
+- A key that the next one overtakes before it is painted counts as too late.
+- After each key the rows and their order are compared with what the fixture says. A
+  wrong one, a key the search did not take, or any request to the cluster voids the
+  sample.
+- Percentiles are of the painted keys of all samples together, 300 in a batch.
+
 Compare a series only with itself. `backend/all` has no window, so it says nothing about
 the app, and proves nothing about one watch per namespace.
+
+## Targets
+
+Set in M6.3 from the [results](baseline-results/README.md#b018965-for-the-targets-of-m63)
+of b018965 and 6ac971f. They hold for the median of each batch, on that machine, on
+mains power and with both displays. They are limits that a change must not cross, with
+room for the variation seen between runs, and not what to aim for. CI checks none.
+
+| Series | Metric | At most | Highest median seen, b018965 |
+| --- | --- | ---: | ---: |
+| `app/one` | `first_render_ms` | 400 | 339.6 |
+| | `cpu_churn_percent` | 30 | 24.9 |
+| | `rss_loaded_kib` | 146,288, [for the labels](row-labels.md) | 137,248 |
+| `app/all` | `first_render_ms` | 450 | 355.6 |
+| | `cpu_churn_percent` | 30 | 24.1 |
+| | `rss_loaded_kib` | 147,008, the same 20 MiB over 126,528 | 137,008 |
+| `backend/all` | `snapshot_ready_ms` | 400 | 281.7 |
+| | `cpu_churn_percent` | 22 | 18.1 |
+| | `rss_loaded_kib` | 53,280, the same over 32,800 | 43,568 |
+| `app/discovery` | `discovery_ms` | 10 | 3.8 |
+| | `rss_loaded_kib` | 110,000 | 103,328 |
+| All with Pods | `cpu_idle_percent` | 1 | 0.0 |
+
+- **Typing:** at least 95% of all keys within 100 ms in each of the four, in both varied
+  series. Only preliminary runs exist, in which all were.
+- **Memory over time:** the median of cycles 8 to 10 at most 1 MiB over that of 2 to 4.
+  A client above it asks for a longer run; it proves no leak.
+- **Refresh:** no target yet. The slice that adds it measures the time from the key to
+  the fresh rows, the peak of memory while old and new rows are both held, and memory
+  after many of them.
+
+b018965 is within all of them, so nothing has to be made faster for M6.3 as it stands.
 
 ## Results
 

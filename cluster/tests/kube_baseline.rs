@@ -14,6 +14,7 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use kybernetra::catalog::Resource;
 use kybernetra::session::{Row, WatchUpdate};
+use kybernetra::table_view::{SortBy, TableView};
 use kybernetra_cluster::kube::{self, Io};
 use kybernetra_cluster::{Backend, Connector as _, Discovery};
 
@@ -41,7 +42,7 @@ impl Client {
     }
 
     fn pods(&self, case: BaselineCase) -> BoxStream<'static, WatchUpdate> {
-        let namespace = (case == BaselineCase::One).then_some("ns-000");
+        let namespace = (!case.is_all()).then_some("ns-000");
         self.backend.watch(&self.kind("pods"), namespace)
     }
 
@@ -128,6 +129,61 @@ async fn baseline_refuses_what_a_case_does_not_ask() {
         let mut head = [0; 12];
         stream.read_exact(&mut head).await.unwrap();
         assert_eq!(&head, format!("HTTP/1.1 {code}").as_bytes(), "{query}");
+    }
+}
+
+/// What is typed and sorted by in the varied cases tells the Pods apart, and the
+/// client reads it: label, status, namespace and age, each on its own.
+#[tokio::test]
+async fn baseline_varied_pods_can_be_told_apart() {
+    for case in [BaselineCase::OneVaried, BaselineCase::AllVaried] {
+        let fixture = BaselineFixture::start(case).await.unwrap();
+        let client = Client::connect(&fixture).await;
+        let mut updates = client.pods(case);
+        let rows = snapshot(&mut updates).await;
+        validate_pods(case, &rows).unwrap();
+        let shown = |view: &mut TableView| {
+            view.rebuild(&rows);
+            let uid = |at| rows[view.source_index(at).unwrap()].uid.clone();
+            (0..view.len()).map(uid).collect::<Vec<_>>()
+        };
+        let mut counts = Vec::new();
+        for by_age in [false, true] {
+            let mut view = TableView::default();
+            view.set_sort(by_age.then_some((SortBy::Age, false)));
+            for len in 0..=QUERY.len() {
+                view.set_query(&QUERY[..len]);
+                let wanted = found(case, &QUERY[..len], by_age);
+                assert!(shown(&mut view) == wanted, "{:?}", &QUERY[..len]);
+                counts.push(wanted.len());
+            }
+        }
+        let few = if case.is_all() { NAMESPACES } else { 1 };
+        let [all, most, some, .., few_left, none] = counts[..=QUERY.len()] else {
+            panic!("a longer query");
+        };
+        assert_eq!((all, some, few_left, none), (PODS, 1_000, few, 0));
+        assert!((some..all).contains(&most) && most > some);
+
+        let mut view = TableView::default();
+        view.set_query("app.example.invalid/label-0=value-of-label-3");
+        let wanted: Vec<_> = (3..PODS)
+            .step_by(8)
+            .map(|ix| pod_identity(case, ix).2)
+            .collect();
+        assert!(shown(&mut view) == wanted, "label");
+        view.set_query("ns-007");
+        let in_one = if case.is_all() { PODS / NAMESPACES } else { 0 };
+        assert_eq!(shown(&mut view).len(), in_one, "namespace");
+        view.set_query("");
+        view.set_status(Some("CrashLoopBackOff".into()));
+        let wanted: Vec<_> = (3..PODS)
+            .step_by(10)
+            .map(|ix| pod_identity(case, ix).2)
+            .collect();
+        assert!(shown(&mut view) == wanted, "status");
+        drop(updates);
+        client.close();
     }
 }
 

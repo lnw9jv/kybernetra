@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::{IntoElement, Styled as _, canvas};
 use kybernetra::catalog::Resource;
@@ -16,6 +17,10 @@ pub struct Probe {
     list: Rc<Cell<Option<(RunId, Ticket)>>>,
     snapshots: usize,
     frames: Rc<Cell<usize>>,
+    /// Goes up with every other text in the search field.
+    asked: u64,
+    /// The last of them whose table was painted, and when it first was.
+    painted: Rc<Cell<Option<(u64, Instant)>>>,
 }
 
 impl Probe {
@@ -27,6 +32,36 @@ impl Probe {
     /// Frames in which a row of the measured list was painted.
     pub fn frames(&self) -> usize {
         self.frames.get()
+    }
+
+    pub fn asked(&self) -> u64 {
+        self.asked
+    }
+
+    /// When the table was first painted with the text that `asked` counts. `None`
+    /// when it was not yet, or never, as another text came first.
+    pub fn painted(&self, asked: u64) -> Option<Instant> {
+        let painted = self.painted.get().filter(|(of, _)| *of == asked);
+        painted.map(|(_, at)| at)
+    }
+
+    pub(crate) fn asks(&mut self) {
+        self.asked += 1;
+    }
+
+    /// The last child of the table, so that it is painted after the rows, or after
+    /// the words that there are none.
+    pub(crate) fn over_table(&self) -> impl IntoElement + use<> {
+        let (asked, painted) = (self.asked, self.painted.clone());
+        let paint = canvas(
+            |_, _, _| (),
+            move |_, _, _, _| {
+                if painted.get().is_none_or(|(of, _)| of != asked) {
+                    painted.set(Some((asked, Instant::now())));
+                }
+            },
+        );
+        paint.absolute().inset_0()
     }
 
     pub(crate) fn connects(&mut self) {

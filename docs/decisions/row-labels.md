@@ -41,7 +41,7 @@ evening. Medians of five samples, from the [reports](baseline-results/README.md)
 - `6ac971f` itself took 20.1 and 23.1 in M6.0. That difference is not the code. The
   machine was on battery and without the 5K display this time; which of these it was, or
   something else, was not tested.
-- There is no budget for processor time yet. M6.3 sets the targets.
+- Processor time has [targets](performance-baseline.md#targets) since M6.3.
 - Nothing was searched, filtered or sorted in these runs. They say nothing about typing.
 
 ### Before the code was complete
