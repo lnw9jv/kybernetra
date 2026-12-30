@@ -1174,6 +1174,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
             for (ix, (row, fact)) in rows.iter_mut().zip(&facts).enumerate() {
                 row.namespace = Some(fact.object.namespace.clone());
                 row.uid.clone_from(&fact.object.uid);
+                row.labels = Some(Arc::new(fact.labels.clone()));
                 let of = |work: &&Workload| {
                     work.namespace == fact.object.namespace
                         && fact.labels.get("app").is_some_and(|a| a == work.app)

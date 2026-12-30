@@ -162,17 +162,21 @@ async fn the_key_bar_lists_only_keys_that_work(cx: &mut TestAppContext) {
         assert_eq!(bar(&shell, &mut cx), expected, "after {press:?}");
     };
     after("", "↑↓ ↵ ⌘Q");
-    after("enter", "↑↓ : n ⌘K ⌘R"); // nothing highlighted yet
-    after("down", "↑↓ ↵ y : n ⌘K ⌘R");
+    after("enter", "↑↓ / f s : n ⌘K ⌘R"); // nothing highlighted yet
+    after("down", "↑↓ ↵ y / f s c : n ⌘K ⌘R");
     after("enter", "↑↓ y r esc ⌘W ⇥ : n ⌘K ⌘R"); // no logs of a Deployment
     after("down", "↑↓ ↵ y r esc ⌘W ⇥ : n ⌘K ⌘R");
-    after("escape", "↑↓ ↵ y : n ⌘K ⌘R");
+    after("escape", "↑↓ ↵ y / f s c : n ⌘K ⌘R");
+    after("/", "↵ esc ⌘K ⌘R");
+    after("x enter", "/ esc f s : n ⌘K ⌘R"); // no match
+    after("escape s", "↑↓ ↵ esc");
+    after("escape", "↑↓ ↵ y / f s c : n ⌘K ⌘R");
     after(":", "↑↓ ↵ esc");
-    after("n o enter", "↑↓ : ⌘K ⌘R");
-    after("down", "↑↓ y : ⌘K ⌘R"); // Nodes do not open, and have no namespace
-    after(": p o enter", "↑↓ : n ⌘K ⌘R");
+    after("n o enter", "↑↓ / f s : ⌘K ⌘R");
+    after("down", "↑↓ y / f s c : ⌘K ⌘R"); // Nodes do not open, and have no namespace
+    after(": p o enter", "↑↓ / f s : n ⌘K ⌘R");
     after("down enter", "↑↓ l t y r esc ⌘W ⇥ : n ⌘K ⌘R");
-    after("tab", "↑↓ ↵ y ⇥ ⌘W : n ⌘K ⌘R");
+    after("tab", "↑↓ ↵ y / f s c ⇥ ⌘W : n ⌘K ⌘R");
     after("tab l", "↑↓ ↵ esc"); // which container
     after("enter", "↑↓ ⇞⇟ ←→ End f p c r esc ⌘K ⌘R");
     after("escape y", "e r esc ⌘K ⌘R");
@@ -327,7 +331,7 @@ async fn without_a_list_the_key_bar_does_not_offer_one(cx: &mut TestAppContext) 
     keys(&mut cx, "enter");
     assert_eq!(bar(&shell, &mut cx), "⌘K ⌘R");
     keys(&mut cx, "cmd-r");
-    assert_eq!(bar(&shell, &mut cx), "↑↓ : n ⌘K ⌘R");
+    assert_eq!(bar(&shell, &mut cx), "↑↓ / f s : n ⌘K ⌘R");
 }
 
 #[gpui_kit::test]

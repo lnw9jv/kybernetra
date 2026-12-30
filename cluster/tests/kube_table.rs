@@ -228,6 +228,37 @@ async fn events_change_rows_and_an_ended_watch_goes_on_from_the_last() {
     assert_eq!(from, ["5", "8", "9"], "never listed again");
 }
 
+/// Whether it is printed, or read as metadata only.
+#[tokio::test(start_paused = true)]
+async fn a_row_has_the_labels_of_its_object() {
+    let of = |rows: &[Row]| rows[0].labels.as_ref()?.get("app").cloned();
+    let printed = |version: &str, labels: Value| {
+        let row = ("a", json!("Opaque"), json!(3));
+        let mut table = table(version, definitions(), &[row]);
+        table["rows"][0]["object"]["metadata"]["labels"] = labels;
+        table
+    };
+    let changed =
+        |version: &str, labels| json!({"type": "MODIFIED", "object": printed(version, labels)});
+    let (mut stream, _) = script(vec![
+        Answer::Json(200, printed("5", json!({"app": "web"}))),
+        Answer::Events(vec![changed("6", json!({"app": "api"}))]),
+        Answer::Events(vec![changed("7", json!(null))]),
+    ]);
+    assert_eq!(of(&rows(&mut stream).await).as_deref(), Some("web"));
+    assert_eq!(of(&rows(&mut stream).await).as_deref(), Some("api"));
+    assert_eq!(of(&rows(&mut stream).await), None);
+
+    let list = json!({"kind": "PartialObjectMetadataList", "apiVersion": "meta.k8s.io/v1",
+        "metadata": {"resourceVersion": "5"}, "items": [{"metadata":
+            {"name": "a", "namespace": "ns", "uid": "ua", "labels": {"app": "web"}}}]});
+    let (mut stream, _) = script(vec![
+        Answer::Json(200, list.clone()),
+        Answer::Json(200, list),
+    ]);
+    assert_eq!(of(&rows(&mut stream).await).as_deref(), Some("web"));
+}
+
 /// A changed custom resource definition would put cells under other titles.
 #[tokio::test(start_paused = true)]
 async fn other_columns_are_listed_afresh() {
@@ -265,7 +296,9 @@ async fn a_column_that_tells_time_is_printed_again() {
             Answer::Json(200, at("7m")),
         ]);
         for text in ["5m", "6m", "7m"] {
-            assert_eq!(cells(&rows(&mut stream).await[0])[0].1, text, "{title}");
+            let row = rows(&mut stream).await.remove(0);
+            assert_eq!(cells(&row)[0].1, text, "{title}");
+            assert!(!row.extra.columns[0].sortable, "{title} sorts as text");
         }
     }
 }

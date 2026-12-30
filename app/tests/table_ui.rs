@@ -11,6 +11,7 @@ use kybernetra::catalog::Resource;
 use kybernetra::columns::{Column, Extra};
 use kybernetra::health::{Health, Level};
 use kybernetra::session::{ListState, Row};
+use kybernetra::table_view::{TableView, extra_column};
 use kybernetra_app::table::{Cells, cells, heading, layout, show_age};
 
 fn resource(group: &str, kind: &str, plural: &str) -> Resource {
@@ -32,7 +33,7 @@ fn row(name: &str, health: Option<Health>) -> Row {
         uid: format!("u-{name}"),
         created: Some(0),
         health,
-        extra: Extra::default(),
+        ..Row::default()
     }
 }
 
@@ -292,6 +293,49 @@ fn columns_are_as_wide_as_their_cells_and_the_name_comes_first() {
         "by letters, not bytes"
     );
     assert!(extra(1_000., &[]).is_empty());
+}
+
+/// While a custom resource definition changes, one namespace may have the old columns
+/// and another the new. What is under a title is what the table sorts by.
+#[test]
+fn a_cell_is_under_its_own_title_in_every_namespace() {
+    let widgets = resource("a.example", "Widget", "widgets");
+    let of = |name: &str, cells: &[(&str, &str)]| Row {
+        extra: Extra {
+            columns: cells.iter().map(|(t, _)| Column::new(t, false)).collect(),
+            cells: cells.iter().map(|(_, cell)| cell.to_string()).collect(),
+        },
+        ..row(name, None)
+    };
+    let long = "Running".repeat(5);
+    let rows = [
+        of("bare", &[]),
+        of("old", &[("Phase", "Lost"), ("X", "1"), ("X", "2")]),
+        of(
+            "new",
+            &[("X", "3"), ("New", "?"), ("Phase", &long), ("X", "4")],
+        ),
+        of("less", &[("X", "5")]),
+        of("same", &[("Phase", "Idle"), ("X", "6"), ("X", "0")]),
+    ];
+    let table = layout(px(1_000.), Some(&widgets), &rows, false);
+    let under = |ix| rows.each_ref().map(|row| table.cell(row, ix));
+    assert_eq!(
+        under(0),
+        [None, Some("Lost"), Some(&*long), None, Some("Idle")]
+    );
+    assert_eq!(under(1), [None, Some("1"), Some("3"), Some("5"), Some("6")]);
+    assert_eq!(under(2), [None, Some("2"), Some("4"), None, Some("0")]);
+    assert!(table.extra[0].1 > px(200.) && table.extra[1].1 < px(50.));
+
+    for ix in 0..3 {
+        let mut view = TableView::default();
+        view.set_sort(extra_column(&rows[1], ix).map(|by| (by, false)));
+        view.rebuild(&rows);
+        let shown = (0..rows.len()).filter_map(|at| view.source_index(at));
+        let said: Vec<_> = shown.filter_map(|at| under(ix)[at]).collect();
+        assert!(said.len() >= 3 && said.is_sorted(), "{said:?}");
+    }
 }
 
 /// They fit whatever the window, and never push the name or the ages out.
