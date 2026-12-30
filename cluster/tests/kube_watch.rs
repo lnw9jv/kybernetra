@@ -108,6 +108,41 @@ fn an_apply_that_leaves_the_row_unchanged_sends_no_snapshot() {
     assert_eq!(names(&renamed), ["a2"]);
 }
 
+/// A label may be all that changed, and the table can be narrowed by it.
+#[test]
+fn a_row_follows_the_labels_of_its_object() {
+    let labelled = |labels: Value| {
+        let pod: Pod = serde_json::from_value(json!({"metadata": {
+            "name": "a", "namespace": "ns", "uid": "ua", "labels": labels,
+            "annotations": {"note": "x"}}}))
+        .unwrap();
+        pod
+    };
+    let label = |rows: Option<Vec<Row>>, key: &str| {
+        let labels = rows.expect("a snapshot")[0].labels.clone();
+        labels.and_then(|labels| labels.get(key).cloned())
+    };
+    let mut rows = Rows::default();
+    rows.fold(Event::<Pod>::Init);
+    rows.fold(Event::InitApply(labelled(
+        json!({"app": "web", "empty": ""}),
+    )));
+    let first = rows.fold(Event::<Pod>::InitDone);
+    assert_eq!(label(first.clone(), "app").as_deref(), Some("web"));
+    assert_eq!(label(first.clone(), "empty").as_deref(), Some(""));
+    assert_eq!(label(first.clone(), "note"), None, "not an annotation");
+
+    let other = object("b", Some("ub"));
+    let next = rows.fold(Event::Apply(other)).unwrap();
+    let shared = |rows: &[Row]| rows[0].labels.clone().unwrap();
+    assert!(Arc::ptr_eq(&shared(&next), &shared(&first.unwrap())));
+
+    let changed = rows.fold(Event::Apply(labelled(json!({"app": "api"}))));
+    assert_eq!(label(changed, "app").as_deref(), Some("api"));
+    let bare = rows.fold(Event::Apply(labelled(json!({}))));
+    assert_eq!(bare.unwrap()[0].labels, None);
+}
+
 #[test]
 fn an_empty_list_is_an_empty_snapshot() {
     let mut rows = Rows::default();

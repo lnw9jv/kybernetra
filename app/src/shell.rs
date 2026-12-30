@@ -17,9 +17,9 @@ use gpui_kit::{
     Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
     KeyBinding, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement as _, Pixels, Rems, Render, ScrollHandle, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled, Subscription, Task, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, actions, canvas, div, point, prelude::FluentBuilder as _, px, rgb,
-    uniform_list,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, actions, canvas, div, point,
+    prelude::FluentBuilder as _, px, rgb, uniform_list,
 };
 use kybernetra::catalog::{Resource, suggestion_labels};
 use kybernetra::health::{Level, age};
@@ -42,6 +42,10 @@ use crate::logs::{LogPane, LogSummary, Reading, end_text};
 use crate::namespace_menu::{self, NamespaceMenu};
 use crate::sidebar::{self, Groups, Line};
 use crate::table::{self, Layout, ROW, cells, heading, layout, now};
+use crate::table_tools::{
+    ClearFilters, EscapeSearch, LeaveSearch, OpenCopyMenu, OpenSortMenu, OpenStatusMenu,
+    SearchTable, TableTools,
+};
 use crate::tabs::{MAX_TERMINALS, Tabs};
 use crate::terminal::{ContainerPick, TerminalEvent, TerminalView};
 use crate::theme::{palette, selected};
@@ -154,6 +158,19 @@ pub fn bind_keys(cx: &mut App) {
         // No name of a namespace has a space in it.
         KeyBinding::new("space", MenuToggle, Some("NamespaceMenu > Input")),
         KeyBinding::new("escape", MenuCancel, Some("NamespaceMenu > Input")),
+        KeyBinding::new("up", MenuUp, Some("TableMenu")),
+        KeyBinding::new("down", MenuDown, Some("TableMenu")),
+        KeyBinding::new("enter", MenuConfirm, Some("TableMenu")),
+        KeyBinding::new("escape", MenuCancel, Some("TableMenu")),
+        KeyBinding::new("/", SearchTable, Some("ResourceTable")),
+        KeyBinding::new("f", OpenStatusMenu, Some("ResourceTable")),
+        KeyBinding::new("s", OpenSortMenu, Some("ResourceTable")),
+        KeyBinding::new("c", OpenCopyMenu, Some("ResourceTable")),
+        KeyBinding::new("escape", ClearFilters, Some("ResourceTable")),
+        KeyBinding::new(":", gpui_kit::NoAction, Some("TableSearch")),
+        KeyBinding::new("?", gpui_kit::NoAction, Some("TableSearch")),
+        KeyBinding::new("enter", LeaveSearch, Some("TableSearch > Input")),
+        KeyBinding::new("escape", EscapeSearch, Some("TableSearch > Input")),
         // The table and the details panel are separate contexts, so each
         // keeps its own highlight. The picker's input sits outside both.
         KeyBinding::new("up", ListUp, Some("ResourceTable")),
@@ -453,6 +470,10 @@ pub struct Shell {
     key_hints: Option<KeyHints>,
     /// The key that asked for them is still down.
     ask_held: bool,
+    /// The key that is down, and whether it was already when it was last heard of.
+    down: Option<String>,
+    repeats: bool,
+    pub(crate) tools: TableTools,
     #[cfg(feature = "baseline")]
     baseline: crate::baseline::Probe,
 }
@@ -514,6 +535,8 @@ impl Shell {
                     cx.notify();
                 }
                 shell.held = None; // Cmd is up
+                shell.repeats = shell.down.as_ref() == Some(&event.keystroke.key);
+                shell.down = Some(event.keystroke.key.clone());
                 shell.escape_held &= escape;
                 shell.ask_held &= asks;
                 shell.escape_held
@@ -557,6 +580,7 @@ impl Shell {
         cx.observe_window_activation(window, |shell, window, cx| {
             // Whatever was held may have come up elsewhere.
             (shell.held, shell.escape_held, shell.ask_held) = (None, false, false);
+            shell.down = None;
             if window.is_window_active() {
                 shell.set_opaque(chrome::reduce_transparency(), window, cx);
             }
@@ -621,6 +645,9 @@ impl Shell {
             escape_held: false,
             key_hints: None,
             ask_held: false,
+            down: None,
+            repeats: false,
+            tools: TableTools::new(window, cx),
             #[cfg(feature = "baseline")]
             baseline: Default::default(),
         }
@@ -682,6 +709,15 @@ impl Shell {
         }
     }
 
+    /// Whether the key an action came from was down before, perhaps in another view.
+    pub(crate) fn key_repeats(&self) -> bool {
+        self.repeats
+    }
+
+    pub(crate) fn asks_for_keys(&self) -> bool {
+        self.ask_held
+    }
+
     /// Whether the keys on screen are on their way out.
     pub fn key_hints_leave(&self) -> bool {
         self.key_hints.as_ref().is_some_and(|hints| hints.leaving)
@@ -723,6 +759,9 @@ impl Shell {
         }
         if self.namespace_menu.is_some() {
             return vec![MOVE, ("space", "Tick"), (ENTER, "Choose"), CANCEL];
+        }
+        if self.tools.menu.is_some() {
+            return CHOOSE.into();
         }
         if self.picker.is_some() {
             return vec![MOVE, (ENTER, "Open"), CANCEL];
@@ -773,8 +812,12 @@ impl Shell {
                 (":", "Go to kind"),
             ]);
             keys.extend(self.has_namespaces().then_some(NAMESPACE));
+        } else if self.search_input().focus_handle(cx).is_focused(window) {
+            let filtered = self.table_view().is_filtered();
+            let escape = if filtered { "Clear filters" } else { "Table" };
+            keys.extend([(ENTER, "Table"), ("esc", escape)]);
         } else {
-            if !self.session.rows().is_empty() {
+            if !self.table_view().is_empty() {
                 keys.push(MOVE);
             }
             let row = self.highlighted_row();
@@ -783,6 +826,15 @@ impl Shell {
             }
             if row.is_some_and(|row| self.session.any_object_ref(row).is_some()) {
                 keys.push(("y", "YAML"));
+            }
+            if self.session.navigation().is_some() {
+                keys.push(("/", "Search"));
+                if self.table_view().is_filtered() {
+                    keys.push(("esc", "Clear filters"));
+                }
+                keys.extend(self.has_status().then_some(("f", "Status")));
+                keys.push(("s", "Sort"));
+                keys.extend(row.map(|_| ("c", "Copy")));
             }
             if self.session.detail().is_some() {
                 keys.extend([("\u{21e5}", "Details"), ("\u{2318}W", "Close details")]);
@@ -838,6 +890,7 @@ impl Shell {
             .session
             .choose_context(&entry.label(), &entry.namespace);
         self.selected = Some(entry.id());
+        self.reset_tools(cx);
         self.highlight = Some(index);
         self.connect(entry, ticket, cx);
         // The selector is about to disappear and the table is where the arrows
@@ -866,6 +919,7 @@ impl Shell {
         let lost_focus = self.picker.is_some()
             || self.context_menu.is_some()
             || self.namespace_menu.is_some()
+            || self.tools.menu.is_some()
             || self.logs.is_some()
             || self.yaml.is_some()
             || self.picking.is_some();
@@ -890,6 +944,7 @@ impl Shell {
             self.restore_picker_focus(window, cx);
         }
         self.close_namespace_menu(window, cx);
+        self.close_tool(window, cx);
         let from = window.focused(cx);
         let focus = cx.focus_handle();
         let focus_out = cx.on_focus_out(&focus, window, |_, _, window, cx| {
@@ -1113,6 +1168,9 @@ impl Shell {
     }
 
     fn menu_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.step_tool(down, cx) {
+            return;
+        }
         if let Some(menu) = &mut self.namespace_menu {
             if let Some(to) = Self::step(Some(menu.highlight), menu.choices.len(), down) {
                 menu.highlight = to;
@@ -1151,7 +1209,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(menu) = &self.namespace_menu {
+        if let Some(menu) = &self.tools.menu {
+            self.choose_tool(menu.highlight, window, cx);
+        } else if let Some(menu) = &self.namespace_menu {
             if let Some(scope) = menu.confirmed(cx) {
                 self.choose_scope(scope, window, cx);
             }
@@ -1182,6 +1242,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.escape_held = true;
+        self.close_tool(window, cx);
         self.close_namespace_menu(window, cx);
         self.close_context_menu(window, cx);
     }
@@ -1255,6 +1316,7 @@ impl Shell {
         self.picker = None;
         self.context_menu = None;
         self.namespace_menu = None;
+        self.tools.menu = None;
         self.clear_highlights();
     }
 
@@ -1326,6 +1388,7 @@ impl Shell {
         // A new list starts at its top. A list that arrives within one frame
         // draws no empty table to reset the offset.
         self.table_scroll().set_offset(point(px(0.), px(0.)));
+        self.prepare_tools(cx);
         let (Some(backend), Some(nav)) = (self.backend.clone(), self.session.navigation()) else {
             return;
         };
@@ -1510,10 +1573,29 @@ impl Shell {
         self.table_scroll.0.borrow().base_handle.clone()
     }
 
-    /// The row Enter would open, if it is still in the table.
-    pub fn highlighted_row(&self) -> Option<&Row> {
+    /// For rows in another order, or others of them.
+    pub(crate) fn show_highlight_from_top(&mut self) {
+        self.table_scroll().set_offset(point(px(0.), px(0.)));
+        self.scroll_row.set(true);
+    }
+
+    /// Where the highlighted row is on screen, if it is.
+    fn highlight_at(&self) -> Option<usize> {
         let key = self.row_highlight.as_deref()?;
-        self.session.rows().iter().find(|row| row.key() == key)
+        self.table_view().position(self.session.rows(), key)
+    }
+
+    /// Whether the highlighted row is in the list, and only a filter hides it.
+    fn highlight_is_hidden(&self) -> bool {
+        let key = self.row_highlight.as_deref();
+        let mut rows = self.session.rows().iter();
+        self.highlight_at().is_none() && rows.any(|row| Some(row.key().as_ref()) == key)
+    }
+
+    /// The row Enter would open, if it is still on screen.
+    pub fn highlighted_row(&self) -> Option<&Row> {
+        let at = self.table_view().source_index(self.highlight_at()?)?;
+        self.session.rows().get(at)
     }
 
     /// The link Enter would follow, if the snapshot on screen still has it.
@@ -1540,7 +1622,7 @@ impl Shell {
 
     /// The next index when the arrow is pressed. Nothing highlighted yet:
     /// Down starts at the first item and Up at the last.
-    fn step(current: Option<usize>, len: usize, down: bool) -> Option<usize> {
+    pub(crate) fn step(current: Option<usize>, len: usize, down: bool) -> Option<usize> {
         let last = len.checked_sub(1)?;
         Some(match (current, down) {
             (None, true) => 0,
@@ -1558,21 +1640,23 @@ impl Shell {
             .as_ref()
             .filter(|(key, ..)| self.row_highlight.as_ref() == Some(key))
             .map(|(_, ix, _)| *ix);
-        let rows = self.session.rows();
-        let current = rows
-            .iter()
-            .position(|row| self.row_highlight.as_deref() == Some(row.key().as_ref()));
-        let next = match (current, was, rows.len().checked_sub(1)) {
+        let current = self.highlight_at();
+        let len = self.table_view().len();
+        let next = match (current, was, len.checked_sub(1)) {
             // The row after the removed one has moved into its place.
             (None, Some(was), Some(last)) => {
                 Some(if down { was } else { was.saturating_sub(1) }.min(last))
             }
-            _ => Self::step(current, rows.len(), down),
+            _ => Self::step(current, len, down),
         };
         let Some(next) = next else {
             return;
         };
-        self.row_highlight = Some(rows[next].key().into_owned());
+        let source = self.table_view().source_index(next);
+        let Some(row) = source.and_then(|ix| self.session.rows().get(ix)) else {
+            return;
+        };
+        self.row_highlight = Some(row.key().into_owned());
         self.table_scroll
             .scroll_to_item(next, ScrollStrategy::Nearest);
         self.scroll_row.set(false);
@@ -1608,6 +1692,10 @@ impl Shell {
     }
 
     fn table_confirm(&mut self, _: &ListConfirm, window: &mut Window, cx: &mut Context<Self>) {
+        // One still down has closed a menu or left the search field.
+        if self.repeats {
+            return;
+        }
         if let Some(key) = self.row_highlight.clone() {
             self.open_row(self.origin(), &key, window, cx);
         }
@@ -1650,6 +1738,11 @@ impl Shell {
         let Some(origin) = origin.filter(|_| self.opens_rows()) else {
             return;
         };
+        // Neither a filter nor an update may have taken it off the screen.
+        let shown = self.table_view().position(self.session.rows(), key);
+        if shown.is_none() {
+            return;
+        }
         if let Some(ticket) = self.session.choose_namespace(origin, key) {
             self.finish_selection(Some(ticket), true, cx);
             self.table_focus.focus(window, cx);
@@ -2987,11 +3080,10 @@ impl Shell {
             }
             _ => false,
         };
+        let highlight_at = self.highlight_at();
+        let visible = self.table_view().len();
         if self.scroll_row.get() && read {
-            if let Some(ix) = rows
-                .iter()
-                .position(|row| self.row_highlight.as_deref() == Some(row.key().as_ref()))
-            {
+            if let Some(ix) = highlight_at {
                 self.table_scroll
                     .scroll_to_item(ix, ScrollStrategy::Nearest);
             }
@@ -2999,9 +3091,6 @@ impl Shell {
         }
         // An update can move the highlighted row. Follow it only when the user
         // could see it before, so a table they scrolled away stays put.
-        let highlight_at = rows
-            .iter()
-            .position(|row| self.row_highlight.as_deref() == Some(row.key().as_ref()));
         let last = self
             .last_highlight
             .take()
@@ -3017,12 +3106,22 @@ impl Shell {
             Some(ix) => self
                 .row_highlight
                 .clone()
-                .map(|key| (key, ix, Some(rows.len()))),
+                .map(|key| (key, ix, Some(visible))),
+            None if self.highlight_is_hidden() => None,
             None => last.map(|(key, was, _)| (key, was, None)),
         });
         let origin = self.origin();
         let opens = self.opens_rows();
-        let message = list_message(&self.session);
+        let filtered = self.table_view().is_filtered();
+        let message = list_message(&self.session).or_else(|| {
+            let none = filtered && visible == 0 && !rows.is_empty();
+            none.then(|| {
+                format!(
+                    "No matches in {} loaded. Clear the filters to see them.",
+                    rows.len()
+                )
+            })
+        });
         let failed = matches!(self.session.catalog(), CatalogState::Failed(_))
             || matches!(self.session.list(), ListState::Failed(_));
         let banner = stale_banner(&self.session);
@@ -3041,8 +3140,8 @@ impl Shell {
                     }
                 })))
         });
+        let sort = self.table_view().sort().cloned();
         let table = v_flex()
-            .debug_selector(|| "resource-table".into())
             .track_focus(&self.table_focus)
             .key_context("ResourceTable")
             .on_action(cx.listener(Self::table_up))
@@ -3050,13 +3149,14 @@ impl Shell {
             .on_action(cx.listener(Self::table_confirm))
             .on_action(cx.listener(Self::row_yaml))
             .on_action(cx.listener(Self::details_close))
+            .on_action(cx.listener(Self::search_table))
+            .on_action(cx.listener(Self::clear_filters))
+            .on_action(cx.listener(Self::status_menu))
+            .on_action(cx.listener(Self::sort_menu))
+            .on_action(cx.listener(Self::copy_menu))
             .flex_1()
-            .min_w(px(120.))
-            .h_full()
-            .children(
-                selected.map(|kind| table::title(heading(kind, &items, rows), read, namespace, cx)),
-            )
-            .child(table::head(&layout, rows, cx))
+            .min_h_0()
+            .child(table::head(&layout, rows, sort.as_ref(), cx))
             .children(banner.map(|text| note("stale-banner", Level::Warning, text, cx)))
             .children(
                 catalog_note(&self.session)
@@ -3109,7 +3209,7 @@ impl Shell {
             .child(
                 uniform_list(
                     "rows",
-                    rows.len(),
+                    visible,
                     cx.processor(move |this, range, window, cx| {
                         let has_keys = this.table_focus.is_focused(window);
                         this.render_rows(range, origin, opens, &layout, has_keys, cx)
@@ -3120,6 +3220,22 @@ impl Shell {
                 .min_h_0()
                 .track_scroll(&self.table_scroll),
             );
+
+        let matches = filtered.then_some(visible);
+        let table = v_flex()
+            .debug_selector(|| "resource-table".into())
+            .flex_1()
+            .min_w(px(120.))
+            .h_full()
+            .children(selected.map(|kind| {
+                table::title(heading(kind, &items, rows), read, matches, namespace, cx)
+                    // As anywhere else in the table but the search field.
+                    .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.table_focus.focus(window, cx);
+                    }))
+            }))
+            .child(self.render_tools(window, cx))
+            .child(table);
 
         let has_keys = self.details_focus.is_focused(window);
         let details = view::panel(&self.session)
@@ -3143,17 +3259,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<gpui_kit::Stateful<Div>> {
         let rows = self.session.rows();
+        let view = self.table_view();
         let Some(kind) = self.session.navigation().map(|nav| &nav.selected) else {
             return Vec::new();
         };
         let hover = cx.theme().list_hover;
         let now = now();
-        let end = range.end.min(rows.len());
+        let end = range.end.min(view.len());
         #[cfg(feature = "baseline")]
         let first = range.start;
         (range.start.min(end)..end)
-            .map(|ix| {
-                let row = &rows[ix];
+            .filter_map(|ix| Some((ix, rows.get(view.source_index(ix)?)?)))
+            .map(|(_ix, row)| {
                 // Two may share a name, and only the namespace tells them apart.
                 let name = match &row.namespace {
                     Some(namespace) if layout.namespace.is_some() => {
@@ -3164,7 +3281,8 @@ impl Shell {
                 let key = row.key().into_owned();
                 let said = cells(row, kind, opens, now);
                 h_flex()
-                    .id(("row", ix))
+                    // By what it is: a click that ends on another row is none.
+                    .id(SharedString::from(format!("row-{key}")))
                     .debug_selector(move || format!("row-{name}"))
                     .w_full()
                     .h(ROW)
@@ -3192,7 +3310,7 @@ impl Shell {
                     .children(table::row_cells(layout, kind, row, said, cx))
                     .map(|row| {
                         #[cfg(feature = "baseline")]
-                        if ix == first {
+                        if _ix == first {
                             return row.children(self.baseline.over_row());
                         }
                         row
@@ -3556,7 +3674,7 @@ fn details_width(window: &Window) -> Pixels {
 
 impl Shell {
     /// Notes where its parent is, for the menu to open below it.
-    fn anchor(at: &Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement + use<> {
+    pub(crate) fn anchor(at: &Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement + use<> {
         let at = at.clone();
         canvas(move |bounds, _, _| at.set(bounds), |_, _, _, _| ())
             .absolute()
@@ -3579,6 +3697,7 @@ impl Render for Shell {
         if self.session.detail().is_none() && self.details_focus.is_focused(window) {
             self.table_focus.focus(window, cx);
         }
+        self.sync_search(window, cx);
         let theme = cx.theme();
         let foreground = theme.foreground;
         let background = surface(self.opaque, palette(cx));
@@ -3637,6 +3756,7 @@ impl Render for Shell {
             let left = (at.right() + px(1.) - namespace_menu::WIDTH).max(px(PICKER_MARGIN));
             menu.render(window, cx).left(left).top(at.bottom() + px(4.))
         });
+        let tool_menu = self.render_tool_menu(window, cx);
         let hints = self.key_hints.as_ref().map(|hints| {
             let leaving = hints.leaving;
             let time = if leaving {
@@ -3728,6 +3848,9 @@ impl Render for Shell {
             .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 // Shift may be up before it, and then it is another key.
                 this.ask_held = false;
+                if this.down.as_ref() == Some(&event.keystroke.key) {
+                    this.down = None;
+                }
                 match event.keystroke.key.as_str() {
                     "escape" => {
                         this.escape_held = false;
@@ -3803,5 +3926,7 @@ impl Render for Shell {
                     .then(|| NamespaceMenu::backdrop(cx)),
             )
             .children(namespace_menu)
+            .children(tool_menu.is_some().then(|| Self::tool_backdrop(cx)))
+            .children(tool_menu)
     }
 }

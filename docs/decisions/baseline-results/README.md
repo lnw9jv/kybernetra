@@ -1,4 +1,4 @@
-# M6.0 medians
+# Medians of M6.0 and M6.2
 
 Each median uses five samples after warm-up. Differences use printed precision and percentage points for CPU. See the [procedure](../performance-baseline.md).
 
@@ -191,3 +191,42 @@ Each median uses five samples after warm-up. Differences use printed precision a
 | display_scale | 2.0 | 2.0 | 0.0 |
 | peak_rss_kib | 99536 | 99456 | -80 |
 | peak_footprint_kib | 128785 | 129137 | 352 |
+
+## dfc50b6, with search, filter and sort
+
+[Raw A](filter-1.md) · [Raw B](filter-2.md) · [6ac971f again, the same evening](current-4.md)
+
+These three ran on battery power and with the built-in display alone. M6.0 had a 5K
+display too. Compare the three with each other first.
+
+### app/one
+
+| Metric | 6ac971f again | A | B |
+|---|---:|---:|---:|
+| first_response_ms | 3.3 | 3.2 | 3.2 |
+| complete_list_ms | 312.5 | 311.8 | 307.3 |
+| snapshot_ready_ms | 313.8 | 313.6 | 309.0 |
+| first_render_ms | 325.3 | 326.9 | 318.4 |
+| rss_ready_kib | 98736 | 99088 | 99184 |
+| rss_loaded_kib | 125104 | 135232 | 134608 |
+| cpu_idle_percent | 0.0 | 0.0 | 0.0 |
+| cpu_churn_percent | 28.1 | 32.1 | 31.5 |
+| events_per_second | 100.1 | 100.1 | 100.1 |
+| rss_churned_kib | 130288 | 140064 | 141024 |
+| rss_cycle_01_kib | 131856 | 141792 | 141792 |
+| rss_cycle_02_kib | 132448 | 141808 | 141840 |
+| rss_cycle_03_kib | 132448 | 141968 | 141840 |
+| rss_cycle_04_kib | 132448 | 141984 | 141840 |
+| rss_cycle_05_kib | 132480 | 142000 | 141856 |
+| rss_cycle_06_kib | 132480 | 142016 | 141856 |
+| rss_cycle_07_kib | 132496 | 142064 | 141872 |
+| rss_cycle_08_kib | 132512 | 142080 | 141872 |
+| rss_cycle_09_kib | 132512 | 142080 | 141872 |
+| rss_cycle_10_kib | 132768 | 142080 | 141888 |
+| requests | 1137.0 | 1137.0 | 1137.0 |
+| list_kib | 82610 | 82610 | 82610 |
+| snapshots | 101.0 | 101.0 | 100.0 |
+| frames | 100.0 | 100.0 | 100.0 |
+| display_scale | 2.0 | 2.0 | 2.0 |
+| peak_rss_kib | 133072 | 142240 | 142032 |
+| peak_footprint_kib | 156129 | 151441 | 153009 |

@@ -1,7 +1,2 @@
 [graph]
 targets = [{ triple = "x86_64-unknown-linux-gnu" }, { triple = "aarch64-unknown-linux-gnu" }]
-
-[advisories]
-# Linux GPUI still requires zbus 5, which has no patched release.
-# Remove this exception and the matching bans when GPUI drops 5.19.0.
-ignore = [{ id = "RUSTSEC-2026-0724", reason = "Linux zbus 5.19.0 via accesskit and ashpd, absent on macOS" }]

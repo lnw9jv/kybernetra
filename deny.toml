@@ -10,9 +10,8 @@ allow = [
 unknown-registry = "deny"
 unknown-git = "deny"
 
-# Keep the Linux advisory exception limited to 5.19.0.
 [bans]
 deny = [
-    { name = "zbus", version = "<5.19.0" },
-    { name = "zbus", version = ">5.19.0, <6.9.0" },
+    { name = "zbus", version = "<5.19.2" },
+    { name = "zbus", version = ">=6.0.0, <6.10.0" },
 ]

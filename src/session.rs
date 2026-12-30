@@ -5,6 +5,7 @@
 //! ticket is the latest one for that kind of request, so a slow response from
 //! a context or kind the user already left changes nothing.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::catalog::Resource;
@@ -23,6 +24,8 @@ pub struct Row {
     /// Only for the kinds of [`crate::health::has_health`].
     pub health: Option<Health>,
     pub extra: Extra,
+    /// `None` for none. Shared, for every snapshot copies its rows.
+    pub labels: Option<Arc<BTreeMap<String, String>>>,
 }
 
 impl Row {
@@ -204,6 +207,8 @@ pub struct Session {
     catalog: CatalogState,
     skipped: Skipped,
     list: ListState,
+    /// Goes up with every change of `list`.
+    revision: u64,
     /// The last kind the user picked, offered again after a context switch.
     /// A default chosen by `default_kind` does not replace it.
     remembered: Option<Resource>,
@@ -244,6 +249,11 @@ impl Session {
 
     pub fn list(&self) -> &ListState {
         &self.list
+    }
+
+    /// Tells two states of [`Self::list`] apart without comparing their rows.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Capture this when rendering a row, link, or Back action.
@@ -461,6 +471,7 @@ impl Session {
         if self.list_ticket != Some(ticket) {
             return false;
         }
+        self.revision += 1;
         self.list = match update {
             WatchUpdate::Snapshot(rows) => {
                 self.reconcile_detail(&rows);
@@ -502,6 +513,7 @@ impl Session {
         self.clear_detail();
         self.catalog = CatalogState::Loading;
         self.skipped = Skipped::default();
+        self.revision += 1;
         self.list = ListState::Idle;
         self.list_ticket = None;
         let ticket = self.ticket();
@@ -510,6 +522,7 @@ impl Session {
     }
 
     fn begin_list(&mut self) -> Ticket {
+        self.revision += 1;
         self.list = ListState::Loading;
         let ticket = self.ticket();
         self.list_ticket = Some(ticket);

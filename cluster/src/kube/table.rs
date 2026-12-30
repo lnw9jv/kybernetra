@@ -13,7 +13,7 @@ use ::kube::{Client, Error};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kybernetra::columns::{Column, Extra};
+use kybernetra::columns::{Column, Extra, TIMES};
 use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 
@@ -78,16 +78,14 @@ fn columns(table: &mut Value) -> Option<Columns> {
                 .iter()
                 .any(|t| title.eq_ignore_ascii_case(t));
             let number = matches!(column["type"].as_str(), Some("integer" | "number"));
-            (!ours).then(|| (at, (Column::new(&one_line(title), number), column)))
+            let mut shown = Column::new(&one_line(title), number);
+            shown.sortable &= column["type"] != "date";
+            (!ours).then_some((at, (shown, column)))
         })
         .unzip();
-    let tells_time = shown.iter().any(|(column, sent)| {
-        sent["type"] == "date"
-            || matches!(
-                column.title.as_str(),
-                "Last Seen" | "Last Schedule" | "Duration"
-            )
-    });
+    let tells_time = shown
+        .iter()
+        .any(|(column, sent)| sent["type"] == "date" || TIMES.contains(&column.title.as_str()));
     let shown = shown.into_iter().map(|(column, _)| column).collect();
     Some(Columns {
         at,
