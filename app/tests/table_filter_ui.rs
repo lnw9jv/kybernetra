@@ -133,6 +133,35 @@ fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
 
 const ALL: [&str; 3] = ["nginx-a", "nginx-b", "redis-long-name"];
 
+/// Nothing done to the rows on screen makes their data look newer.
+#[gpui_kit::test]
+async fn filtering_and_repainting_leave_the_time_alone(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open(cx).await;
+    let received = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.session().received(""));
+    assert_eq!(received(&cx), Some(common::RECEIVED));
+    // Whatever were read from now on would have another time.
+    cluster.set_clock(common::RECEIVED + 600);
+    keys(&mut cx, "s down down enter s down enter"); // by status, then the other way
+    assert_eq!(
+        shown(&shell, &cx),
+        ["nginx-b", "nginx-a", "redis-long-name"]
+    );
+    assert_eq!(received(&cx), Some(common::RECEIVED), "sorted");
+    keys(&mut cx, "/");
+    type_in(&mut cx, "nginx");
+    assert_eq!(shown(&shell, &cx), ["nginx-b", "nginx-a"]);
+    assert_eq!(received(&cx), Some(common::RECEIVED), "searched");
+    keys(&mut cx, "enter f down enter");
+    assert_eq!(shown(&shell, &cx).len(), 1);
+    assert_eq!(received(&cx), Some(common::RECEIVED), "by status");
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(received(&cx), Some(common::RECEIVED), "drawn again");
+    cluster.set_rows("", "pods", pods());
+    cx.run_until_parked();
+    assert_eq!(received(&cx), Some(common::RECEIVED + 600), "new data");
+}
+
 #[gpui_kit::test]
 async fn typing_narrows_the_table_and_asks_the_cluster_nothing(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster) = open(cx).await;

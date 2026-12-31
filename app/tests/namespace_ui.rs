@@ -2,9 +2,15 @@
 
 mod common;
 
-use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
-use kybernetra::session::Row;
-use kybernetra_app::shell::Shell;
+use gpui_kit::{
+    Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+};
+use jiff::{Timestamp, Zoned};
+use kybernetra::navigation::Scope;
+use kybernetra::session::{
+    Failure, Received, Row, Session, Skipped, Ticket, Trouble, WatchUpdate, Why,
+};
+use kybernetra_app::shell::{Shell, clock, stale_banner};
 use kybernetra_cluster::mock::MockCluster;
 
 fn keys(cx: &mut VisualTestContext, keys: &str) {
@@ -396,7 +402,7 @@ fn said(shell: &Entity<Shell>, cx: &VisualTestContext) -> (String, Option<String
         let session = shell.session();
         (
             session.target().unwrap().scope.title(),
-            kybernetra_app::shell::stale_banner(session),
+            stale_banner(session, common::now),
             kybernetra_app::shell::list_message(session),
         )
     })
@@ -557,7 +563,7 @@ async fn a_namespace_that_drops_keeps_its_rows_and_its_open_object(cx: &mut Test
     cluster.disconnect_in("apps", "deployments", "default", "reset");
     wait(&mut cx);
     assert_eq!(shown(&shell, &cx), ["default", "payments"]);
-    let down = "default: Disconnected (reset), last known rows, reconnecting\u{2026}";
+    let down = "default: Disconnected (reset), last data 14:05, reconnecting\u{2026}";
     let expected = ("2 namespaces".into(), Some(down.into()), None);
     assert_eq!(said(&shell, &cx), expected);
     let gone = |cx: &VisualTestContext| {
@@ -644,13 +650,10 @@ async fn space_ticks_the_name_that_was_typed(cx: &mut TestAppContext) {
     assert_eq!(watched(&cluster, before), ["pay", "payments"]);
 }
 
-#[test]
-fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
-    use kybernetra::navigation::Scope;
-    use kybernetra::session::{Failure, Session, Skipped, Trouble, WatchUpdate, Why};
-
+/// The Deployments of `namespaces`, still loading.
+fn loading(namespaces: &[&str]) -> (Session, Ticket) {
     let mut session = Session::default();
-    let ticket = session.choose_context("a", "orders");
+    let ticket = session.choose_context("a", namespaces[0]);
     let kind = kybernetra::catalog::Resource {
         group: "apps".into(),
         version: "v1".into(),
@@ -660,9 +663,204 @@ fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
         short_names: vec![],
         namespaced: true,
     };
-    session.apply_discovery(ticket, Ok(vec![kind].into()), Skipped::default());
-    let both = Scope::of(["orders".into(), "payments".into()].into()).unwrap();
-    let list = session.choose_scope(session.origin().unwrap(), both);
+    let list = session.apply_discovery(ticket, Ok(vec![kind].into()), Skipped::default());
+    if namespaces.len() == 1 {
+        return (session, list.unwrap());
+    }
+    let names = namespaces.iter().map(|name| name.to_string()).collect();
+    let scope = Scope::of(names).unwrap();
+    let list = session.choose_scope(session.origin().unwrap(), scope);
+    (session, list.unwrap())
+}
+
+fn banner(session: &Session) -> Option<String> {
+    stale_banner(session, common::now)
+}
+
+#[test]
+fn a_time_has_its_date_only_on_another_day() {
+    let now = common::now();
+    let at = |now: &Zoned, minutes: i64| clock(now.timestamp().as_second() + minutes * 60, now);
+    let is = |text: &str| Some(text.to_string());
+    assert_eq!(at(&now, -25), is("14:05"));
+    assert_eq!(at(&now, -(14 * 60 + 40)), is("2026-12-30 23:50"));
+    // The clock of the machine was set back.
+    assert_eq!(at(&now, 18 * 60 + 30), is("2027-01-01 09:00"));
+    let midnight = now.start_of_day().unwrap();
+    let early = Timestamp::from_second(midnight.timestamp().as_second() + 600).unwrap();
+    let early = early.to_zoned(now.time_zone().clone());
+    assert_eq!(at(&early, -5), is("00:05"));
+    assert_eq!(at(&early, -20), is("2026-12-30 23:50"));
+    assert_eq!(clock(i64::MAX, &now), None);
+}
+
+#[test]
+fn each_warning_says_when_data_last_arrived() {
+    let down = || WatchUpdate::Failed(Failure::Disconnected("reset".into()));
+    let denied = || WatchUpdate::WatchDenied("no".into());
+    let received = || Received::from([(String::new(), common::RECEIVED)]);
+    for (names, kept, ended) in [
+        (
+            vec![shared("orders")],
+            "Showing last known rows; reconnecting\u{2026}",
+            "Showing last known rows.",
+        ),
+        (
+            vec![],
+            "Reconnecting\u{2026}",
+            "It was empty when last read.",
+        ),
+    ] {
+        let ready = || {
+            let (mut session, list) = loading(&["orders"]);
+            session.apply_list(list, WatchUpdate::Snapshot(names.clone()));
+            session.note_received(list, received());
+            (session, list)
+        };
+        let again = " Press r in the table to retry.";
+        let refresh = |session: &mut Session| {
+            let origin = session.origin().unwrap();
+            session.refresh_list(origin).unwrap()
+        };
+
+        let (mut session, list) = ready();
+        assert_eq!(banner(&session), None, "live");
+        session.apply_list(list, down());
+        let said = format!("Disconnected: reset. Last data received 14:05. {kept}");
+        assert_eq!(banner(&session), Some(said));
+
+        let (mut session, list) = ready();
+        session.apply_list(list, denied());
+        let said = "Live updates are off (access denied: no). Last data received 14:05.";
+        assert_eq!(banner(&session), Some(format!("{said}{again}")));
+        let ticket = refresh(&mut session);
+        assert_eq!(banner(&session), Some(said.into()));
+
+        assert!(session.end_list(ticket));
+        let said = format!("The list stopped answering. Last data received 14:05. {ended}");
+        assert_eq!(banner(&session), Some(format!("{said}{again}")));
+        refresh(&mut session);
+        assert_eq!(banner(&session), Some(said));
+    }
+}
+
+#[test]
+fn a_live_table_says_no_time() {
+    let (mut session, list) = loading(&["orders"]);
+    session.apply_list(list, WatchUpdate::Snapshot(vec![shared("orders")]));
+    session.note_received(list, Received::from([(String::new(), common::RECEIVED)]));
+    // Drawn at every frame, so it does not even ask for the time.
+    let unasked = || -> Zoned { panic!("asked for the time") };
+    assert_eq!(stale_banner(&session, unasked), None);
+    session.refresh_list(session.origin().unwrap()).unwrap();
+    assert_eq!(stale_banner(&session, unasked), None);
+}
+
+#[test]
+fn no_time_is_claimed_without_data() {
+    let (mut session, list) = loading(&["orders"]);
+    let down = Failure::Disconnected("reset".into());
+    session.apply_list(list, WatchUpdate::Failed(down));
+    let said = "Disconnected: reset. Reconnecting\u{2026}";
+    assert_eq!(banner(&session).as_deref(), Some(said));
+}
+
+#[test]
+fn namespaces_are_named_together_only_with_the_same_time() {
+    let down = || Why::Failed(Failure::Disconnected("reset".into()));
+    let (mut session, list) = loading(&["a", "b", "c"]);
+    let mut told = |whys: [Why; 3]| {
+        let troubles = ["a", "b", "c"].into_iter().zip(whys);
+        let troubles = troubles.map(|(namespace, why)| Trouble {
+            namespace: namespace.into(),
+            why,
+            known: true,
+        });
+        let update = WatchUpdate::Partial {
+            rows: vec![],
+            troubles: troubles.collect(),
+        };
+        session.apply_list(list, update);
+        let times = [("a", 10), ("b", 50), ("c", -25 * 60)];
+        let times = times.map(|(ns, after)| (ns.to_string(), common::RECEIVED + after));
+        session.note_received(list, Received::from(times));
+        banner(&session).unwrap()
+    };
+    assert_eq!(
+        told([down(), down(), down()]),
+        "a, b: Disconnected (reset), last data 14:05, reconnecting\u{2026}; \
+         c: Disconnected (reset), last data 13:40, reconnecting\u{2026}"
+    );
+    assert_eq!(
+        told([Why::NotWatched, Why::Ended, Why::Ended]),
+        "a: Live updates are off (access denied), last data 14:05; \
+         b: Stopped answering, last data 14:05; \
+         c: Stopped answering, last data 13:40. Press r in the table to retry."
+    );
+}
+
+/// Each of ten says when, and why, on its own.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn rows_stay_in_view_under_a_long_banner(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open(cx).await;
+    cx.simulate_resize(size(px(640.), px(480.)));
+    let teams: Vec<String> = (0..10).map(|ix| format!("team-{ix:02}")).collect();
+    // In 2020, so that the date is shown whenever this runs.
+    cluster.set_clock(1_577_862_300);
+    cluster.set_rows(
+        "apps",
+        "deployments",
+        teams.iter().map(|t| shared(t)).collect(),
+    );
+    let scope = Scope::of(teams.iter().cloned().collect()).unwrap();
+    shell.update_in(&mut cx, |shell, window, cx| {
+        shell.choose_scope(scope, window, cx)
+    });
+    wait(&mut cx);
+    for team in &teams {
+        let reason = format!("reset by {team}");
+        cluster.disconnect_in("apps", "deployments", team, &reason);
+    }
+    wait(&mut cx);
+    let said = said(&shell, &cx).1.unwrap();
+    assert_eq!(said.matches("last data 2020-01-01 ").count(), 10, "{said}");
+    let table = cx.debug_bounds("resource-table").unwrap();
+    let banner = cx.debug_bounds("stale-banner").unwrap();
+    let row = cx.debug_bounds("row-team-00/shared").unwrap();
+    assert!(table.bottom() <= px(480.));
+    assert!(table.top() <= banner.top() && banner.right() <= table.right());
+    assert!(
+        banner.bottom() <= row.top() && row.bottom() <= table.bottom(),
+        "{banner:?} {row:?} {table:?}"
+    );
+
+    // What does not fit is reached with the wheel, and the rows stay where they are.
+    let text = cx.debug_bounds("stale-banner-text").unwrap();
+    assert!(text.bottom() > banner.bottom(), "{text:?} {banner:?}");
+    let mut wheel = |by: f32| {
+        cx.simulate_event(ScrollEvent {
+            position: banner.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(by))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("stale-banner"), Some(banner));
+        assert_eq!(cx.debug_bounds("row-team-00/shared"), Some(row));
+        cx.debug_bounds("stale-banner-text").unwrap()
+    };
+    let end = wheel(-2_000.);
+    assert!(end.top() < banner.top(), "{end:?} {banner:?}");
+    assert!(end.bottom() <= banner.bottom(), "{end:?} {banner:?}");
+    assert_eq!(wheel(2_000.), text, "and back");
+}
+
+#[test]
+fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
+    let (mut session, list) = loading(&["orders", "payments"]);
     let trouble = |namespace: &str, failure| Trouble {
         namespace: namespace.into(),
         why: Why::Failed(failure),
@@ -676,9 +874,9 @@ fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
         rows: vec![],
         troubles,
     };
-    assert!(session.apply_list(list.unwrap(), update));
+    assert!(session.apply_list(list, update));
     assert_eq!(
-        kybernetra_app::shell::stale_banner(&session).as_deref(),
+        stale_banner(&session, common::now).as_deref(),
         Some(
             "orders: Access denied; payments: Authentication failed: token rejected. \
              Reconnect (\u{2318}R) to retry."
@@ -696,9 +894,9 @@ fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
         rows: vec![],
         troubles: vec![down("orders", true), down("payments", false)],
     };
-    assert!(session.apply_list(list.unwrap(), update));
+    assert!(session.apply_list(list, update));
     assert_eq!(
-        kybernetra_app::shell::stale_banner(&session).as_deref(),
+        stale_banner(&session, common::now).as_deref(),
         Some(
             "orders: Disconnected (reset), last known rows, reconnecting\u{2026}; \
              payments: Disconnected (reset), reconnecting\u{2026}"

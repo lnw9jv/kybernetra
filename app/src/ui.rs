@@ -65,7 +65,13 @@ pub(crate) fn note(
             theme.foreground
         })
         .child(div().flex_none().pt(px(5.)).child(symbol(level, cx)))
-        .child(div().flex_1().min_w_0().child(text.into()))
+        .child(
+            div()
+                .debug_selector(move || format!("{id}-text"))
+                .flex_1()
+                .min_w_0()
+                .child(text.into()),
+        )
 }
 
 /// What to press for it.

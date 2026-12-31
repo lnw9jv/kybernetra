@@ -19,8 +19,9 @@ use gpui_kit::{
     MouseMoveEvent, ParentElement as _, Pixels, Rems, Render, ScrollHandle, ScrollStrategy,
     SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
     UniformListScrollHandle, Window, WindowBackgroundAppearance, actions, canvas, div, point,
-    prelude::FluentBuilder as _, px, rgb, uniform_list,
+    prelude::FluentBuilder as _, px, relative, rgb, uniform_list,
 };
+use jiff::{Timestamp, Zoned};
 use kybernetra::catalog::{Resource, suggestion_labels};
 use kybernetra::health::{Level, age};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
@@ -317,9 +318,26 @@ pub fn list_message(session: &Session) -> Option<String> {
     }
 }
 
-/// Shown while the rows are not being watched. A dropped watch mentions last
-/// known rows only when there are some: it can drop before its first snapshot.
-pub fn stale_banner(session: &Session) -> Option<String> {
+/// The local time of `at`, in Unix seconds, with its date unless that is today's.
+/// `now` has the time zone.
+pub fn clock(at: i64, now: &Zoned) -> Option<String> {
+    let at = Timestamp::from_second(at).ok()?;
+    let at = at.to_zoned(now.time_zone().clone());
+    let format = if at.date() == now.date() {
+        "%H:%M"
+    } else {
+        "%Y-%m-%d %H:%M"
+    };
+    Some(at.strftime(format).to_string())
+}
+
+/// Shown while the rows are not being watched, with when their data last came. A
+/// dropped watch mentions last known rows only when there are some: it can drop
+/// before its first snapshot. `now` is asked only when there is a time to show.
+pub fn stale_banner(session: &Session, now: impl FnOnce() -> Zoned) -> Option<String> {
+    if let ListState::Partial { troubles, .. } = session.list() {
+        return Some(partial_banner(session, troubles, &now()));
+    }
     // While the list is read again, `r` does nothing and is not offered. In the panel
     // it reads the panel again, so the table is named.
     let again = if session.is_refreshing() {
@@ -327,15 +345,23 @@ pub fn stale_banner(session: &Session) -> Option<String> {
     } else {
         " Press r in the table to retry."
     };
+    let last = || {
+        let last = session.received("").and_then(|at| clock(at, &now()));
+        let last = last.map(|at| format!(" Last data received {at}."));
+        last.unwrap_or_default()
+    };
     match session.list() {
-        ListState::Disconnected { rows, reason } if rows.is_empty() => {
-            Some(format!("Disconnected: {reason}. Reconnecting\u{2026}"))
-        }
+        ListState::Disconnected { rows, reason } if rows.is_empty() => Some(format!(
+            "Disconnected: {reason}.{} Reconnecting\u{2026}",
+            last()
+        )),
         ListState::Disconnected { reason, .. } => Some(format!(
-            "Disconnected: {reason}. Showing last known rows; reconnecting\u{2026}"
+            "Disconnected: {reason}.{} Showing last known rows; reconnecting\u{2026}",
+            last()
         )),
         ListState::WatchDenied { reason, .. } => Some(format!(
-            "Live updates are off (access denied: {reason}).{again}"
+            "Live updates are off (access denied: {reason}).{}{again}",
+            last()
         )),
         ListState::Ended { rows } => {
             let kept = if rows.is_empty() {
@@ -343,33 +369,43 @@ pub fn stale_banner(session: &Session) -> Option<String> {
             } else {
                 "Showing last known rows."
             };
-            Some(format!("The list stopped answering. {kept}{again}"))
-        }
-        ListState::Partial { troubles, .. } => {
-            Some(partial_banner(troubles, session.is_refreshing()))
+            Some(format!(
+                "The list stopped answering.{} {kept}{again}",
+                last()
+            ))
         }
         _ => None,
     }
 }
 
-/// Names each namespace in trouble, those with the same one together.
-fn partial_banner(troubles: &[Trouble], refreshing: bool) -> String {
+/// Names each namespace in trouble, those with the same one and the same time together.
+fn partial_banner(session: &Session, troubles: &[Trouble], now: &Zoned) -> String {
     let mut parts: Vec<(String, Vec<&str>)> = Vec::new();
     for trouble in troubles {
+        let last = session.received(&trouble.namespace);
+        let last = last.and_then(|at| clock(at, now));
+        let last = last.map(|at| format!(", last data {at}"));
         let what = match &trouble.why {
             // Its text names the one namespace, which would keep them apart.
             Why::Failed(Failure::Forbidden(_)) => "Access denied".into(),
             Why::Failed(Failure::Disconnected(reason)) => {
-                let kept = if trouble.known {
+                let rows = if trouble.known {
                     ", last known rows"
                 } else {
                     ""
                 };
+                let kept = last.as_deref().unwrap_or(rows);
                 format!("Disconnected ({reason}){kept}, reconnecting\u{2026}")
             }
             Why::Failed(failure) => failure_message(failure),
-            Why::NotWatched => "Live updates are off (access denied)".into(),
-            Why::Ended => "Stopped answering, last known rows".into(),
+            Why::NotWatched => {
+                let kept = last.unwrap_or_default();
+                format!("Live updates are off (access denied){kept}")
+            }
+            Why::Ended => {
+                let kept = last.as_deref().unwrap_or(", last known rows");
+                format!("Stopped answering{kept}")
+            }
         };
         match parts.iter_mut().find(|(said, _)| *said == what) {
             Some((_, names)) => names.push(&trouble.namespace),
@@ -385,7 +421,7 @@ fn partial_banner(troubles: &[Trouble], refreshing: bool) -> String {
     if troubles.iter().any(rejected) {
         // Only a new connection reads the credentials again.
         text += ". Reconnect (\u{2318}R) to retry.";
-    } else if !refreshing && troubles.iter().any(|trouble| !trouble.is_retried()) {
+    } else if !session.is_refreshing() && troubles.iter().any(|trouble| !trouble.is_retried()) {
         text += ". Press r in the table to retry.";
     }
     text
@@ -3189,7 +3225,7 @@ impl Shell {
         });
         let failed = matches!(self.session.catalog(), CatalogState::Failed(_))
             || matches!(self.session.list(), ListState::Failed(_));
-        let banner = stale_banner(&self.session);
+        let banner = stale_banner(&self.session, Zoned::now);
         let selected = chosen.as_ref();
         let width = self.table_width(window);
         let nav = self.session.navigation();
@@ -3223,7 +3259,12 @@ impl Shell {
             .flex_1()
             .min_h_0()
             .child(table::head(&layout, rows, sort.as_ref(), cx))
-            .children(banner.map(|text| note("stale-banner", Level::Warning, text, cx)))
+            .children(banner.map(|text| {
+                // Ten namespaces, each with its own reason, would leave no room for rows.
+                note("stale-banner", Level::Warning, text, cx)
+                    .max_h(relative(0.4))
+                    .overflow_y_scroll()
+            }))
             .children(
                 catalog_note(&self.session)
                     .map(|text| note("catalog-note", Level::Warning, text, cx)),

@@ -76,6 +76,13 @@ refused go at once, without waiting for the others, and stay gone. A list that
 ends without an answer is `ListState::Ended`: "Not updating", with what was read
 before.
 
+The banner over rows that are not live says when their data last arrived
+(`Session::received`), by namespace, in local time, with the date if not today's.
+`kube::watch::stamped` takes the time in the backend, before `forward_latest`, where
+an update may wait for a busy UI. A new count of Pods has none. Whatever drops the
+rows drops their time. No timer: a quiet watch brings nothing, so this is not when it
+was last connected. Tests of these texts use `common::now` and `MockCluster::set_clock`.
+
 The start screen is shown only at launch. Its demo contexts come
 first, so that a stray Enter reaches no real cluster.
 

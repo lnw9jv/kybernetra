@@ -111,7 +111,7 @@ const LIVE: (&str, Level) = ("Live", Level::Good);
 const REFRESHING: (&str, Level) = ("Refreshing", Level::Neutral);
 
 fn banner(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
-    shell.read_with(cx, |shell, _| stale_banner(shell.session()))
+    shell.read_with(cx, |shell, _| stale_banner(shell.session(), common::now))
 }
 
 fn message(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
@@ -345,14 +345,15 @@ async fn r_is_offered_only_while_it_works(cx: &mut TestAppContext) {
     silence(&cluster);
     keys(&mut cx, "r");
     assert!(!offered(&mut cx), "refreshing");
-    let said = "Live updates are off (access denied: cannot watch deployments).";
+    let said = "Live updates are off (access denied: cannot watch deployments). \
+                Last data received 14:05.";
     assert_eq!(banner(&shell, &cx).as_deref(), Some(said));
     cluster.end_watches("apps", "deployments");
     cx.run_until_parked();
     assert!(offered(&mut cx), "ended");
     silence(&cluster);
     keys(&mut cx, "r");
-    let said = "The list stopped answering. Showing last known rows.";
+    let said = "The list stopped answering. Last data received 14:05. Showing last known rows.";
     assert_eq!(banner(&shell, &cx).as_deref(), Some(said));
 
     cluster.silence_next_watch("", "pods");
@@ -432,7 +433,7 @@ async fn one_never_read_claims_no_old_rows(cx: &mut TestAppContext) {
     assert_eq!(banner(&shell, &cx), None);
     cluster.disconnect_in("apps", "deployments", "default", "reset");
     wait(&mut cx);
-    let read = "default: Disconnected (reset), last known rows, reconnecting\u{2026}";
+    let read = "default: Disconnected (reset), last data 14:05, reconnecting\u{2026}";
     assert_eq!(banner(&shell, &cx).as_deref(), Some(read));
 }
 
@@ -446,8 +447,8 @@ async fn one_that_ends_says_so_and_keeps_the_rows(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(shown(&shell, &cx), rows);
     assert_eq!(state(&shell, &cx), ("Not updating", Level::Warning));
-    let said =
-        "The list stopped answering. Showing last known rows. Press r in the table to retry.";
+    let said = "The list stopped answering. Last data received 14:05. \
+                Showing last known rows. Press r in the table to retry.";
     assert_eq!(banner(&shell, &cx).as_deref(), Some(said));
     assert_eq!(message(&shell, &cx), None);
     keys(&mut cx, "r");
@@ -460,7 +461,7 @@ async fn one_that_ends_says_so_and_keeps_the_rows(cx: &mut TestAppContext) {
     keys(&mut cx, "r");
     cluster.end_watches("apps", "deployments");
     cx.run_until_parked();
-    let said = "The list stopped answering. It was empty when last read. \
+    let said = "The list stopped answering. Last data received 14:05. It was empty when last read. \
                 Press r in the table to retry.";
     assert_eq!(banner(&shell, &cx).as_deref(), Some(said));
     assert_eq!(message(&shell, &cx), None);
@@ -612,7 +613,7 @@ async fn several_keep_the_rows_of_the_one_that_is_down(cx: &mut TestAppContext) 
     cluster.disconnect_next_watch_in("apps", "deployments", "default", "reset");
     keys(&mut cx, "r");
     assert_eq!(shown(&shell, &cx), rows);
-    let down = "default: Disconnected (reset), last known rows, reconnecting\u{2026}";
+    let down = "default: Disconnected (reset), last data 14:05, reconnecting\u{2026}";
     assert_eq!(banner(&shell, &cx).as_deref(), Some(down));
     cluster.forbid_in("apps", "deployments", "default");
     keys(&mut cx, "r");
@@ -630,7 +631,7 @@ async fn a_denied_watch_can_be_read_again(cx: &mut TestAppContext) {
     cluster.deny_watch("apps", "deployments");
     cx.run_until_parked();
     let said = "Live updates are off (access denied: cannot watch deployments). \
-                Press r in the table to retry.";
+                Last data received 14:05. Press r in the table to retry.";
     assert_eq!(banner(&shell, &cx).as_deref(), Some(said));
     keys(&mut cx, "r");
     assert_eq!(state(&shell, &cx), LIVE);

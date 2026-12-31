@@ -50,6 +50,7 @@ fn cluster(
         kind("", "configmaps", true),
         kind(own_group, own_plural, true),
     ]);
+    cluster.set_clock(common::RECEIVED);
     cluster.set_rows("apps", "deployments", rows(deployments));
     cluster.set_rows("", "configmaps", rows(configmaps));
     cluster
@@ -123,8 +124,9 @@ impl Setup {
     }
 
     fn banner(&self) -> Option<String> {
-        self.shell
-            .read_with(&self.cx, |shell, _| stale_banner(shell.session()))
+        self.shell.read_with(&self.cx, |shell, _| {
+            stale_banner(shell.session(), common::now)
+        })
     }
 
     fn picker_is_open(&self) -> bool {
@@ -669,7 +671,10 @@ async fn disconnect_keeps_rows_with_banner_then_recovers(cx: &mut TestAppContext
     assert!(s.has("stale-banner"));
     assert_eq!(
         s.banner().as_deref(),
-        Some("Disconnected: connection reset. Showing last known rows; reconnecting\u{2026}")
+        Some(
+            "Disconnected: connection reset. Last data received 14:05. \
+             Showing last known rows; reconnecting\u{2026}"
+        )
     );
     assert!(s.has("row-a-one") && s.has("row-a-two"), "old rows stay");
     assert_eq!(s.message(), None);
@@ -838,7 +843,7 @@ async fn disconnect_before_any_rows_does_not_promise_old_rows(cx: &mut TestAppCo
     assert!(s.has("stale-banner"));
     assert_eq!(
         s.banner().as_deref(),
-        Some("Disconnected: connection reset. Reconnecting\u{2026}")
+        Some("Disconnected: connection reset. Last data received 14:05. Reconnecting\u{2026}")
     );
 }
 
