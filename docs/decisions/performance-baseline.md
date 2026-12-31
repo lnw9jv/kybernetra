@@ -135,7 +135,8 @@ room for the variation seen between runs, and not what to aim for. CI checks non
 | All with Pods | `cpu_idle_percent` | 1 | 0.0 |
 
 - **Typing:** at least 95% of all keys within 100 ms in each of the four, in both varied
-  series. Only preliminary runs exist, in which all were.
+  series. On 927e420 [all were](baseline-results/README.md#typing-927e420), the slowest
+  after 50.4 ms.
 - **Memory over time:** the median of cycles 8 to 10 at most 1 MiB over that of 2 to 4.
   A client above it asks for a longer run; it proves no leak.
 - **Refresh:** no target yet. The slice that adds it measures the time from the key to

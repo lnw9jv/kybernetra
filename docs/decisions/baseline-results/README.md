@@ -330,22 +330,36 @@ cycles 2 to 4 and 8 to 10, over the 1 MiB that asks for a longer look. One clien
 then switched 40 times: 139,328 KiB after the first, 143,040 at most, 133,616 after the
 last. It does not keep growing.
 
-## Typing, preliminary
+## Typing, 927e420
 
-[Five runs](typing-preliminary.md) of `app/one-varied` and `app/all-varied`, one client
-each, from **uncommitted sources on b018965**. They are no evidence: two whole batches
-have to follow once the harness is committed.
+[Raw A](typing-1.md) · [Raw B](typing-2.md)
 
-Of 2,400 keys all were painted before the next, and all within 100 ms. The highest of
-the five in each column, in milliseconds:
+2026-12-31, 09:18 to 09:38, on mains power, with the 5K display and the built-in one. No
+sample was rejected. All 4,800 keys were painted before the next, and all within 100 ms.
+In milliseconds, of 300 keys each:
 
-| Keys | one-varied p95 | one-varied max | all-varied p95 | all-varied max |
-|---|---:|---:|---:|---:|
-| type-plain-idle | 24.1 | 35.3 | 25.4 | 48.4 |
-| type-sorted-idle | 24.7 | 48.5 | 25.7 | 47.4 |
-| type-plain-churn | 40.8 | 46.6 | 39.3 | 53.1 |
-| type-sorted-churn | 39.4 | 59.3 | 37.0 | 48.3 |
+### app/one-varied
 
-Memory rises with the first typing and then levels off. Of one client each, 720 keys
-with a sort: 145,824 KiB after the first 60 and 146,544 after the last while idle,
+| Keys | A p50 | A p95 | A max | B p50 | B p95 | B max |
+|---|---:|---:|---:|---:|---:|---:|
+| type-plain-idle | 14.8 | 22.3 | 32.7 | 15.0 | 23.6 | 33.3 |
+| type-sorted-idle | 15.9 | 24.2 | 50.4 | 16.0 | 24.8 | 48.0 |
+| type-plain-churn | 14.0 | 22.4 | 48.6 | 15.0 | 23.4 | 50.1 |
+| type-sorted-churn | 14.8 | 23.2 | 48.1 | 15.4 | 23.3 | 46.8 |
+
+### app/all-varied
+
+| Keys | A p50 | A p95 | A max | B p50 | B p95 | B max |
+|---|---:|---:|---:|---:|---:|---:|
+| type-plain-idle | 17.2 | 25.4 | 34.9 | 16.5 | 24.9 | 38.0 |
+| type-sorted-idle | 17.9 | 25.9 | 47.5 | 17.5 | 25.2 | 46.0 |
+| type-plain-churn | 16.2 | 24.8 | 45.0 | 16.2 | 24.4 | 45.6 |
+| type-sorted-churn | 16.3 | 24.5 | 45.5 | 16.3 | 24.3 | 44.6 |
+
+[Five single runs](typing-preliminary.md) from uncommitted sources came before, and are no
+evidence. All of their 2,400 keys were in time too, but the 95th percentile during changes
+was up to 40.8 ms, higher than in either batch here. Why was not looked into.
+
+Memory rises with the first typing and then levels off. In a separate check of one
+client each, from the uncommitted sources, 720 keys with a sort: 145,824 KiB after the first 60 and 146,544 after the last while idle,
 151,936 and 150,240 with changes, 155,792 at most.
