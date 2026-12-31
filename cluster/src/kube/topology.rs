@@ -1,8 +1,9 @@
 //! One level of object links, and the object's Events, read through the connected
 //! client. Only what the panel needs is projected; raw objects are dropped at once
 //! and no server message is kept, shown, or logged. The messages of Events, conditions
-//! and containers are kept to be shown, but they may quote a container, so
-//! `ObjectEvent` and `Quoted` keep them out of Debug.
+//! and containers and the annotations of a Pod are kept to be shown, but they may
+//! quote a container or hold a secret, so `ObjectEvent` and `Quoted` keep them out
+//! of Debug.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -19,7 +20,7 @@ use k8s_openapi::serde_json::{self, Value};
 use kybernetra::catalog::Resource;
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::logs::clean;
-use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
     ContainerKind, Facts, Input, IssueKind, Kind, Mount, ObjectRef, Owner, PodFacts, Relation,
@@ -215,7 +216,8 @@ const CONTAINERS: [(&str, &str, ContainerKind); 3] = [
     ),
 ];
 
-/// ConfigMap volumes, the mounts that reach them, and the state of the Pod.
+/// ConfigMap volumes, the mounts that reach them, and the state of the Pod. Its
+/// annotations are in the metadata, which is not in `pod`.
 /// Everything else in it (env, commands, Secret volumes) is dropped here.
 fn pod_facts(pod: &Value) -> PodFacts {
     let spec = &pod["spec"];
@@ -264,6 +266,39 @@ fn pod_facts(pod: &Value) -> PodFacts {
         optional_config_maps: &optional - &required,
         mounts,
         state: pod_state(pod),
+        annotations: vec![],
+    }
+}
+
+/// It repeats the whole manifest, the values of env included.
+const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
+
+fn annotations(meta: &ObjectMeta) -> Vec<(String, Quoted)> {
+    let kept = meta.annotations.iter().flatten().map(|(key, value)| {
+        let value = match key.as_str() {
+            LAST_APPLIED => "Not shown here. The YAML has it.",
+            _ => value.as_str(),
+        };
+        (message(key), quoted(Some(value)))
+    });
+    kept.collect()
+}
+
+/// The requests and limits of a container's spec, or of a Pod's. A name is never
+/// cut: two could become one, and an amount would be lost.
+fn resources(spec: &Value) -> Resources {
+    let amounts = |field: &str| {
+        let amounts = spec["resources"][field].as_object().into_iter().flatten();
+        amounts
+            .map(|(name, amount)| {
+                let amount = amount.as_str().or(Some("unknown"));
+                (clean(name), reason(amount))
+            })
+            .collect()
+    };
+    Resources {
+        requests: amounts("requests"),
+        limits: amounts("limits"),
     }
 }
 
@@ -299,16 +334,24 @@ fn pod_state(pod: &Value) -> Option<PodState> {
                     let last = status.last_state.as_ref()?.terminated.as_ref()?;
                     Some(ended(last, &raw[statuses][ix]["lastState"]["terminated"]))
                 }),
+                image: message(container["image"].as_str().unwrap_or_default()),
+                image_id: found.map_or_else(String::new, |(_, s)| message(&s.image_id)),
+                resources: resources(container),
             });
         }
     }
     // As they run: init containers first.
     containers.sort_by_key(|c| c.kind != ContainerKind::Init);
     let conditions = status.conditions.into_iter().flatten();
+    let ip = status.pod_ip.as_deref().and_then(super::status::address);
     Some(PodState {
         phase: status.phase.unwrap_or_default(),
         reason: reason(status.reason.as_deref()),
         message: quoted(status.message.as_deref()),
+        node: clean(spec["nodeName"].as_str().unwrap_or_default()),
+        ip: ip.unwrap_or_default(),
+        qos: reason(status.qos_class.as_deref()),
+        resources: resources(spec),
         conditions: conditions
             .map(|c| Condition {
                 reason: reason(c.reason.as_deref()),
@@ -651,7 +694,13 @@ pub async fn read_within(
         let found = call(source_deadline, limit, &action, get)
             .await
             .map_err(fail)?;
-        found.map(|o| (o.metadata, Some(pod_facts(&o.data))))
+        found.map(|o| {
+            let pod = PodFacts {
+                annotations: annotations(&o.metadata),
+                ..pod_facts(&o.data)
+            };
+            (o.metadata, Some(pod))
+        })
     } else {
         let get = || api_.get_metadata_opt(&source.name);
         let found = call(source_deadline, limit, &action, get)

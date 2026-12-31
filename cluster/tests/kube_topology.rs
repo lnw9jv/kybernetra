@@ -3,6 +3,7 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use kube::Client;
 use kube::client::Body;
 use kybernetra::catalog::Resource;
 use kybernetra::events::ObjectEvent;
-use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
     Branch, ContainerKind, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError,
@@ -1717,6 +1718,9 @@ async fn every_kind_of_container_has_its_own_state() {
         restarts: 0,
         now,
         last: None,
+        image: String::new(),
+        image_id: String::new(),
+        resources: Default::default(),
     };
     let migrated = Ended {
         reason: "Completed".into(),
@@ -1929,6 +1933,121 @@ async fn debug_shows_no_message_of_a_container() {
     let text = format!("{snapshot:?}");
     assert!(!text.contains(SENTINEL), "{text}");
     assert!(text.contains("OOMKilled"), "{text}");
+}
+
+#[tokio::test]
+async fn a_pod_keeps_its_images_and_resources() {
+    let snapshot = state_of(
+        json!({"nodeName": "node-b",
+            "resources": {"limits": {"memory": "1Gi"}},
+            "containers": [
+                {"name": "app", "image": "registry.example/app:v2", "resources": {
+                    "requests": {"memory": "128Mi", "cpu": "100m"},
+                    "limits": {"memory": "256Mi"}}},
+                {"name": "proxy", "image": "registry.example/proxy:v1"}]}),
+        json!({"podIP": "10.1.2.3", "qosClass": "Burstable", "containerStatuses": [
+            {"name": "app", "image": "other", "imageID": "registry.example/app@sha256:0a"}]}),
+    )
+    .await;
+    let state = state(&snapshot);
+    assert_eq!(
+        (state.node.as_str(), state.ip.as_str(), state.qos.as_str()),
+        ("node-b", "10.1.2.3", "Burstable")
+    );
+    let amounts = |of: &[(&str, &str)]| -> BTreeMap<String, String> {
+        of.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    assert_eq!(state.resources.limits, amounts(&[("memory", "1Gi")]));
+    assert_eq!(state.resources.requests, amounts(&[]));
+    let [app, proxy] = &state.containers[..] else {
+        panic!("two containers")
+    };
+    assert_eq!(app.image, "registry.example/app:v2", "the one asked for");
+    assert_eq!(app.image_id, "registry.example/app@sha256:0a");
+    assert_eq!(
+        app.resources,
+        Resources {
+            requests: amounts(&[("cpu", "100m"), ("memory", "128Mi")]),
+            limits: amounts(&[("memory", "256Mi")]),
+        }
+    );
+    assert_eq!(proxy.image, "registry.example/proxy:v1");
+    assert_eq!(
+        (proxy.image_id.as_str(), &proxy.resources),
+        ("", &Resources::default())
+    );
+}
+
+#[tokio::test]
+async fn what_a_new_pod_does_not_have_is_empty() {
+    let snapshot = state_of(
+        json!({"containers": [{"name": "app"}]}),
+        json!({"podIP": "no"}),
+    )
+    .await;
+    let state = state(&snapshot);
+    assert_eq!(
+        (state.node.as_str(), state.ip.as_str(), state.qos.as_str()),
+        ("", "", "")
+    );
+}
+
+/// Cut names would make the two resources one.
+#[tokio::test]
+async fn long_names_are_kept_whole() {
+    let prefix = format!("{}.example/", "a".repeat(140));
+    let (one, two) = (format!("{prefix}one"), format!("{prefix}two"));
+    let node = format!("{}.node", "n".repeat(200));
+    let mut requests = json!({});
+    requests[&one] = json!("1");
+    requests[&two] = json!("2");
+    let snapshot = state_of(
+        json!({"nodeName": node, "containers": [
+            {"name": "app", "resources": {"requests": requests}}]}),
+        json!({}),
+    )
+    .await;
+    let state = state(&snapshot);
+    assert_eq!(state.node, node);
+    let kept = &state.containers[0].resources.requests;
+    assert_eq!(
+        *kept,
+        BTreeMap::from([(one, "1".into()), (two, "2".into())])
+    );
+}
+
+#[tokio::test]
+async fn annotations_are_kept_out_of_debug() {
+    const APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
+    let long = "x".repeat(1025);
+    let mut body = json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": meta(POD_NAME, "p1", None), "spec": one_container()});
+    body["metadata"]["annotations"] = json!({"z.example/token": SENTINEL, APPLIED: SENTINEL,
+        "a.example/long": long, "b.example/lines": "one\n\u{1b}[31mtwo"});
+    let (client, _) = serve_with(move |path, _| match path {
+        POD => ok(body.clone()),
+        SVC_LIST => services_reply(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, pod(), catalog()).await.unwrap();
+    let kept = &snapshot.source.pod.as_ref().unwrap().annotations;
+    let keys: Vec<_> = kept.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "a.example/long",
+            "b.example/lines",
+            APPLIED,
+            "z.example/token"
+        ]
+    );
+    assert_eq!(kept[0].1.0, format!("{}\u{2026}", "x".repeat(1024)));
+    assert!(kept[1].1.0.starts_with("one\n") && !kept[1].1.0.contains('\u{1b}'));
+    assert_eq!(kept[2].1.0, "Not shown here. The YAML has it.");
+    assert_eq!(kept[3].1.0, SENTINEL, "it is kept");
+    assert!(!format!("{snapshot:?}").contains(SENTINEL));
 }
 
 #[tokio::test]

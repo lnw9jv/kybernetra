@@ -1,14 +1,15 @@
 //! What the detail panel says, as plain data. `shell` draws it; keeping the
 //! words here lets tests read them without a window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::health::{Level, age};
-use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
-use kybernetra::session::{DetailState, Row, Session};
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
+use kybernetra::session::{DetailState, ListState, Row, Session};
 use kybernetra::topology::{
-    Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, TopologyError,
+    Branch, ContainerKind, Evidence, Facts, Issue, IssueKind, Kind, ObjectRef, Relation,
+    TopologyError,
 };
 
 use crate::shell::failure_message;
@@ -33,6 +34,7 @@ pub enum Item {
 
 /// A part of the state of a Pod.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "`Item` boxes it")]
 pub enum StateItem {
     /// What the cluster says about the Pod itself, for example that it was evicted.
     Pod {
@@ -41,6 +43,10 @@ pub enum StateItem {
     },
     Condition(Condition),
     Container(ContainerState),
+    Annotation {
+        key: String,
+        value: Quoted,
+    },
 }
 
 /// What stands under a title. No Debug: a message may quote a container.
@@ -53,10 +59,12 @@ pub enum Line {
 pub struct Panel {
     pub kind: String,
     pub name: String,
-    /// Namespace, where it has one, and UID. The context is in the sidebar.
+    /// Namespace, where it has one, and UID. The context is in the sidebar. Before
+    /// them, from the snapshot, a Pod's QoS class, and its Node and IP without a row.
     pub identity: Vec<(&'static str, String)>,
     /// From the table, so it moves on while the relationships do not. `None`
-    /// when the object is not listed there.
+    /// when the object is not listed there. The Node and IP of a Pod are the
+    /// snapshot's where the row is stale or has none.
     pub row: Option<Row>,
     /// `Deployment checkout › ReplicaSet checkout-7d9f`, ending at this object.
     pub trail: String,
@@ -74,15 +82,54 @@ pub fn panel(session: &Session) -> Option<Panel> {
         .chain([source])
         .map(name_of)
         .collect();
+    let mut row = session.row_of(source).cloned();
+    // While the list is read again, its state and rows are still the old ones.
+    let live = !session.is_refreshing()
+        && match session.list() {
+            ListState::Ready(_) => true,
+            ListState::Partial { troubles, .. } => {
+                troubles.iter().all(|t| t.namespace != source.namespace)
+            }
+            _ => false,
+        };
+    let state = match detail {
+        DetailState::Ready { snapshot, .. } => snapshot
+            .source
+            .pod
+            .as_ref()
+            .and_then(|pod| pod.state.as_ref()),
+        _ => None,
+    };
+    let mut identity = vec![];
+    if let Some(state) = state {
+        for (label, value) in [
+            ("Node", &state.node),
+            ("IP", &state.ip),
+            ("QoS", &state.qos),
+        ] {
+            let cell = row.as_mut().and_then(|row| {
+                let ix = row.extra.columns.iter().position(|c| c.title == label)?;
+                row.extra.cells.get_mut(ix)
+            });
+            match cell {
+                // What the table says is newer, unless it is stale or does not know.
+                Some(cell) if live && !cell.is_empty() => {}
+                Some(cell) if !value.is_empty() => cell.clone_from(value),
+                Some(_) => {}
+                None => identity.push((label, value.clone())),
+            }
+        }
+    }
+    identity.extend([
+        ("Namespace", source.namespace.clone()),
+        ("UID", source.uid.clone()),
+    ]);
+    identity.retain(|(_, value)| !value.is_empty());
     Some(Panel {
         kind: source.resource.kind.clone(),
         name: source.name.clone(),
-        identity: [("Namespace", &source.namespace), ("UID", &source.uid)]
-            .into_iter()
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(label, value)| (label, value.clone()))
-            .collect(),
-        row: session.row_of(source).cloned(),
+        identity,
+        row,
         trail: trail.join(" \u{203a} "),
         body: body(detail),
     })
@@ -135,6 +182,7 @@ pub fn body(state: &DetailState) -> Vec<Item> {
     let mut items = before_events(state);
     if let DetailState::Ready { snapshot, .. } = state {
         items.extend(events(&snapshot.events));
+        items.extend(metadata(&snapshot.source));
     }
     items
 }
@@ -212,6 +260,12 @@ fn pod_state(state: Option<&PodState>) -> Vec<Item> {
     let conditions = state.conditions.iter().cloned();
     items.extend(conditions.map(|c| item(StateItem::Condition(c))));
     items.push(Item::Heading("Containers".into()));
+    if state.resources != Resources::default() {
+        let requests = amounts(&state.resources.requests);
+        let limits = amounts(&state.resources.limits);
+        let text = format!("Whole Pod: requests {requests}; limits {limits}");
+        items.push(Item::Note(Level::Neutral, text));
+    }
     let containers = state.containers.iter().cloned();
     items.extend(containers.map(|c| item(StateItem::Container(c))));
     items
@@ -227,6 +281,7 @@ pub fn state_level(item: &StateItem, phase: &str) -> Level {
                 Level::Neutral
             }
         }
+        StateItem::Annotation { .. } => Level::Neutral,
         StateItem::Condition(c) => match (c.kind.as_str(), c.status.as_str()) {
             _ if c.reason == "PodCompleted" => Level::Neutral,
             (
@@ -281,6 +336,7 @@ pub fn state_title(item: &StateItem) -> String {
         StateItem::Pod { reason, .. } if reason.is_empty() => "Pod status".into(),
         StateItem::Pod { reason, .. } => reason.clone(),
         StateItem::Condition(c) => format!("{}: {}", c.kind, c.status),
+        StateItem::Annotation { key, .. } => key.clone(),
         StateItem::Container(c) => {
             let state = match &c.now {
                 Now::NotStarted => "Not started".into(),
@@ -305,7 +361,9 @@ pub fn state_lines(item: &StateItem, now: i64) -> Vec<Line> {
     let since = |at: Option<i64>| at.map(|at| format!("since {} ago", age(Some(at), now)));
     let message = |text: &Quoted| Line::Message(text.0.clone());
     let lines = match item {
-        StateItem::Pod { message: text, .. } => vec![message(text)],
+        StateItem::Pod { message: text, .. } | StateItem::Annotation { value: text, .. } => {
+            vec![message(text)]
+        }
         StateItem::Condition(c) => {
             let facts = [Some(c.reason.clone()), since(c.since)];
             vec![facts_line(facts), message(&c.message)]
@@ -353,6 +411,35 @@ pub fn state_lines(item: &StateItem, now: i64) -> Vec<Line> {
     lines.into_iter().filter(is_said).collect()
 }
 
+/// What a container was given: its image, and what it may use.
+pub fn container_setup(container: &ContainerState) -> Vec<Line> {
+    let images = [
+        ("Image", &container.image),
+        ("Image ID", &container.image_id),
+    ];
+    let images = images.into_iter().filter(|(_, text)| !text.is_empty());
+    let resources = &container.resources;
+    images
+        .map(|(label, text)| (label, text.clone()))
+        .chain([
+            ("Requests", amounts(&resources.requests)),
+            ("Limits", amounts(&resources.limits)),
+        ])
+        .map(|(label, text)| Line::Facts(format!("{label}: {text}")))
+        .collect()
+}
+
+fn amounts(amounts: &BTreeMap<String, String>) -> String {
+    if amounts.is_empty() {
+        return "none".into();
+    }
+    let each: Vec<_> = amounts
+        .iter()
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    each.join(", ")
+}
+
 fn facts_line<const N: usize>(facts: [Option<String>; N]) -> Line {
     let known = facts.into_iter().flatten().filter(|fact| !fact.is_empty());
     Line::Facts(known.collect::<Vec<_>>().join(", "))
@@ -394,6 +481,29 @@ fn events(events: &Events) -> Vec<Item> {
         older => format!("{older} older events are not shown"),
     };
     items.push(Item::Note(Level::Neutral, older));
+    items
+}
+
+/// Labels and annotations of a Pod. Last in the panel: they explain least.
+fn metadata(source: &Facts) -> Vec<Item> {
+    let Some(pod) = &source.pod else {
+        return vec![];
+    };
+    let mut items = vec![];
+    if !source.labels.is_empty() {
+        items.push(Item::Heading("Labels".into()));
+        let labels = source.labels.iter();
+        items.extend(labels.map(|(k, v)| Item::Note(Level::Neutral, format!("{k}={v}"))));
+    }
+    if !pod.annotations.is_empty() {
+        items.push(Item::Heading("Annotations".into()));
+        items.extend(pod.annotations.iter().cloned().map(|(key, value)| {
+            Item::State(
+                Level::Neutral,
+                Box::new(StateItem::Annotation { key, value }),
+            )
+        }));
+    }
     items
 }
 

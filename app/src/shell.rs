@@ -577,11 +577,9 @@ fn entry(
     lines: Vec<view::Line>,
     cx: &App,
 ) -> AnyElement {
-    let selector = format!("{kind}-{name}");
-    let message = format!("{kind}-message-{name}");
     let muted = cx.theme().muted_foreground;
     h_flex()
-        .debug_selector(move || selector)
+        .debug_selector(|| format!("{kind}-{name}"))
         .items_start()
         .gap(px(6.))
         .px(px(14.))
@@ -591,15 +589,21 @@ fn entry(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(title)
-                .children(lines.into_iter().map(|line| {
-                    let message = message.clone();
+                .child(
+                    div()
+                        .debug_selector(|| format!("{kind}-title-{name}"))
+                        .child(title),
+                )
+                .children(lines.into_iter().enumerate().map(|(ix, line)| {
                     let line_of = div().text_size(px(12.));
                     match line {
-                        view::Line::Facts(text) => line_of.text_color(muted).child(text),
-                        view::Line::Message(text) => {
-                            line_of.debug_selector(move || message).child(text)
-                        }
+                        view::Line::Facts(text) => line_of
+                            .debug_selector(|| format!("{kind}-line-{ix}-{name}"))
+                            .text_color(muted)
+                            .child(text),
+                        view::Line::Message(text) => line_of
+                            .debug_selector(|| format!("{kind}-message-{name}"))
+                            .child(text),
                     }
                 })),
         )
@@ -3562,8 +3566,12 @@ impl Shell {
                     StateItem::Pod { .. } => ("pod", "reason"),
                     StateItem::Condition(condition) => ("condition", condition.kind.as_str()),
                     StateItem::Container(container) => ("container", container.name.as_str()),
+                    StateItem::Annotation { key, .. } => ("annotation", key.as_str()),
                 };
-                let lines = view::state_lines(item, now());
+                let mut lines = view::state_lines(item, now());
+                if let StateItem::Container(container) = &**item {
+                    lines.extend(view::container_setup(container));
+                }
                 entry(kind, name, *level, view::state_title(item), lines, cx)
             }
             Item::Link {

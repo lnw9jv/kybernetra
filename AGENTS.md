@@ -142,9 +142,13 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   so and hide nothing else. An Event's message may quote a container: keep it out of
   logs, errors and Debug output. The conditions and container states of a Pod
   (`kybernetra::pod`) come from the same GET as its volumes and stand above the links.
-  Their messages are `Quoted`, for the same reason. A state or an exit code that the
-  server did not give is unknown, never 0; only a Pod without a node
-  has containers that are "not started". Keys:
+  Their messages are `Quoted`, for the same reason. So are the values of a Pod's
+  annotations, which may hold a secret: they belong to the details only, and that of
+  last-applied-configuration is never kept. Images, resources, QoS class, Node and IP are
+  from that GET too. The row's Node and IP go first only while its list is live and not
+  being read again. Never cut a name of a resource or Node: two could become one. A
+  state or an exit code that the server did not give is unknown, never 0; only a Pod
+  without a node has containers that are "not started". Keys:
   - Table: Up/Down highlight; Enter or a click opens a Deployment,
     ReplicaSet, Pod, Service or ConfigMap.
   - Table: `/` searches: words are parts of a name or namespace, `key=value` is an
