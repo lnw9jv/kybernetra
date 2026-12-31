@@ -214,6 +214,15 @@ uses a reset, so it will not show this.
 A stream that ends without a word after it has answered still leaves the table
 "Live": only one that never answered, or was down, is said to have stopped.
 
+## Last data is not last connected
+
+A banner over old rows says when their data arrived: a list, or a change to it. A quiet
+watch brings nothing, so after a quiet hour the time is an hour old, though the
+connection was fine until a moment ago. The server's bookmarks could tell more, but
+`watcher` does not pass them on. A change is stamped with the snapshot that shows it, up
+to 100 ms after it came. Without a timer, the date of a time that became yesterday's
+appears with the next repaint after midnight.
+
 ## Known limit: a refresh of Nodes counts the Pods anew
 
 `r` on Nodes opens a new watch, and `with_pod_counts` starts without counts. Until

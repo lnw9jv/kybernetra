@@ -34,7 +34,8 @@ pub use nodes::{COUNT_EVERY, with_pod_counts};
 pub use status::RowSource;
 pub use topology::{READ_DEADLINE, read_within};
 pub use watch::{
-    RESTART_DELAY, Rows, SHOW_EVERY, classify_watch, forward_latest, restarting, update_for,
+    RESTART_DELAY, Rows, SHOW_EVERY, classify_watch, forward_latest, restarting, stamped,
+    update_for,
 };
 
 pub const UNAUTHORIZED_TEXT: &str =

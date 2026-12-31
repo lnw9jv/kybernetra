@@ -7,15 +7,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
 use futures::channel::mpsc;
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt};
 use k8s_openapi::api::core::v1::Node;
 use kybernetra::catalog::Resource;
 use kybernetra::columns::{Column, Extra};
 use kybernetra::health::Level;
 use kybernetra::session::{Failure, Row, WatchUpdate};
-use kybernetra_cluster::Backend;
 use kybernetra_cluster::kube::{COUNT_EVERY, KubeBackend, RowSource, with_pod_counts};
+use kybernetra_cluster::{Backend, Timed};
 use serde_json::{Value, json};
 use support::{client_and_handle, json_response, ok, serve, status};
 use tokio::runtime::Handle;
@@ -128,7 +129,7 @@ fn table(on: &[&str], next: &str) -> Value {
 }
 
 /// What the first node's cell for Pods says; empty when they are not counted.
-async fn counted(stream: &mut (impl futures::Stream<Item = WatchUpdate> + Unpin)) -> String {
+async fn counted(stream: &mut (impl Stream<Item = WatchUpdate> + Unpin)) -> String {
     let update = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
     match update.expect("an update") {
         Some(WatchUpdate::Snapshot(rows)) => rows[0].extra.cells[1].clone(),
@@ -228,11 +229,45 @@ fn scripted(answers: Vec<Result<u32, Failure>>) -> (Arc<AtomicUsize>, impl Fn() 
     (calls, ask)
 }
 
+/// Without the times.
+fn nodes_counted(
+    rows: impl Stream<Item = WatchUpdate> + Unpin + Send + 'static,
+    ask: impl Fn() -> Answer + Send + 'static,
+) -> BoxStream<'static, WatchUpdate> {
+    with_pod_counts(rows.map(Timed::from), ask)
+        .map(|told| told.update)
+        .boxed()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_count_is_not_new_data() {
+    let (tx, rows) = mpsc::unbounded();
+    let (_, ask) = scripted(vec![Ok(3), Ok(4)]);
+    let mut stream = with_pod_counts(rows, ask).boxed();
+    let nodes = |at| {
+        let update = snapshot("n1");
+        tx.unbounded_send(Timed { update, at }).unwrap();
+    };
+    let mut told = async || {
+        let told = stream.next().await.unwrap();
+        let WatchUpdate::Snapshot(rows) = told.update else {
+            panic!("{:?}", told.update)
+        };
+        (rows[0].extra.cells[1].clone(), told.at)
+    };
+    nodes(Some(100));
+    assert_eq!(told().await, ("".into(), Some(100)));
+    assert_eq!(told().await, ("3/110".into(), None));
+    assert_eq!(told().await, ("4/110".into(), None));
+    nodes(Some(200));
+    assert_eq!(told().await, ("4/110".into(), Some(200)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn pods_are_counted_again_and_a_lost_count_keeps_the_last() {
     let (tx, rows) = mpsc::unbounded();
     let (_, ask) = scripted(vec![Ok(3), Err(lost()), Ok(4)]);
-    let mut stream = Box::pin(with_pod_counts(rows, ask));
+    let mut stream = nodes_counted(rows, ask);
     tx.unbounded_send(snapshot("n1")).unwrap();
     assert_eq!(counted(&mut stream).await, "");
     assert_eq!(counted(&mut stream).await, "3/110");
@@ -253,7 +288,7 @@ async fn pods_are_counted_again_and_a_lost_count_keeps_the_last() {
 async fn a_count_lost_twice_is_not_known() {
     let (tx, rows) = mpsc::unbounded();
     let (_, ask) = scripted(vec![Ok(3), Err(lost()), Err(lost()), Err(lost()), Ok(4)]);
-    let mut stream = Box::pin(with_pod_counts(rows, ask));
+    let mut stream = nodes_counted(rows, ask);
     tx.unbounded_send(snapshot("n1")).unwrap();
     for expected in ["", "3/110", "", "4/110"] {
         let update = stream.next().await;
@@ -269,7 +304,7 @@ async fn a_count_lost_twice_is_not_known() {
 async fn a_count_never_hides_that_the_nodes_are_stale() {
     let (tx, rows) = mpsc::unbounded();
     let (calls, ask) = scripted(vec![Ok(3), Ok(4)]);
-    let mut stream = Box::pin(with_pod_counts(rows, ask));
+    let mut stream = nodes_counted(rows, ask);
     tx.unbounded_send(snapshot("n1")).unwrap();
     counted(&mut stream).await;
     counted(&mut stream).await;
@@ -295,7 +330,7 @@ async fn a_refused_count_is_not_asked_for_again() {
     ] {
         let (tx, rows) = mpsc::unbounded();
         let (calls, ask) = scripted(vec![Err(refusal)]);
-        let mut stream = Box::pin(with_pod_counts(rows, ask));
+        let mut stream = nodes_counted(rows, ask);
         for _ in 0..2 {
             tx.unbounded_send(snapshot("n1")).unwrap();
             assert_eq!(counted(&mut stream).await, "");

@@ -7,6 +7,8 @@ use std::time::Duration;
 use ::kube::runtime::watcher::{Error, Event};
 use futures::{Stream, StreamExt};
 use kybernetra::session::{Failure, Row, WatchUpdate};
+
+use crate::Timed;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -398,22 +400,37 @@ fn is_terminal(update: &WatchUpdate) -> bool {
     )
 }
 
+/// Notes when each list, or a change to it, came. Nothing may wait before this.
+pub fn stamped(
+    updates: impl Stream<Item = WatchUpdate> + Send,
+    now: impl Fn() -> i64 + Send,
+) -> impl Stream<Item = Timed> + Send {
+    updates.map(move |update| {
+        let at = matches!(update, WatchUpdate::Snapshot(_)).then(&now);
+        Timed { update, at }
+    })
+}
+
 /// Passes updates to `tx`, keeping at most one waiting. While the receiver is
 /// busy a newer snapshot replaces the waiting snapshot or disconnect, so a slow
 /// UI sees the latest state and the watch never builds a backlog. A failure
-/// never replaces a waiting snapshot: that snapshot is delivered first.
+/// never replaces a waiting snapshot: that snapshot is delivered first. One without
+/// new data takes over the time of the one it replaces.
 ///
 /// A terminal failure (forbidden, unauthorized, config, unavailable) is never replaced: it
 /// is delivered, reading stops, and the function returns. It also returns
 /// when the receiver is dropped.
 pub async fn forward_latest(
-    mut updates: impl Stream<Item = WatchUpdate> + Unpin,
-    tx: mpsc::Sender<WatchUpdate>,
+    mut updates: impl Stream<Item = Timed> + Unpin,
+    tx: mpsc::Sender<Timed>,
 ) {
-    let mut pending: Option<WatchUpdate> = None;
+    let mut pending: Option<Timed> = None;
     let mut input_done = false;
     loop {
-        if pending.as_ref().is_some_and(is_terminal) {
+        if pending
+            .as_ref()
+            .is_some_and(|waits| is_terminal(&waits.update))
+        {
             let _ = tx.send(pending.take().expect("checked above")).await;
             return;
         }
@@ -428,16 +445,18 @@ pub async fn forward_latest(
                 Err(_) => return,
             },
             next = updates.next(), if !input_done => match next {
-                Some(update) => {
+                Some(mut next) => {
                     // A failure must not overwrite rows the UI has not read: it would
                     // keep older "last known" rows. Only snapshots replace snapshots.
-                    if matches!(pending, Some(WatchUpdate::Snapshot(_)))
-                        && !matches!(update, WatchUpdate::Snapshot(_))
+                    let is_rows = |timed: &Timed| matches!(timed.update, WatchUpdate::Snapshot(_));
+                    if pending.as_ref().is_some_and(is_rows)
+                        && !is_rows(&next)
                         && tx.send(pending.take().expect("matched above")).await.is_err()
                     {
                         return;
                     }
-                    pending = Some(update);
+                    next.at = next.at.or(pending.and_then(|waited| waited.at));
+                    pending = Some(next);
                 }
                 None => input_done = true,
             },

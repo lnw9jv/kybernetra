@@ -74,6 +74,20 @@ fn watch_starts_with_current_rows_and_follows_updates() {
 }
 
 #[test]
+fn a_mock_list_arrives_when_its_clock_says() {
+    let (cluster, backend) = connected();
+    cluster.set_clock(100);
+    let mut stream = backend.watch_timed(&kind("apps", "deployments"), Some("ns"));
+    let mut at = || block_on(stream.next()).unwrap().at;
+    assert_eq!(at(), Some(100));
+    cluster.set_clock(200);
+    cluster.set_rows("apps", "deployments", vec![]);
+    assert_eq!(at(), Some(200));
+    cluster.disconnect("apps", "deployments", "reset");
+    assert_eq!(at(), None);
+}
+
+#[test]
 fn set_rows_only_reaches_watches_of_that_kind() {
     let (cluster, backend) = connected();
     let mut other = backend.watch(&kind("", "pods"), Some("ns"));

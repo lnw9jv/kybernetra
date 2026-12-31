@@ -39,7 +39,7 @@ use tokio::time::Instant;
 use super::nodes::{count_pods, with_pod_counts};
 use super::status::RowSource;
 use super::table::watch_table;
-use super::watch::{RESTART_DELAY, forward_latest, restarting};
+use super::watch::{RESTART_DELAY, forward_latest, restarting, stamped};
 use super::{CONFIG_TEXT, classify, discover, is_auth_failure};
 use super::{KUBECONFIG_TEXT, contexts, load};
 
@@ -50,7 +50,7 @@ const EXPIRED_TEXT: &str =
 
 const INTERACTIVE_TEXT: &str =
     "this context's credential plugin needs an interactive sign-in, which is not supported";
-use crate::{Backend, Connector, ContextEntry, Discovery, Source};
+use crate::{Backend, Connector, ContextEntry, Discovery, Source, Timed};
 
 /// Credential-plugin marker files that are live right now.
 type Markers = Arc<Mutex<Vec<PathBuf>>>;
@@ -228,7 +228,7 @@ impl KubeBackend {
         Client::new(paced, namespace)
     }
 
-    fn watch_rows<K>(&self, api: Api<K>, action: String) -> BoxStream<'static, WatchUpdate>
+    fn watch_rows<K>(&self, api: Api<K>, action: String) -> BoxStream<'static, Timed>
     where
         K: RowSource
             + ::kube::Resource<DynamicType = ()>
@@ -239,30 +239,35 @@ impl KubeBackend {
             + Sync
             + 'static,
     {
-        self.forward(rows_of(api, action))
+        self.forward(timed(rows_of(api, action)))
     }
 
     /// Whatever is watched, only its rows leave the runtime.
     fn forward(
         &self,
-        updates: impl Stream<Item = WatchUpdate> + Send + 'static,
-    ) -> BoxStream<'static, WatchUpdate> {
+        updates: impl Stream<Item = Timed> + Send + 'static,
+    ) -> BoxStream<'static, Timed> {
         let (tx, mut rx) = mpsc::channel(1);
         let expires = *self.client.valid_until();
         let active = Active::new(&self.active);
         self.runtime.spawn(async move {
             let _active = active;
-            let updates = updates.map(move |update| match update {
+            let updates = updates.map(move |timed| match timed.update {
                 WatchUpdate::Failed(failure) => {
-                    WatchUpdate::Failed(unless_expired(failure, expires))
+                    WatchUpdate::Failed(unless_expired(failure, expires)).into()
                 }
-                other => other,
+                _ => timed,
             });
             forward_latest(Box::pin(updates), tx).await;
         });
         // Dropping this stream drops `rx`, which ends the task above.
         stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed()
     }
+}
+
+/// `updates` as they come from the watch, by this machine's clock.
+fn timed(updates: impl Stream<Item = WatchUpdate> + Send) -> impl Stream<Item = Timed> + Send {
+    stamped(updates, || Timestamp::now().as_second())
 }
 
 impl Backend for KubeBackend {
@@ -286,11 +291,11 @@ impl Backend for KubeBackend {
         async move { task.await? }.boxed()
     }
 
-    fn watch(
+    fn watch_timed(
         &self,
         resource: &Resource,
         namespace: Option<&str>,
-    ) -> BoxStream<'static, WatchUpdate> {
+    ) -> BoxStream<'static, Timed> {
         let action = match namespace {
             Some(ns) if resource.namespaced => format!("list {} in {ns}", resource.plural),
             None if resource.namespaced => format!("list {} in all namespaces", resource.plural),
@@ -303,11 +308,11 @@ impl Backend for KubeBackend {
             _ if !has_health(resource) => {
                 let api = metadata_api(client.clone(), resource, namespace);
                 let make = move || watch_table(client.clone(), api.clone());
-                self.forward(restarting(make, action, RESTART_DELAY))
+                self.forward(timed(restarting(make, action, RESTART_DELAY)))
             }
             "Deployment" => self.watch_rows(typed_api::<Deployment>(client, namespace), action),
             "Node" => {
-                let rows = rows_of(Api::<Node>::all(client), action);
+                let rows = timed(rows_of(Api::<Node>::all(client), action));
                 let client = self.client.clone();
                 self.forward(with_pod_counts(rows.boxed(), move || {
                     count_pods(client.clone())

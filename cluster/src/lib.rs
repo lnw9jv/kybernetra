@@ -4,14 +4,14 @@
 
 use std::sync::Arc;
 
-use futures::channel::mpsc;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use futures::{StreamExt as _, channel::mpsc};
 use kybernetra::catalog::Resource;
 use kybernetra::exec::{ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
-use kybernetra::session::{Failure, Skipped, WatchUpdate};
+use kybernetra::session::{Failure, Received, Skipped, WatchUpdate};
 use kybernetra::topology::{
     Facts, Input, Issue, IssueKind, ObjectRef, PodFacts, Relation, Snapshot, TopologyError,
     mounted_config_maps,
@@ -148,6 +148,30 @@ pub struct Discovery {
     pub skipped: Skipped,
 }
 
+/// What a watch says, and when it came.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timed {
+    pub update: WatchUpdate,
+    /// When new data of the list arrived, in Unix seconds. `None` when the update
+    /// brings none, as a failure does, or a snapshot with only its Pods counted anew.
+    pub at: Option<i64>,
+}
+
+/// Without a time.
+impl From<WatchUpdate> for Timed {
+    fn from(update: WatchUpdate) -> Self {
+        Self { update, at: None }
+    }
+}
+
+/// What [`watch_together`] says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Told {
+    pub update: WatchUpdate,
+    /// Only of the namespaces with new data in `update`.
+    pub received: Received,
+}
+
 pub trait Backend: Send + Sync + 'static {
     /// The context's namespace as read on this connect. `None` keeps the one
     /// the entry was listed with.
@@ -159,11 +183,23 @@ pub trait Backend: Send + Sync + 'static {
     fn discover(&self) -> BoxFuture<'static, Result<Discovery, Failure>>;
 
     /// The first item is the current rows. Dropping the stream closes the watch.
+    /// The time of an update is taken before it can wait for whoever reads this.
+    fn watch_timed(
+        &self,
+        resource: &Resource,
+        namespace: Option<&str>,
+    ) -> BoxStream<'static, Timed>;
+
+    /// [`watch_timed`](Self::watch_timed), without the times.
     fn watch(
         &self,
         resource: &Resource,
         namespace: Option<&str>,
-    ) -> BoxStream<'static, WatchUpdate>;
+    ) -> BoxStream<'static, WatchUpdate> {
+        self.watch_timed(resource, namespace)
+            .map(|timed| timed.update)
+            .boxed()
+    }
 
     /// One level of links around `source`. `catalog` is the session's current
     /// discovery result: the only source of target kinds. A target kind it

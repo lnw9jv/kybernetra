@@ -3,9 +3,21 @@
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use jiff::tz::{TimeZone, offset};
+use jiff::{Timestamp, Zoned};
 use kybernetra_app::shell::Shell;
 use kybernetra_cluster::mock;
 use kybernetra_cluster::{Connector, ContextEntry};
+
+/// When the lists of the mock clusters arrive: 2026-12-31 14:05 at +07:00, 25 minutes
+/// before [`now`]. No text may depend on the clock of the machine.
+pub const RECEIVED: i64 = 1_798_700_700;
+
+/// 2026-12-31 14:30 at +07:00.
+pub fn now() -> Zoned {
+    let at = Timestamp::from_second(RECEIVED + 25 * 60).expect("a time");
+    at.to_zoned(TimeZone::fixed(offset(7)))
+}
 
 /// Opens the shell the way `main.rs` does, without choosing a context.
 pub async fn open_with(
@@ -61,6 +73,7 @@ pub async fn open_staging(
 ) {
     let (contexts, connector) = mock::demo();
     let cluster = connector.cluster(&contexts[0]).expect("staging cluster");
+    cluster.set_clock(RECEIVED);
     let (shell, mut cx) = open_with(cx, contexts, Arc::new(connector)).await;
     shell.update_in(&mut cx, |shell, window, cx| {
         shell.choose_context(0, window, cx)

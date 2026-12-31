@@ -6,15 +6,15 @@ use std::task::{Context, Poll};
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
 use kybernetra::catalog::Resource;
-use kybernetra::session::{Failure, LIST_ENDED, Row, Trouble, WatchUpdate, Why};
+use kybernetra::session::{Failure, LIST_ENDED, Received, Row, Trouble, WatchUpdate, Why};
 
-use crate::Backend;
+use crate::{Backend, Timed, Told};
 
 /// One of the namespaces.
 struct Part {
     namespace: String,
     /// `None` once it ended.
-    updates: Option<BoxStream<'static, WatchUpdate>>,
+    updates: Option<BoxStream<'static, Timed>>,
     rows: Vec<Row>,
     why: Option<Why>,
     /// It has told its rows, or why there are none.
@@ -26,6 +26,8 @@ struct Part {
     known: bool,
     /// It was refused what was known of it, and that is not told yet.
     lost: bool,
+    /// When `rows` arrived, until that is told with them.
+    fresh: Option<i64>,
 }
 
 impl Part {
@@ -42,13 +44,15 @@ impl Part {
         self.rows = Vec::new();
         self.lost |= self.known;
         self.known = false;
+        self.fresh = None;
     }
 
-    fn apply(&mut self, update: WatchUpdate) {
+    fn apply(&mut self, Timed { update, at }: Timed) {
         self.answered = true;
         self.why = match update {
             WatchUpdate::Snapshot(rows) | WatchUpdate::Partial { rows, .. } => {
                 self.rows = rows;
+                self.fresh = at.or(self.fresh);
                 self.read = true;
                 self.known = true;
                 self.lost = false;
@@ -106,27 +110,31 @@ impl Part {
 /// read, by namespace: they stand for a namespace that only disconnects or ends,
 /// and a refusal of them is told at once. What changed since the last poll comes as one update:
 /// a caller that waits between two keeps many namespaces from copying every row
-/// for each of them.
+/// for each of them. A time is told with the rows it belongs to.
 pub fn watch_together(
     backend: &dyn Backend,
     resource: &Resource,
     namespaces: &[Option<&str>],
     known: BTreeMap<String, Vec<Row>>,
-) -> BoxStream<'static, WatchUpdate> {
+) -> BoxStream<'static, Told> {
     if let [namespace] = namespaces {
-        return backend.watch(resource, *namespace);
+        let told = |Timed { update, at }| Told {
+            update,
+            received: at.map(|at| (String::new(), at)).into_iter().collect(),
+        };
+        return backend.watch_timed(resource, *namespace).map(told).boxed();
     }
     let watch = |namespace: &Option<&str>| {
-        let updates = backend.watch(resource, *namespace);
+        let updates = backend.watch_timed(resource, *namespace);
         (namespace.unwrap_or_default().to_owned(), updates)
     };
     merge(namespaces.iter().map(watch).collect(), known)
 }
 
 fn merge(
-    watches: Vec<(String, BoxStream<'static, WatchUpdate>)>,
+    watches: Vec<(String, BoxStream<'static, Timed>)>,
     mut known: BTreeMap<String, Vec<Row>>,
-) -> BoxStream<'static, WatchUpdate> {
+) -> BoxStream<'static, Told> {
     let part = |(namespace, updates)| {
         let rows = known.remove(&namespace);
         Part {
@@ -138,6 +146,7 @@ fn merge(
             answered: false,
             read: false,
             lost: false,
+            fresh: None,
         }
     };
     let mut parts: Vec<Part> = watches.into_iter().map(part).collect();
@@ -149,7 +158,10 @@ fn merge(
         if parts.iter().all(|part| part.answered) {
             if changed {
                 changed = false;
-                return Poll::Ready(Some(together(&parts)));
+                let update = together(&parts);
+                let fresh = |part: &mut Part| Some((part.namespace.clone(), part.fresh.take()?));
+                let received = parts.iter_mut().filter_map(fresh).collect();
+                return Poll::Ready(Some(Told { update, received }));
             }
         } else {
             // Rows that may not be read go before the last answer comes.
@@ -158,7 +170,10 @@ fn merge(
                 .filter_map(|part| std::mem::take(&mut part.lost).then(|| part.trouble())?)
                 .collect();
             if !lost.is_empty() {
-                return Poll::Ready(Some(WatchUpdate::Refused(lost)));
+                return Poll::Ready(Some(Told {
+                    update: WatchUpdate::Refused(lost),
+                    received: Received::new(),
+                }));
             }
         }
         if parts.iter().all(|part| part.updates.is_none()) {
@@ -217,25 +232,22 @@ mod tests {
     use kybernetra::session::LIST_ENDED;
 
     use super::*;
+    use crate::mock::MockCluster;
 
-    type Watch = UnboundedSender<WatchUpdate>;
+    type Watch = UnboundedSender<Timed>;
+    type Merged = BoxStream<'static, Told>;
 
-    fn two() -> (Watch, Watch, BoxStream<'static, WatchUpdate>) {
+    fn two() -> (Watch, Watch, Merged) {
         two_knowing(BTreeMap::new())
     }
 
-    fn two_knowing(
-        known: BTreeMap<String, Vec<Row>>,
-    ) -> (Watch, Watch, BoxStream<'static, WatchUpdate>) {
+    fn two_knowing(known: BTreeMap<String, Vec<Row>>) -> (Watch, Watch, Merged) {
         let (mut watches, merged) = many(&["a", "b"], known);
         let b = watches.pop().unwrap();
         (watches.pop().unwrap(), b, merged)
     }
 
-    fn many(
-        namespaces: &[&str],
-        known: BTreeMap<String, Vec<Row>>,
-    ) -> (Vec<Watch>, BoxStream<'static, WatchUpdate>) {
+    fn many(namespaces: &[&str], known: BTreeMap<String, Vec<Row>>) -> (Vec<Watch>, Merged) {
         let (watches, parts): (Vec<_>, Vec<_>) = namespaces
             .iter()
             .map(|namespace| {
@@ -281,12 +293,28 @@ mod tests {
     }
 
     fn send(watch: &Watch, update: WatchUpdate) {
-        watch.unbounded_send(update).unwrap();
+        watch.unbounded_send(update.into()).unwrap();
     }
 
-    /// What is told now: `None` for nothing yet.
-    fn told(merged: &mut BoxStream<'static, WatchUpdate>) -> Option<WatchUpdate> {
-        merged.next().now_or_never().map(|told| told.expect("open"))
+    fn send_at(watch: &Watch, at: i64, update: WatchUpdate) {
+        let at = Some(at);
+        watch.unbounded_send(Timed { update, at }).unwrap();
+    }
+
+    /// What is told now, without its times: `None` for nothing yet.
+    fn told(merged: &mut Merged) -> Option<WatchUpdate> {
+        merged
+            .next()
+            .now_or_never()
+            .map(|told| told.expect("open").update)
+    }
+
+    /// What is told now, with its times as `a=1 b=2`.
+    fn told_at(merged: &mut Merged) -> (WatchUpdate, String) {
+        let told = merged.next().now_or_never().expect("told").expect("open");
+        let times = told.received.iter();
+        let times: Vec<_> = times.map(|(ns, at)| format!("{ns}={at}")).collect();
+        (told.update, times.join(" "))
     }
 
     fn partial(names: &[&str], troubles: &[(&str, Why)]) -> Option<WatchUpdate> {
@@ -551,6 +579,106 @@ mod tests {
         drop(b);
         let expected = with_troubles(&["a2", "b1"], vec![trouble("b", Why::Ended, true)]);
         assert_eq!(told(&mut merged), expected);
+    }
+
+    #[test]
+    fn each_namespace_has_the_time_of_its_own_list() {
+        let (a, b, mut merged) = two();
+        send_at(&a, 100, rows(&["a1"]));
+        send_at(&b, 200, rows(&["b1"]));
+        let both = (rows(&["a1", "b1"]), "a=100 b=200".into());
+        assert_eq!(told_at(&mut merged), both);
+        send_at(&b, 300, rows(&["b2"]));
+        let one = (rows(&["a1", "b2"]), "b=300".into());
+        assert_eq!(told_at(&mut merged), one);
+        send(&b, rows(&["b3"]));
+        let none = (rows(&["a1", "b3"]), "".into());
+        assert_eq!(told_at(&mut merged), none, "no new data, no time");
+        // The rows of both came since the last poll, and only the first were new.
+        send_at(&b, 400, rows(&["b4"]));
+        send(&b, rows(&["b5"]));
+        let kept = (rows(&["a1", "b5"]), "b=400".into());
+        assert_eq!(told_at(&mut merged), kept);
+    }
+
+    #[test]
+    fn an_empty_list_has_a_time_and_an_error_has_none() {
+        type Trouble = fn(Watch);
+        let troubles: [Trouble; 3] = [
+            |b| send(&b, failed_down()),
+            |b| send(&b, WatchUpdate::WatchDenied("no".into())),
+            |b| {
+                send(&b, failed_down());
+                drop(b);
+            },
+        ];
+        for trouble in troubles {
+            let (a, b, mut merged) = two();
+            send_at(&a, 50, rows(&["a1"]));
+            send_at(&b, 100, rows(&[]));
+            let empty = (rows(&["a1"]), "a=50 b=100".into());
+            assert_eq!(told_at(&mut merged), empty);
+            trouble(b);
+            let (update, times) = told_at(&mut merged);
+            assert!(matches!(update, WatchUpdate::Partial { .. }), "{update:?}");
+            assert_eq!(times, "");
+        }
+    }
+
+    #[test]
+    fn a_list_that_drops_in_the_same_poll_keeps_its_time() {
+        for (after, why, known, times) in [
+            (failed_down(), down(), true, "a=50 b=100"),
+            (
+                WatchUpdate::Failed(forbidden()),
+                refused_why(),
+                false,
+                "a=50",
+            ),
+        ] {
+            let (a, b, mut merged) = two();
+            send_at(&a, 50, rows(&["a1"]));
+            send_at(&b, 100, rows(&[]));
+            send(&b, after);
+            let expected = with_troubles(&["a1"], vec![trouble("b", why, known)]);
+            assert_eq!(told_at(&mut merged), (expected.unwrap(), times.into()));
+        }
+    }
+
+    #[test]
+    fn times_wait_for_the_rows_they_belong_to() {
+        let (watches, mut merged) = many(&["a", "b", "c"], known(&["a", "b", "c"]));
+        send_at(&watches[0], 100, rows(&["a2"]));
+        refusal(&watches[1]);
+        let (update, times) = told_at(&mut merged);
+        assert!(matches!(update, WatchUpdate::Refused(_)), "{update:?}");
+        assert_eq!(times, "");
+        send_at(&watches[2], 200, rows(&["c2"]));
+        let expected = with_troubles(&["a2", "c2"], vec![trouble("b", refused_why(), false)]);
+        let expected = (expected.unwrap(), "a=100 c=200".into());
+        assert_eq!(told_at(&mut merged), expected);
+    }
+
+    #[test]
+    fn one_watch_is_timed_too() {
+        let mut kind = Resource {
+            group: "apps".into(),
+            version: "v1".into(),
+            kind: "Deployment".into(),
+            singular: "deployment".into(),
+            plural: "deployments".into(),
+            short_names: vec![],
+            namespaced: true,
+        };
+        for (namespace, namespaced) in [(Some("ns"), true), (None, true), (None, false)] {
+            kind.namespaced = namespaced;
+            let cluster = MockCluster::new(vec![kind.clone()]);
+            cluster.set_clock(100);
+            let mut merged = watch_together(&cluster, &kind, &[namespace], BTreeMap::new());
+            assert_eq!(told_at(&mut merged), (rows(&[]), "=100".into()));
+            cluster.disconnect("apps", "deployments", "reset");
+            assert_eq!(told_at(&mut merged), (failed_down(), "".into()));
+        }
     }
 
     #[test]
