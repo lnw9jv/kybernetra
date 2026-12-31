@@ -546,6 +546,8 @@ mod detail {
     };
     use kybernetra::topology::{Facts, Input, ObjectRef, Owner, Relation, Snapshot, TopologyError};
 
+    use kybernetra::events::ObjectEvent;
+
     use super::common::{self, ApplyCatalog as _};
 
     fn deployments() -> Resource {
@@ -591,6 +593,28 @@ mod detail {
             service_selector: None,
         }
     }
+    /// `snapshot` with one Event of that reason.
+    fn reporting(mut snapshot: Snapshot, reason: &str) -> Snapshot {
+        snapshot.events.add(vec![ObjectEvent {
+            name: "e.1".into(),
+            kind: "Normal".into(),
+            reason: reason.into(),
+            message: String::new(),
+            source: String::new(),
+            container: None,
+            first: None,
+            last: Some(1),
+            count: 1,
+        }]);
+        snapshot
+    }
+    fn reasons(session: &Session) -> Vec<&str> {
+        let Some(DetailState::Ready { snapshot, .. }) = session.detail() else {
+            return vec![];
+        };
+        let events = snapshot.events.newest.iter();
+        events.map(|e| e.reason.as_str()).collect()
+    }
     /// checkout and the ReplicaSets it owns.
     fn snapshot_of(source: ObjectRef, children: &[&str]) -> Snapshot {
         let owner = Owner {
@@ -612,6 +636,7 @@ mod detail {
                 candidates,
                 issues: vec![],
             }],
+            events: Default::default(),
         }
     }
 
@@ -844,20 +869,39 @@ mod detail {
             !o.session
                 .apply_topology(opened.detail, Err(TopologyError::Missing))
         );
-        assert!(
-            !o.session
-                .apply_topology(opened.detail, Ok(snapshot_of(rs("checkout-7d9f"), &[])))
-        );
+        assert!(!o.session.apply_topology(
+            opened.detail,
+            Ok(reporting(
+                snapshot_of(rs("checkout-7d9f"), &[]),
+                "OfReplicaSet"
+            ))
+        ));
         assert!(matches!(o.session.detail(), Some(DetailState::Loading(s)) if *s == checkout()));
         assert_eq!(o.session.pending_detail(), Some(prev.detail));
 
-        assert!(
-            o.session
-                .apply_topology(prev.detail, Ok(snapshot_of(checkout(), &[])))
-        );
+        assert!(o.session.apply_topology(
+            prev.detail,
+            Ok(reporting(snapshot_of(checkout(), &[]), "OfCheckout"))
+        ));
+        assert_eq!(reasons(&o.session), ["OfCheckout"]);
         assert_eq!(o.session.back(o.origin), Some(Back::Closed(checkout())));
         assert!(o.session.detail().is_none());
         assert!(o.session.back(o.origin).is_none());
+    }
+
+    #[test]
+    fn late_events_of_another_object_are_refused() {
+        let mut o = open();
+        let ledger = obj(deployments(), "ledger");
+        let first = o.session.open_object(o.origin, checkout()).unwrap();
+        let second = o.session.open_object(o.origin, ledger.clone()).unwrap();
+        let late = reporting(snapshot_of(checkout(), &[]), "OfCheckout");
+        assert!(!o.session.apply_topology(first, Ok(late)));
+        assert!(matches!(o.session.detail(), Some(DetailState::Loading(s)) if *s == ledger));
+
+        let own = reporting(snapshot_of(ledger, &[]), "OfLedger");
+        assert!(o.session.apply_topology(second, Ok(own)));
+        assert_eq!(reasons(&o.session), ["OfLedger"]);
     }
 
     #[test]

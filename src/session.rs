@@ -59,7 +59,8 @@ pub struct DetailTicket(u64);
 pub enum DetailState {
     Loading(ObjectRef),
     Ready {
-        snapshot: Snapshot,
+        // Boxed: it is far larger than the other variants.
+        snapshot: Box<Snapshot>,
         branches: Vec<Branch>,
     },
     /// A fresh table snapshot or a read confirmed the object is gone.
@@ -854,7 +855,10 @@ impl Session {
                 } else {
                     let branches = resolve(&snapshot);
                     self.shown_detail = Some(ticket);
-                    DetailState::Ready { snapshot, branches }
+                    DetailState::Ready {
+                        snapshot: Box::new(snapshot),
+                        branches,
+                    }
                 }
             }
             Err(TopologyError::Missing) => DetailState::Gone(source),

@@ -157,6 +157,9 @@ are.
   the app closes.
 - Relationships are read for Deployments, ReplicaSets and Pods. They are a
   snapshot; press `r` to read them again.
+- Events are shown in the details of Deployments, ReplicaSets, Pods, Services and
+  ConfigMaps, and only the newest 50 of the object itself. They are part of the same
+  snapshot.
 - Credential plugins that need a terminal or a prompt are not supported. Cloud
   provider plugins and clusters with several nodes have not been tried yet.
 - Japanese input has not been tried in a terminal. Thai and English work.

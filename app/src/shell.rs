@@ -81,6 +81,8 @@ actions!(
         DetailsBack,
         DetailsRefresh,
         DetailsClose,
+        DetailsPageUp,
+        DetailsPageDown,
         OpenLogs,
         OpenTerminal,
         NextTab,
@@ -185,6 +187,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", DetailsBack, Some("Details")),
         KeyBinding::new("r", DetailsRefresh, Some("Details")),
         KeyBinding::new("cmd-w", DetailsClose, Some("Details")),
+        KeyBinding::new("pageup", DetailsPageUp, Some("Details")),
+        KeyBinding::new("pagedown", DetailsPageDown, Some("Details")),
         KeyBinding::new("cmd-w", DetailsClose, Some("ResourceTable")),
         KeyBinding::new("l", OpenLogs, Some("Details")),
         KeyBinding::new("t", OpenTerminal, Some("Details")),
@@ -867,6 +871,9 @@ impl Shell {
             }
             if self.highlighted_link().is_some() {
                 keys.push((ENTER, "Follow"));
+            }
+            if self.details_scroll.max_offset().y > px(0.) {
+                keys.push(("\u{21de}\u{21df}", "Scroll"));
             }
             if self.panel_pod().is_some() {
                 keys.extend([("l", "Logs"), ("t", "Terminal")]);
@@ -1769,7 +1776,7 @@ impl Shell {
         if let Some(item) = self
             .session
             .detail()
-            .and_then(|detail| link_index(&view::body(detail), &target))
+            .and_then(|detail| link_index(&view::relationships(detail), &target))
         {
             self.details_scroll.scroll_to_item(item);
         }
@@ -1905,6 +1912,24 @@ impl Shell {
         self.row_highlight = Some(object.uid.clone());
         self.scroll_row.set(true);
         cx.notify();
+    }
+
+    /// A page less a little, so that the line one was at stays in view.
+    fn details_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        let scroll = &self.details_scroll;
+        let page = (scroll.bounds().size.height - px(40.)).max(px(40.));
+        let mut offset = scroll.offset();
+        offset.y += if down { -page } else { page };
+        scroll.set_offset(offset); // drawing keeps it within the list
+        cx.notify();
+    }
+
+    fn details_page_up(&mut self, _: &DetailsPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.details_page(false, cx);
+    }
+
+    fn details_page_down(&mut self, _: &DetailsPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.details_page(true, cx);
     }
 
     fn details_close(&mut self, _: &DetailsClose, window: &mut Window, cx: &mut Context<Self>) {
@@ -3493,6 +3518,42 @@ impl Shell {
                 .child(div().flex_none().pt(px(5.)).child(symbol(*level, cx)))
                 .child(div().flex_1().min_w_0().child(text.clone()))
                 .into_any_element(),
+            Item::Event(event) => {
+                let (row, message) = (event.name.clone(), event.name.clone());
+                h_flex()
+                    .debug_selector(move || format!("event-{row}"))
+                    .items_start()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(5.))
+                            .child(symbol(view::event_level(event), cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(view::event_title(event))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted)
+                                    .child(view::event_facts(event, now())),
+                            )
+                            .when(!event.message.is_empty(), |text| {
+                                text.child(
+                                    div()
+                                        .debug_selector(move || format!("event-message-{message}"))
+                                        .text_size(px(12.))
+                                        .child(event.message.clone()),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
             Item::Link {
                 target,
                 label,
@@ -3544,6 +3605,8 @@ impl Shell {
             .on_action(cx.listener(Self::details_back))
             .on_action(cx.listener(Self::details_refresh))
             .on_action(cx.listener(Self::details_close))
+            .on_action(cx.listener(Self::details_page_up))
+            .on_action(cx.listener(Self::details_page_down))
             .on_action(cx.listener(Self::open_logs))
             .on_action(cx.listener(Self::open_terminal))
             .on_action(cx.listener(Self::details_yaml))
@@ -3687,8 +3750,8 @@ impl Shell {
                     .id("details-properties")
                     .debug_selector(|| "details-properties".into())
                     .flex_none()
-                    // Eight lines; the relationships need the rest.
-                    .max_h(px(184.))
+                    // Eight lines, fewer in a low window; the rest is for what follows.
+                    .max_h(px(184.).min(window.viewport_size().height * 0.2))
                     .overflow_y_scroll()
                     .px(px(14.))
                     .gap(px(2.))

@@ -14,6 +14,7 @@ use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
 use kybernetra::columns::{Column, Extra};
+use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::health::{Health, Level};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
@@ -66,6 +67,8 @@ struct State {
     hold: Option<oneshot::Receiver<()>>,
     topology_hold: Option<oneshot::Receiver<()>>,
     facts: HashMap<Kind, Vec<Facts>>,
+    /// By the UID of the object they are about.
+    events: HashMap<String, Vec<ObjectEvent>>,
     reads: Vec<Kind>,
     skipped: Skipped,
     /// A Pod without an entry has one container, `app`.
@@ -325,6 +328,12 @@ impl MockCluster {
     /// Replaces the objects topology reads for one kind.
     pub fn set_facts(&self, kind: Kind, facts: Vec<Facts>) {
         self.state().facts.insert(kind, facts);
+    }
+
+    /// Replaces the Events about the object with this UID. `forbid("", "events")`
+    /// refuses those of every object.
+    pub fn set_events(&self, uid: &str, events: Vec<ObjectEvent>) {
+        self.state().events.insert(uid.into(), events);
     }
 
     /// The next `topology` request waits until the gate is released or dropped.
@@ -671,9 +680,16 @@ impl MockCluster {
             }
             Kind::Service | Kind::ConfigMap => vec![],
         };
+        let mut events = Events::default();
+        if state.forbidden.contains(&key("", "events")) {
+            events.issue = Some(IssueKind::Forbidden);
+        } else {
+            events.add(state.events.get(&source.uid).cloned().unwrap_or_default());
+        }
         Ok(Snapshot {
             source: facts,
             inputs,
+            events,
         })
     }
 }
@@ -1105,6 +1121,68 @@ fn demo_logs(cluster: &MockCluster, workloads: &[Workload]) {
     }
 }
 
+/// Why a Pod does not run, and how a young workload came to be. The others have
+/// none: a cluster drops Events after an hour.
+fn demo_events(cluster: &MockCluster, catalog: &[Resource], workloads: &[Workload]) {
+    let now = Timestamp::now().as_second();
+    let event = |reason: &str, message: String, source: &str, at: i64| ObjectEvent {
+        name: format!("{reason}.{at:x}").to_lowercase(),
+        kind: "Normal".into(),
+        reason: reason.into(),
+        message,
+        source: source.into(),
+        container: None,
+        first: Some(at * 1_000_000),
+        last: Some(at * 1_000_000),
+        count: 1,
+    };
+    let set = |kind: Kind, namespace: &str, name: &str, events| {
+        let resource = kind.find(catalog).expect("demo kind");
+        cluster.set_events(&uid(resource, namespace, name), events);
+    };
+    for work in workloads {
+        let age = work.age.as_secs();
+        let created = now - i64::try_from(age).expect("a short age");
+        let is_young = age < HOUR;
+        if is_young {
+            let text = format!(
+                "Scaled up replica set {}-{} from 0 to {}",
+                work.app, work.hash, work.desired
+            );
+            let scaled = event("ScalingReplicaSet", text, "deployment-controller", created);
+            set(Kind::Deployment, work.namespace, work.app, vec![scaled]);
+        }
+        for pod in work.pods {
+            let name = work.pod_name(pod);
+            let mut events = vec![];
+            if is_young {
+                let text = format!("Successfully assigned {}/{name} to node-b", work.namespace);
+                events.push(event("Scheduled", text, "default-scheduler", created));
+            }
+            if let Some((why, restarts)) = pod.waiting {
+                let (reason, text, count) = if why == "ImagePullBackOff" {
+                    let text = format!(
+                        "Failed to pull image \"registry.example/{}:v2\": not found",
+                        work.app
+                    );
+                    ("Failed", text, 36)
+                } else {
+                    let text = format!("Back-off restarting failed container app in pod {name}");
+                    ("BackOff", text, restarts)
+                };
+                events.push(ObjectEvent {
+                    kind: "Warning".into(),
+                    container: Some("app".into()),
+                    last: Some((now - 20) * 1_000_000),
+                    count,
+                    ..event(reason, text, "kubelet", created + 10)
+                });
+            }
+            set(Kind::Pod, work.namespace, &name, events);
+        }
+    }
+}
+
 fn kind(group: &str, kind: &str, plural: &str, short: &str, namespaced: bool) -> Resource {
     Resource {
         group: group.into(),
@@ -1311,6 +1389,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     let workloads = STAGING;
     seed(&staging, &staging_catalog, &workloads);
     demo_logs(&staging, &workloads);
+    demo_events(&staging, &staging_catalog, &workloads);
     // What the log of checkout's previous run complains about.
     staging.set_manifest(
         "",
@@ -1332,6 +1411,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     let workloads = [SLOW];
     seed(&slow, &slow_catalog, &workloads);
     demo_logs(&slow, &workloads);
+    demo_events(&slow, &slow_catalog, &workloads);
     fill(
         &slow,
         &slow_catalog,

@@ -1470,6 +1470,26 @@ fn topo_items(topo: &Topo, group: &str, resource: &str) -> Vec<Value> {
             None,
             json!({"spec": {"selector": {"app": "checkout"}}}),
         )],
+        // Every Event of the namespace, whatever the field selector asks for.
+        ("", "events") => [
+            (TOPO_POD, topo.pod_uid.as_str()),
+            (TOPO_POD, "uid-of-an-earlier-pod"),
+        ]
+        .map(|(name, uid)| {
+            topo_object(
+                "v1",
+                "Event",
+                &format!("{name}.{uid}"),
+                &format!("uid-t-event-{uid}"),
+                None,
+                json!({
+                    "involvedObject": {"kind": "Pod", "name": name, "uid": uid},
+                    "type": "Warning", "reason": "BackOff", "message": "synthetic",
+                    "lastTimestamp": "2026-12-31T12:00:00Z", "count": 3,
+                }),
+            )
+        })
+        .into(),
         _ => vec![],
     }
 }
@@ -1481,6 +1501,7 @@ fn topo_static(resource: &str) -> Option<(&'static str, &'static str)> {
         "pods" => ("pods", "PodList"),
         "configmaps" => ("configmaps", "ConfigMapList"),
         "services" => ("services", "ServiceList"),
+        "events" => ("events", "EventList"),
         _ => return None,
     })
 }

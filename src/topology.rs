@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::Resource;
+use crate::events::Events;
 use crate::session::Failure;
 
 /// An object inside one request. The five kinds topology supports are
@@ -98,6 +99,8 @@ pub struct Input {
 pub struct Snapshot {
     pub source: Facts,
     pub inputs: Vec<Input>,
+    /// What the cluster reported about `source` itself.
+    pub events: Events,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

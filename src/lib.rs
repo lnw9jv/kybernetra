@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod columns;
+pub mod events;
 pub mod exec;
 pub mod health;
 pub mod logs;
