@@ -6,8 +6,8 @@ use std::sync::Arc;
 use kybernetra::catalog::Resource;
 use kybernetra::navigation::Scope;
 use kybernetra::session::{
-    CatalogState, DetailState, Failure, LIST_ENDED, ListState, Row, Session, Skipped, Ticket,
-    Trouble, WatchUpdate, Why,
+    CatalogState, DetailState, Failure, LIST_ENDED, ListState, Received, Row, Session, Skipped,
+    Ticket, Trouble, WatchUpdate, Why,
 };
 use kybernetra::topology::ObjectRef;
 
@@ -1788,5 +1788,156 @@ fn a_late_refresh_does_not_cross_a_reconnect_or_a_visit() {
         assert!(!session.end_list(ticket));
         assert!(!session.is_refreshing());
         assert!(session.rows().is_empty());
+    }
+}
+
+// ---- when the data arrived ----------------------------------------------------
+
+fn at(times: &[(&str, i64)]) -> Received {
+    times.iter().map(|(ns, at)| (ns.to_string(), *at)).collect()
+}
+
+/// One watch whose list of `names` arrived at 100.
+fn ready_at_100(names: &[&str]) -> (Session, Ticket, Ticket) {
+    let (mut session, origin, list) = ready(names);
+    session.note_received(list, at(&[("", 100)]));
+    (session, origin, list)
+}
+
+/// Three watches whose lists arrived at 100.
+fn abc_at_100() -> (Session, Ticket, Ticket) {
+    let (mut session, origin, list) = abc();
+    session.apply_list(list, WatchUpdate::Snapshot(each_in(&["a", "b", "c"])));
+    session.note_received(list, at(&[("a", 100), ("b", 100), ("c", 100)]));
+    (session, origin, list)
+}
+
+#[test]
+fn a_time_stays_while_the_rows_do() {
+    let (mut session, _, list) = ready_at_100(&["x"]);
+    assert_eq!(session.received(""), Some(100));
+    session.apply_list(list, WatchUpdate::Failed(down()));
+    assert!(matches!(session.list(), ListState::Disconnected { .. }));
+    assert_eq!(session.received(""), Some(100));
+
+    let (mut session, _, list) = ready_at_100(&["x"]);
+    session.apply_list(list, WatchUpdate::WatchDenied("no".into()));
+    assert!(matches!(session.list(), ListState::WatchDenied { .. }));
+    assert_eq!(session.received(""), Some(100));
+
+    for names in [&["x"][..], &[]] {
+        let (mut session, origin, _) = ready_at_100(names);
+        let ticket = session.refresh_list(origin).unwrap();
+        assert!(session.end_list(ticket));
+        assert!(matches!(session.list(), ListState::Ended { .. }));
+        assert_eq!(session.received(""), Some(100));
+    }
+}
+
+#[test]
+fn a_refresh_keeps_the_time_until_it_is_answered() {
+    let (mut session, origin, _) = ready_at_100(&["x"]);
+    let ticket = session.refresh_list(origin).unwrap();
+    assert_eq!(session.received(""), Some(100));
+    session.apply_list(ticket, WatchUpdate::Failed(down()));
+    session.note_received(ticket, Received::new());
+    assert_eq!(session.received(""), Some(100));
+    session.apply_list(ticket, WatchUpdate::Snapshot(vec![]));
+    session.note_received(ticket, at(&[("", 200)]));
+    assert_eq!(session.received(""), Some(200));
+}
+
+#[test]
+fn a_time_of_a_late_watch_is_ignored() {
+    let (mut session, origin, old) = ready_at_100(&["x"]);
+    let ticket = session.refresh_list(origin).unwrap();
+    session.note_received(old, at(&[("", 900)]));
+    assert_eq!(session.received(""), Some(100));
+    session.select(common::configmaps()).unwrap();
+    session.note_received(ticket, at(&[("", 900)]));
+    assert_eq!(session.received(""), None);
+}
+
+#[test]
+fn a_sibling_does_not_advance_a_time() {
+    let (mut session, _, list) = abc_at_100();
+    session.note_received(list, at(&[("a", 200)]));
+    assert_eq!(session.received("a"), Some(200));
+    assert_eq!(session.received("b"), Some(100));
+}
+
+#[test]
+fn a_refused_namespace_loses_its_time() {
+    let refused = || vec![trouble("b", refusal(), false)];
+    for update in [
+        WatchUpdate::Refused(refused()),
+        partial(each_in(&["a", "c"]), refused()),
+    ] {
+        let (mut session, origin, _) = abc_at_100();
+        let ticket = session.refresh_list(origin).unwrap();
+        session.apply_list(ticket, update);
+        let times = ["a", "b", "c"].map(|namespace| session.received(namespace));
+        assert_eq!(times, [Some(100), None, Some(100)]);
+        let troubles = vec![trouble("b", down(), false)];
+        session.apply_list(ticket, partial(each_in(&["a", "c"]), troubles));
+        assert_eq!(session.received("b"), None);
+    }
+    // One that only dropped keeps it.
+    let (mut session, _, list) = abc_at_100();
+    let troubles = vec![trouble("b", down(), true)];
+    session.apply_list(list, partial(each_in(&["a", "b", "c"]), troubles));
+    assert_eq!(session.received("b"), Some(100));
+}
+
+#[test]
+fn a_refused_list_loses_its_time() {
+    let (mut session, _, list) = ready_at_100(&["x"]);
+    session.apply_list(list, WatchUpdate::Failed(refusal()));
+    assert_eq!(session.received(""), None);
+
+    // A watch refused before it listed anything: the rows of before go too.
+    for disconnected in [false, true] {
+        let (mut session, origin, _) = ready_at_100(&["x"]);
+        let ticket = session.refresh_list(origin).unwrap();
+        if disconnected {
+            session.apply_list(ticket, WatchUpdate::Failed(down()));
+        }
+        session.apply_list(ticket, WatchUpdate::WatchDenied("no".into()));
+        assert_eq!(session.list(), &ListState::Failed(refusal()));
+        assert!(session.rows().is_empty());
+        assert_eq!(session.received(""), None);
+    }
+
+    let (mut session, origin, _) = ready_at_100(&["x"]);
+    let ticket = session.refresh_list(origin).unwrap();
+    session.apply_list(ticket, WatchUpdate::Snapshot(vec![row("y")]));
+    session.note_received(ticket, at(&[("", 200)]));
+    session.apply_list(ticket, WatchUpdate::WatchDenied("no".into()));
+    assert_eq!(session.rows(), [row("y")]);
+    assert_eq!(session.received(""), Some(200));
+}
+
+#[test]
+fn another_list_starts_without_times() {
+    let leave: [&dyn Fn(&mut Session); 4] = [
+        &|session| {
+            session.select(common::configmaps()).unwrap();
+        },
+        &|session| {
+            let origin = session.origin().unwrap();
+            session.choose_scope(origin, Scope::All).unwrap();
+        },
+        &|session| {
+            session.retry().unwrap();
+        },
+        &|session| {
+            session.choose_context("b", "ns");
+            session.choose_context("a", "ns");
+        },
+    ];
+    for leave in leave {
+        let (mut session, _, _) = ready_at_100(&["x"]);
+        leave(&mut session);
+        assert_eq!(session.received(""), None);
     }
 }

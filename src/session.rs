@@ -243,6 +243,8 @@ pub struct Session {
     list_read: bool,
     /// The list of this kind and scope has been read, perhaps as empty.
     list_known: bool,
+    /// Of `list`, and gone with its rows.
+    received: Received,
     /// The discovery ticket whose catalog is installed. Object actions carry
     /// it, so one from an earlier visit to the same context is rejected.
     origin: Option<Ticket>,
@@ -274,6 +276,12 @@ impl Session {
 
     pub fn list(&self) -> &ListState {
         &self.list
+    }
+
+    /// When data of `namespace` last arrived, in Unix seconds; see [`Received`].
+    /// `None` when nothing of it is known.
+    pub fn received(&self, namespace: &str) -> Option<i64> {
+        self.received.get(namespace).copied()
     }
 
     /// Tells two states of [`Self::list`] apart without comparing their rows.
@@ -585,6 +593,7 @@ impl Session {
                 ListState::Ready(rows)
             }
             WatchUpdate::Partial { rows, troubles } => {
+                self.forget_times(&troubles);
                 (self.list_read, self.list_known) = (true, true);
                 // Rows missing from a namespace in trouble prove nothing.
                 let shown = self.detail.as_ref().map(|detail| detail.source());
@@ -607,7 +616,25 @@ impl Session {
             // Nothing was read: an ordinary refusal. Rows of before prove nothing.
             WatchUpdate::WatchDenied(reason) => ListState::Failed(Failure::Forbidden(reason)),
         };
+        if matches!(self.list, ListState::Failed(_)) {
+            self.received.clear();
+        }
         true
+    }
+
+    /// Takes the times told with an update, after [`Self::apply_list`]. A stale
+    /// ticket changes nothing.
+    pub fn note_received(&mut self, ticket: Ticket, received: Received) {
+        if self.list_ticket == Some(ticket) {
+            self.received.extend(received);
+        }
+    }
+
+    /// The time of a namespace goes when nothing of it is known any more.
+    fn forget_times(&mut self, troubles: &[Trouble]) {
+        for trouble in troubles.iter().filter(|trouble| !trouble.known) {
+            self.received.remove(&trouble.namespace);
+        }
     }
 
     /// The rows of the list, which is left empty.
@@ -625,6 +652,7 @@ impl Session {
     /// Drops the rows of the namespaces in `refused` and names them. Rows that go
     /// this way are not gone from the cluster, so the panel stays as it is.
     fn refuse(&mut self, refused: Vec<Trouble>) {
+        self.forget_times(&refused);
         let mut troubles = match &mut self.list {
             ListState::Partial { troubles, .. } => std::mem::take(troubles),
             _ => Vec::new(),
@@ -649,6 +677,7 @@ impl Session {
         self.list = ListState::Idle;
         self.list_ticket = None;
         (self.refreshing, self.list_read, self.list_known) = (false, false, false);
+        self.received.clear();
         let ticket = self.ticket();
         self.catalog_ticket = Some(ticket);
         ticket
@@ -658,6 +687,7 @@ impl Session {
         self.revision += 1;
         self.list = ListState::Loading;
         (self.refreshing, self.list_read, self.list_known) = (false, false, false);
+        self.received.clear();
         let ticket = self.ticket();
         self.list_ticket = Some(ticket);
         ticket

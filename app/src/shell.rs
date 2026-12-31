@@ -1441,7 +1441,9 @@ impl Shell {
                 // Rows that may no longer be read never wait to go.
                 let is_refused = matches!(told.update, WatchUpdate::Refused(_));
                 let applied = this.update(cx, |this, cx| {
-                    this.session.apply_list(ticket, told.update);
+                    if this.session.apply_list(ticket, told.update) {
+                        this.session.note_received(ticket, told.received);
+                    }
                     #[cfg(feature = "baseline")]
                     this.baseline.list_changed(ticket, this.session.list());
                     // A snapshot may have refused the read that was running.
