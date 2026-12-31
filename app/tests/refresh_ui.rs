@@ -5,11 +5,14 @@ mod common;
 use gpui_kit::{
     Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, px, size,
 };
+use kybernetra::columns::{Column, Extra};
 use kybernetra::exec::ExecInput;
 use kybernetra::health::{Health, Level};
-use kybernetra::session::{DetailState, Row};
-use kybernetra::topology::Kind;
+use kybernetra::pod::PodState;
+use kybernetra::session::{DetailState, ListState, Row};
+use kybernetra::topology::{Facts, Kind, PodFacts};
 use kybernetra_app::shell::{Shell, list_message, stale_banner};
+use kybernetra_app::topology::panel;
 use kybernetra_cluster::mock::MockCluster;
 
 fn up(cx: &mut VisualTestContext, key: &str) {
@@ -702,4 +705,59 @@ async fn the_button_is_there_without_a_row_and_fits(cx: &mut TestAppContext) {
     click(&mut cx, "table-refresh");
     assert_eq!(cluster.watches().len(), before + 1);
     assert!(in_table(&shell, &mut cx));
+}
+
+/// The rows of the other namespaces are live all the same.
+#[gpui_kit::test]
+async fn a_pod_of_a_namespace_in_trouble_has_its_place_from_the_snapshot(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open_three(cx).await;
+    let rows = ["orders", "payments"].map(|namespace| Row {
+        extra: Extra {
+            columns: ["Node", "IP"].map(|title| Column::new(title, false)).into(),
+            cells: vec!["node-old".into(), "10.1.1.1".into()],
+        },
+        ..row(namespace, "web")
+    });
+    cluster.set_rows("", "pods", rows.to_vec());
+    choose_three(&mut cx);
+    keys(&mut cx, ": p o enter");
+    wait(&mut cx);
+    assert_eq!(shown(&shell, &cx), ["orders/web", "payments/web"]);
+    let facts = shell.read_with(&cx, |shell, _| {
+        let session = shell.session();
+        let facts = session.rows().iter().map(|row| Facts {
+            object: session.object_ref(row).unwrap(),
+            labels: Default::default(),
+            owners: vec![],
+            pod: Some(PodFacts {
+                state: Some(PodState {
+                    node: "node-s".into(),
+                    ip: "10.9.9.9".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            service_selector: None,
+        });
+        facts.collect()
+    });
+    cluster.set_facts(Kind::Pod, facts);
+    cluster.disconnect_in("", "pods", "orders", "timed out");
+    wait(&mut cx);
+    shell.read_with(&cx, |shell, _| {
+        assert!(matches!(shell.session().list(), ListState::Partial { .. }));
+    });
+    for (namespace, expected) in [
+        ("orders", ["node-s", "10.9.9.9"]),
+        ("payments", ["node-old", "10.1.1.1"]),
+    ] {
+        keys(&mut cx, "down enter");
+        cx.update(|window, cx| {
+            let table = shell.read(cx).table_focus().clone();
+            table.focus(window, cx);
+        });
+        let panel = shell.read_with(&cx, |shell, _| panel(shell.session()).unwrap());
+        assert_eq!(panel.identity[0], ("Namespace", namespace.to_string()));
+        assert_eq!(panel.row.unwrap().extra.cells, expected);
+    }
 }

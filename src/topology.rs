@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::Resource;
 use crate::events::Events;
-use crate::pod::PodState;
+use crate::pod::{PodState, Quoted};
 use crate::session::Failure;
 
 /// An object inside one request. The five kinds topology supports are
@@ -54,6 +54,8 @@ pub struct PodFacts {
     pub mounts: Vec<Mount>,
     /// `None` when the status could not be read.
     pub state: Option<PodState>,
+    /// Sorted by key. A value may hold a secret.
+    pub annotations: Vec<(String, Quoted)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

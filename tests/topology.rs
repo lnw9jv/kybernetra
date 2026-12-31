@@ -236,6 +236,7 @@ fn pod_with(volumes: &[(&str, &str)], mounts: Vec<Mount>) -> Facts {
             optional_config_maps: Default::default(),
             mounts,
             state: None,
+            annotations: vec![],
         }),
         ..facts(obj(pods(), "payments", "checkout-1-abcde", "p1"))
     }

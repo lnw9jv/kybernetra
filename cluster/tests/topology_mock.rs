@@ -4,7 +4,7 @@ use futures::executor::block_on;
 use futures::{FutureExt, StreamExt};
 use kybernetra::catalog::Resource;
 use kybernetra::events::ObjectEvent;
-use kybernetra::pod::Now;
+use kybernetra::pod::{Now, Resources};
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{
     Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot,
@@ -543,4 +543,48 @@ fn the_demo_says_why_a_pod_does_not_run() {
     assert!(matches!(&migrate.now, Now::Ended(ended) if ended.reason == "Completed"));
     assert!(matches!(app.now, Now::Running { .. }));
     assert_eq!((app.ready, app.restarts), (true, 2));
+}
+
+#[test]
+fn the_demo_says_what_a_pod_runs() {
+    let f = staging();
+    let mut watch = f.backend.watch(&f.resource(Kind::Pod), Some("payments"));
+    let Some(WatchUpdate::Snapshot(rows)) = block_on(watch.next()) else {
+        panic!("no snapshot")
+    };
+    let state = |name: &str| {
+        let row = f.row(Kind::Pod, name);
+        let snapshot = f.topology_with(row, &f.catalog).unwrap();
+        snapshot.source.pod.unwrap().state.expect("a state")
+    };
+    assert!(rows.len() > 1);
+    for row in &rows {
+        let state = state(&row.name);
+        let cell = |title: &str| {
+            let mut cells = row.extra.iter();
+            cells.find(|(c, _)| c.title == title).unwrap().1.to_string()
+        };
+        assert_eq!([state.node, state.ip], [cell("Node"), cell("IP")]);
+    }
+
+    let checkout = state("checkout-7d9f-abcde");
+    assert_eq!(checkout.qos, "Burstable");
+    let app = &checkout.containers[1];
+    assert_eq!(app.image, "registry.example/checkout:v2");
+    let digest = app
+        .image_id
+        .strip_prefix("registry.example/checkout@sha256:");
+    let digest = digest.expect("an image ID");
+    assert!(digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()));
+    let amounts = |of: &std::collections::BTreeMap<String, String>| {
+        let amounts = of.iter().map(|(name, amount)| format!("{name} {amount}"));
+        amounts.collect::<Vec<_>>()
+    };
+    let Resources { requests, limits } = &app.resources;
+    assert_eq!(amounts(requests), ["cpu 100m", "memory 128Mi"]);
+    assert_eq!(amounts(limits), ["memory 256Mi"]);
+
+    let notifier = &state("notifier-58cc-m4wlt").containers[0];
+    assert_eq!(notifier.image, "registry.example/notifier:v2");
+    assert_eq!(notifier.image_id, "", "it could not be pulled");
 }

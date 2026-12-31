@@ -1,21 +1,23 @@
 mod common;
 
+use std::collections::BTreeMap;
+
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    Background, Entity, FocusHandle, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
-    VisualTestContext, point, px,
+    Background, Entity, FocusHandle, KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, point, px,
 };
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::health::Level;
-use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
 use kybernetra::topology::{
-    ContainerKind, IssueKind, Kind, ObjectRef, Snapshot, TopologyError, resolve,
+    ContainerKind, Facts, IssueKind, Kind, ObjectRef, Snapshot, TopologyError, resolve,
 };
 use kybernetra_app::shell::Shell;
 use kybernetra_app::topology::{
-    Item, Line, StateItem, body, event_facts, event_level, event_title, links, panel, state_level,
-    state_lines, state_title,
+    Item, Line, StateItem, body, container_setup, event_facts, event_level, event_title, links,
+    panel, state_level, state_lines, state_title,
 };
 use kybernetra_cluster::mock::MockCluster;
 
@@ -835,7 +837,6 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
     use kybernetra::topology::{
         Branch, Evidence, Facts, Issue, IssueKind, Link, Owner, Relation, Snapshot,
     };
-    use std::collections::BTreeMap;
 
     let resource = |group: &str, kind: &str, plural: &str| Resource {
         group: group.into(),
@@ -1899,7 +1900,8 @@ async fn events_follow_the_relationships(cx: &mut TestAppContext) {
     let in_order = links(&with);
 
     let (with, without) = (body(&with), body(&without));
-    let start = with.len() - 3;
+    let heading = Item::Heading("Events".into());
+    let start = with.iter().position(|item| *item == heading).unwrap();
     let shown = with.iter().filter_map(|item| match item {
         Item::Link { target, .. } => Some((**target).clone()),
         _ => None,
@@ -1909,9 +1911,9 @@ async fn events_follow_the_relationships(cx: &mut TestAppContext) {
     assert_eq!(with[start], Item::Heading("Events".into()));
     let names: Vec<_> = with[start + 1..]
         .iter()
-        .map(|item| match item {
-            Item::Event(event) => event.name.as_str(),
-            other => panic!("{other:?}"),
+        .map_while(|item| match item {
+            Item::Event(event) => Some(event.name.as_str()),
+            _ => None,
         })
         .collect();
     assert_eq!(names, ["e.2", "e.1"]);
@@ -1926,6 +1928,7 @@ async fn refused_failed_and_no_events_differ(cx: &mut TestAppContext) {
         let start = items.iter().position(|i| *i == heading).unwrap();
         items[start..]
             .iter()
+            .take_while(|item| **item != Item::Heading("Labels".into()))
             .filter_map(|item| match item {
                 Item::Note(level, text) => Some((*level, text.clone())),
                 _ => None,
@@ -1977,15 +1980,20 @@ async fn refused_failed_and_no_events_differ(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn refused_events_keep_the_links_on_screen(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster) = at_pod(cx, vec![event("e", "BackOff")]).await;
-    let before = texts(&shell, &cx);
-    assert_eq!(before.last().unwrap(), "Warning: BackOff");
+    // The one text under Events, and all the others.
+    let split = |mut texts: Vec<String>| {
+        let events = texts.iter().position(|text| text == "Events").unwrap();
+        (texts.remove(events + 1), texts)
+    };
+    let (event, before) = split(texts(&shell, &cx));
+    assert_eq!(event, "Warning: BackOff");
 
     cluster.forbid("", "events");
     cx.simulate_keystrokes("r");
     cx.run_until_parked();
-    let after = texts(&shell, &cx);
-    assert_eq!(after.last().unwrap(), "Access denied: cannot list events");
-    assert_eq!(after[..after.len() - 1], before[..before.len() - 1]);
+    let (refused, after) = split(texts(&shell, &cx));
+    assert_eq!(refused, "Access denied: cannot list events");
+    assert_eq!(after, before);
     assert_eq!(after.iter().filter(|t| t.starts_with("link ")).count(), 2);
     cx.simulate_keystrokes("down");
     assert_eq!(
@@ -2085,7 +2093,16 @@ async fn page_keys_reach_the_last_event(cx: &mut TestAppContext) {
         pages += 1;
     }
     assert!(pages > 1 && !below(&mut cx), "{pages} pages");
-    let end = details_offset(&shell, &cx);
+    // Labels follow the events.
+    let mut end = px(f32::MAX);
+    for _ in 0..100 {
+        if details_offset(&shell, &cx) == end {
+            break;
+        }
+        end = details_offset(&shell, &cx);
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+    }
     cx.simulate_keystrokes("pagedown");
     cx.run_until_parked();
     assert_eq!(details_offset(&shell, &cx), end, "it stops at the end");
@@ -2111,7 +2128,7 @@ async fn page_keys_reach_the_last_event(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_panel_that_fits_offers_no_scrolling(cx: &mut TestAppContext) {
     let (shell, mut cx, _) = at_pod(cx, vec![]).await;
-    cx.simulate_resize(gpui_kit::size(px(1200.), px(1400.)));
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(2400.)));
     cx.run_until_parked();
     assert!(!offers_scrolling(&shell, &mut cx));
 }
@@ -2139,6 +2156,9 @@ fn container(name: &str, now: Now) -> ContainerState {
         restarts: 0,
         now,
         last: None,
+        image: String::new(),
+        image_id: String::new(),
+        resources: Default::default(),
     }
 }
 
@@ -2746,5 +2766,389 @@ fn a_pod_that_succeeded_needs_no_attention() {
         assert_eq!(state_level(&failed, "Succeeded"), Level::Bad, "{kind:?}");
         let done = stopped(kind, false, Some(0));
         assert_eq!(state_level(&done, "Succeeded"), Level::Neutral, "{kind:?}");
+    }
+}
+
+// ---- what a Pod was given ----------------------------------------------------
+
+fn amounts(of: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let amounts = of.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    amounts.collect()
+}
+
+#[test]
+fn a_container_says_what_it_runs_and_what_it_may_use() {
+    let said = |container: &ContainerState| -> Vec<String> {
+        let lines = container_setup(container).into_iter();
+        lines
+            .map(|line| match line {
+                Line::Facts(text) => text,
+                Line::Message(text) => panic!("{text}"),
+            })
+            .collect()
+    };
+    let full = ContainerState {
+        image: "registry.example/app:v2".into(),
+        image_id: "registry.example/app@sha256:0a".into(),
+        resources: Resources {
+            requests: amounts(&[("memory", "128Mi"), ("cpu", "100m")]),
+            limits: amounts(&[("memory", "256Mi")]),
+        },
+        ..container("app", Now::Unknown)
+    };
+    assert_eq!(
+        said(&full),
+        [
+            "Image: registry.example/app:v2",
+            "Image ID: registry.example/app@sha256:0a",
+            "Requests: cpu 100m, memory 128Mi",
+            "Limits: memory 256Mi",
+        ]
+    );
+    let not_pulled = ContainerState {
+        image_id: String::new(),
+        resources: Resources::default(),
+        ..full
+    };
+    assert_eq!(
+        said(&not_pulled),
+        [
+            "Image: registry.example/app:v2",
+            "Requests: none",
+            "Limits: none"
+        ]
+    );
+}
+
+/// The snapshot on screen with its source changed by `edit`.
+fn with_source(
+    shell: &Entity<Shell>,
+    cx: &VisualTestContext,
+    edit: impl FnOnce(&mut Facts),
+) -> DetailState {
+    shell.read_with(cx, |s, _| {
+        let Some(DetailState::Ready { snapshot, .. }) = s.session().detail() else {
+            panic!("not ready")
+        };
+        let mut snapshot = snapshot.clone();
+        edit(&mut snapshot.source);
+        let branches = resolve(&snapshot);
+        DetailState::Ready { snapshot, branches }
+    })
+}
+
+#[gpui_kit::test]
+async fn resources_of_the_whole_pod_are_said_only_where_set(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![]).await;
+    let whole = |text: &String| text.starts_with("Whole Pod");
+    assert!(!texts(&shell, &cx).iter().any(whole));
+
+    let state = PodState {
+        resources: Resources {
+            limits: amounts(&[("memory", "1Gi")]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let items = body(&with_state(&shell, &cx, Some(state)));
+    let heading = Item::Heading("Containers".into());
+    let at = items.iter().position(|item| *item == heading).unwrap();
+    let text = "Whole Pod: requests none; limits memory 1Gi";
+    assert_eq!(items[at + 1], Item::Note(Level::Neutral, text.into()));
+}
+
+#[gpui_kit::test]
+async fn labels_and_annotations_come_last(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![event("e", "BackOff")]).await;
+    let items = |labels: &[(&str, &str)], annotations: &[(&str, &str)]| {
+        let state = with_source(&shell, &cx, |source| {
+            source.labels = amounts(labels);
+            source.pod.as_mut().unwrap().annotations = annotations
+                .iter()
+                .map(|(key, value)| (key.to_string(), Quoted(value.to_string())))
+                .collect();
+        });
+        body(&state)
+    };
+    let without = items(&[], &[]);
+    assert!(matches!(without.last(), Some(Item::Event(_))));
+
+    let with = items(
+        &[("b", "2"), ("a", "1")],
+        &[("x.example/k", "sentinel-secret-value")],
+    );
+    assert!(!format!("{with:?}").contains("sentinel"));
+    assert_eq!(with[..without.len()], without, "all else stays in place");
+    let note = |text: &str| Item::Note(Level::Neutral, text.into());
+    let annotation = StateItem::Annotation {
+        key: "x.example/k".into(),
+        value: Quoted("sentinel-secret-value".into()),
+    };
+    assert_eq!(
+        said(&annotation),
+        ["x.example/k", "\"sentinel-secret-value\""]
+    );
+    assert_eq!(
+        with[without.len()..],
+        [
+            Item::Heading("Labels".into()),
+            note("a=1"),
+            note("b=2"),
+            Item::Heading("Annotations".into()),
+            Item::State(Level::Neutral, Box::new(annotation)),
+        ]
+    );
+}
+
+/// The Node and IP of the opened Pod's row, and the labels of its identity.
+fn placed(shell: &Entity<Shell>, cx: &VisualTestContext) -> ([String; 2], Vec<&'static str>) {
+    shell.read_with(cx, |s, _| {
+        let panel = panel(s.session()).expect("a panel");
+        let row = panel.row.expect("it is listed");
+        let cell = |title: &str| {
+            let mut cells = row.extra.iter().filter(|(column, _)| column.title == title);
+            let cell = cells.next().expect(title).1.to_string();
+            assert!(cells.next().is_none(), "{title} twice");
+            cell
+        };
+        let labels = panel.identity.iter().map(|(label, _)| *label).collect();
+        ([cell("Node"), cell("IP")], labels)
+    })
+}
+
+/// What the next read of the Pod says of its place.
+fn at_node(node: &str, ip: &str) -> PodState {
+    PodState {
+        node: node.into(),
+        ip: ip.into(),
+        qos: "Burstable".into(),
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+async fn a_pod_that_is_not_listed_yet_has_its_node_and_address(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    set_state(&shell, &cx, &cluster, at_node("node-s", "10.9.9.9"));
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    let (row, labels) = placed(&shell, &cx);
+    assert_eq!(row, ["node-b", "10.1.2.11"], "the row's, as it is live");
+    assert_eq!(labels, ["QoS", "Namespace", "UID"]);
+
+    shell.update(&mut cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let found = items.iter().find(|r| r.plural == "deployments");
+        let deployments = found.unwrap().clone();
+        shell.select(deployments, cx);
+    });
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+    // Following a link lists its kind as well, and that may take a while.
+    cluster.silence_next_watch("", "pods");
+    for _ in ["Deployment", "ReplicaSet", "Pod"] {
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout-7d9f-abcde")
+    );
+    let identity = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let panel = panel(s.session()).unwrap();
+            assert!(panel.row.is_none());
+            panel.identity
+        })
+    };
+    let own = |label, value: &str| (label, value.to_string());
+    assert_eq!(
+        identity(&cx),
+        [
+            own("Node", "node-s"),
+            own("IP", "10.9.9.9"),
+            own("QoS", "Burstable"),
+            own("Namespace", "payments"),
+            own("UID", POD_UID),
+        ]
+    );
+    set_state(&shell, &cx, &cluster, at_node("", ""));
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert_eq!(identity(&cx)[0].0, "QoS");
+}
+
+/// The Pod's row alone, with this Node and IP.
+fn set_row(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    cluster: &MockCluster,
+    at: [&str; 2],
+) {
+    let mut row = shell.read_with(cx, |s, _| {
+        let rows = s.session().rows().iter();
+        rows.clone().find(|row| row.uid == POD_UID).unwrap().clone()
+    });
+    for (title, value) in ["Node", "IP"].into_iter().zip(at) {
+        let mut columns = row.extra.columns.iter();
+        let ix = columns.position(|c| c.title == title).unwrap();
+        row.extra.cells[ix] = value.into();
+    }
+    cluster.set_rows("", "pods", vec![row]);
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn a_stale_row_gives_way_to_the_snapshot(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let (old, new) = (["node-old", "10.1.1.1"], ["node-s", "10.9.9.9"]);
+    let nothing = ["", ""];
+    for (stale, row, snapshot, shown) in [
+        (true, nothing, new, new),
+        (true, old, new, new),
+        (true, old, nothing, old),
+        (false, old, new, old),
+        (false, nothing, new, new),
+        (false, nothing, nothing, nothing),
+    ] {
+        set_state(&shell, &cx, &cluster, at_node(snapshot[0], snapshot[1]));
+        set_row(&shell, &mut cx, &cluster, row);
+        if stale {
+            cluster.disconnect("", "pods", "timed out");
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes("r");
+        cx.run_until_parked();
+        let case = format!("stale {stale}, row {row:?}, snapshot {snapshot:?}");
+        let (cells, labels) = placed(&shell, &cx);
+        assert_eq!(cells, shown, "{case}");
+        assert_eq!(labels, ["QoS", "Namespace", "UID"], "{case}");
+    }
+
+    // Opened only after the connection was lost.
+    set_state(&shell, &cx, &cluster, at_node(new[0], new[1]));
+    cx.simulate_keystrokes("cmd-w");
+    set_row(&shell, &mut cx, &cluster, nothing);
+    cluster.disconnect("", "pods", "timed out");
+    cx.run_until_parked();
+    assert!(detail_name(&shell, &cx).is_none());
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(placed(&shell, &cx).0, new);
+}
+
+#[gpui_kit::test]
+async fn a_row_being_read_again_gives_way_to_the_snapshot(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let (old, new) = (["node-old", "10.1.1.1"], ["node-s", "10.9.9.9"]);
+    let newer = ["node-new", "10.2.2.2"];
+    set_state(&shell, &cx, &cluster, at_node(new[0], new[1]));
+    set_row(&shell, &mut cx, &cluster, old);
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert_eq!(placed(&shell, &cx).0, old, "it is live");
+
+    let refresh = |cx: &mut VisualTestContext| {
+        cluster.silence_next_watch("", "pods");
+        focus_table(&shell, cx);
+        // Held since the panel, it would do nothing here.
+        let keystroke = Keystroke::parse("r").unwrap();
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.simulate_keystrokes("r");
+        cx.run_until_parked();
+        shell.read_with(cx, |s, _| {
+            assert!(s.session().is_refreshing());
+            assert!(matches!(s.session().list(), ListState::Ready(_)));
+        });
+        assert_eq!(placed(&shell, cx).0, new);
+    };
+    let refreshing =
+        |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.session().is_refreshing());
+    refresh(&mut cx);
+    focus(&shell, &mut cx, |s| s.details_focus());
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert!(refreshing(&cx));
+    assert_eq!(placed(&shell, &cx).0, new);
+
+    set_row(&shell, &mut cx, &cluster, newer);
+    assert!(!refreshing(&cx));
+    assert_eq!(placed(&shell, &cx).0, newer);
+
+    refresh(&mut cx);
+    cluster.disconnect("", "pods", "timed out");
+    cx.run_until_parked();
+    assert!(!refreshing(&cx));
+    assert_eq!(placed(&shell, &cx).0, new);
+}
+
+/// The texts themselves are measured: what is around them is as wide as the panel.
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn long_words_wrap_inside_a_narrow_panel(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let app = ContainerState {
+        image: "registry.example/app:v2".into(),
+        image_id: "i".repeat(300),
+        ..container("app", Now::Running { since: None })
+    };
+    let place = |line: &Line| matches!(line, Line::Facts(text) if text.starts_with("Image ID"));
+    let before = state_lines(&of_container(&app), AT).len();
+    let ix = before + container_setup(&app).iter().position(place).unwrap();
+    let key = "k".repeat(300);
+    let DetailState::Ready { snapshot, .. } = with_source(&shell, &cx, |source| {
+        let pod = source.pod.as_mut().unwrap();
+        pod.state.as_mut().unwrap().containers = vec![app];
+        pod.annotations = vec![(key.clone(), Quoted("v".repeat(1024)))];
+    }) else {
+        unreachable!()
+    };
+    cluster.set_facts(Kind::Pod, vec![snapshot.source]);
+    cx.simulate_resize(gpui_kit::size(px(640.), px(480.)));
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+
+    let details = cx.debug_bounds("details").unwrap();
+    let image: &'static str = format!("container-line-{ix}-app").leak();
+    let entry: &'static str = format!("annotation-{key}").leak();
+    let title: &'static str = format!("annotation-title-{key}").leak();
+    let value: &'static str = format!("annotation-message-{key}").leak();
+    for (text, around, height) in [
+        (image, "container-app", 60.),
+        (title, entry, 60.),
+        (value, entry, 100.),
+    ] {
+        let short = &text[..text.len().min(24)];
+        let text = cx.debug_bounds(text).expect(short);
+        let around = cx.debug_bounds(around).unwrap();
+        assert!(text.size.height > px(height), "{short}: {text:?}");
+        assert!(text.left() >= details.left() && text.right() <= details.right());
+        assert!(text.top() >= around.top() && text.bottom() <= around.bottom());
+    }
+    for text in [image, value] {
+        cx.simulate_keystrokes("pageup pageup pageup pageup pageup pageup pageup pageup");
+        cx.run_until_parked();
+        let places = |cx: &mut VisualTestContext| {
+            let list = cx.debug_bounds("details-items").unwrap();
+            (cx.debug_bounds(text).unwrap().bottom(), list)
+        };
+        let (end, list) = places(&mut cx);
+        assert!(end > list.bottom(), "it starts out of view");
+        for _ in 0..100 {
+            let (end, list) = places(&mut cx);
+            if end > list.bottom() {
+                cx.simulate_keystrokes("pagedown");
+                cx.run_until_parked();
+            }
+        }
+        // Not scrolled past either: its last line is on screen.
+        let (end, list) = places(&mut cx);
+        assert!(end > list.top() && end <= list.bottom(), "{end:?} {list:?}");
     }
 }

@@ -22,7 +22,7 @@ use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
 use std::collections::BTreeMap;
 
-use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::topology::{
     ContainerKind, Facts, IssueKind, Kind, Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot,
     TopologyError,
@@ -998,6 +998,14 @@ struct Workload {
     pods: &'static [DemoPod],
 }
 
+/// Where every demo Pod runs.
+const DEMO_NODE: &str = "node-b";
+
+/// The address of the demo Pod at `ix`.
+fn demo_ip(ix: usize) -> String {
+    format!("10.1.2.{}", ix + 11)
+}
+
 struct DemoPod {
     suffix: &'static str,
     /// Why its container is not running, and how often that was restarted.
@@ -1023,8 +1031,8 @@ impl Workload {
             ]),
             Kind::Pod => extra(&[
                 ("Restarts", &restarts.to_string()),
-                ("Node", "node-b"),
-                ("IP", &format!("10.1.2.{}", ix + 11)),
+                ("Node", DEMO_NODE),
+                ("IP", &demo_ip(ix)),
             ]),
             Kind::Service => extra(&[
                 ("Type", "ClusterIP"),
@@ -1434,7 +1442,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
 }
 
 /// The state of a Pod, as its row, its Events and its logs say.
-fn demo_state(work: &Workload, pod: &DemoPod) -> PodState {
+fn demo_state(work: &Workload, pod: &DemoPod, ix: usize) -> PodState {
     let now = Timestamp::now().as_second();
     let created = now - i64::try_from(work.age.as_secs()).expect("a short age");
     let is_ready = pod.waiting.is_none();
@@ -1457,6 +1465,7 @@ fn demo_state(work: &Workload, pod: &DemoPod) -> PodState {
         started: Some(from),
         finished: Some(to),
     };
+    let image = format!("registry.example/{}", work.app);
     let container = |name: &str, kind, now| ContainerState {
         name: name.into(),
         kind,
@@ -1465,6 +1474,9 @@ fn demo_state(work: &Workload, pod: &DemoPod) -> PodState {
         restarts: 0,
         now,
         last: None,
+        image: format!("{image}:v2"),
+        image_id: format!("{image}@sha256:{}", "3f".repeat(32)),
+        resources: Default::default(),
     };
 
     let mut containers = vec![];
@@ -1472,12 +1484,15 @@ fn demo_state(work: &Workload, pod: &DemoPod) -> PodState {
         since: Some(created + 40),
     };
     let mut app = container("app", ContainerKind::Regular, running);
+    let amount = |name: &str, amount: &str| (name.to_string(), amount.to_string());
+    app.resources = Resources {
+        requests: [amount("cpu", "100m"), amount("memory", "128Mi")].into(),
+        limits: [amount("memory", "256Mi")].into(),
+    };
     if let Some((reason, restarts)) = pod.waiting {
         let message = if reason == "ImagePullBackOff" {
-            format!(
-                "Back-off pulling image \"registry.example/{}:v2\"",
-                work.app
-            )
+            app.image_id.clear();
+            format!("Back-off pulling image \"{image}:v2\"")
         } else {
             "back-off 5m0s restarting failed container app".into()
         };
@@ -1511,6 +1526,9 @@ fn demo_state(work: &Workload, pod: &DemoPod) -> PodState {
             condition("PodScheduled", true, 0),
         ],
         containers,
+        node: DEMO_NODE.into(),
+        ip: demo_ip(ix),
+        qos: "Burstable".into(),
         ..Default::default()
     }
 }
@@ -1556,6 +1574,10 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
                 path: format!("/etc/{app}"),
             }],
             state: Some(state),
+            annotations: vec![(
+                "kubectl.kubernetes.io/restartedAt".into(),
+                Quoted("2026-12-31T09:00:00Z".into()),
+            )],
         }),
         ..owned(ns, Kind::Pod, name, app, (Kind::ReplicaSet, rs))
     };
@@ -1571,9 +1593,11 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
     };
     let pods = workloads.iter().flat_map(|work| {
         let set = format!("{}-{}", work.app, work.hash);
-        work.pods
-            .iter()
-            .map(move |p| (work, work.pod_name(p), set.clone(), demo_state(work, p)))
+        work.pods.iter().map(move |pod| (work, pod, set.clone()))
+    });
+    let pods = pods.enumerate().map(|(ix, (work, pod, set))| {
+        let state = demo_state(work, pod, ix);
+        (work, work.pod_name(pod), set, state)
     });
     vec![
         (
