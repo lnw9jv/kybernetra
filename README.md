@@ -160,6 +160,8 @@ are.
 - Events are shown in the details of Deployments, ReplicaSets, Pods, Services and
   ConfigMaps, and only the newest 50 of the object itself. They are part of the same
   snapshot.
+- The details of a Pod show its conditions, the state of each container and why it
+  last stopped, also as part of that snapshot. Ready and Restarts above them are live.
 - Credential plugins that need a terminal or a prompt are not supported. Cloud
   provider plugins and clusters with several nodes have not been tried yet.
 - Japanese input has not been tried in a terminal. Thai and English work.

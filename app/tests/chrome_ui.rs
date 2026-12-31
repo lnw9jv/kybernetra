@@ -175,7 +175,7 @@ async fn the_key_bar_lists_only_keys_that_work(cx: &mut TestAppContext) {
     after("n o enter", "↑↓ / f s r : ⌘K ⌘R");
     after("down", "↑↓ y / f s c r : ⌘K ⌘R"); // Nodes do not open, and have no namespace
     after(": p o enter", "↑↓ / f s r : n ⌘K ⌘R");
-    after("down enter", "↑↓ l t y r esc ⌘W ⇥ : n ⌘K ⌘R");
+    after("down enter", "↑↓ ⇞⇟ l t y r esc ⌘W ⇥ : n ⌘K ⌘R");
     after("tab", "↑↓ ↵ y / f s c r ⇥ ⌘W : n ⌘K ⌘R");
     after("tab l", "↑↓ ↵ esc"); // which container
     after("enter", "↑↓ ⇞⇟ ←→ End f p c r esc ⌘K ⌘R");
@@ -183,7 +183,7 @@ async fn the_key_bar_lists_only_keys_that_work(cx: &mut TestAppContext) {
     after("e", "⌘↵ esc ⌘K ⌘R");
     after("escape escape t", "↑↓ ↵ esc");
     after("enter", "⌘C ⌘V ⌘↑↓ ⌘W ⌘1");
-    after("cmd-1", "↑↓ l t y r esc ⌘W ⇥ : n ⌘K ⌘R ⌘2–9");
+    after("cmd-1", "↑↓ ⇞⇟ l t y r esc ⌘W ⇥ : n ⌘K ⌘R ⌘2–9");
     after("t enter", "⌘C ⌘V ⌘↑↓ ⌘W ⌘1 ⌘⇧[ ]");
 }
 

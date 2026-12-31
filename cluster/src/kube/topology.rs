@@ -1,7 +1,8 @@
 //! One level of object links, and the object's Events, read through the connected
 //! client. Only what the panel needs is projected; raw objects are dropped at once
-//! and no server message is kept, shown, or logged. An Event's own message is kept
-//! to be shown, but it may quote a container, so `ObjectEvent` keeps it out of Debug.
+//! and no server message is kept, shown, or logged. The messages of Events, conditions
+//! and containers are kept to be shown, but they may quote a container, so
+//! `ObjectEvent` and `Quoted` keep them out of Debug.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -11,12 +12,14 @@ use tokio::time::Instant;
 use ::kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams, ObjectList};
 use ::kube::core::ObjectMeta;
 use ::kube::{Client, Error};
-use k8s_openapi::api::core::v1::Event;
+use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Event, PodStatus};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use k8s_openapi::serde_json::Value;
+use k8s_openapi::serde_json::{self, Value};
 use kybernetra::catalog::Resource;
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::logs::clean;
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
     ContainerKind, Facts, Input, IssueKind, Kind, Mount, ObjectRef, Owner, PodFacts, Relation,
@@ -197,9 +200,25 @@ fn volume_config_maps(volume: &Value) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// ConfigMap volumes and the mounts that reach them. Everything else in the
-/// Pod spec (env, Secret volumes, other sources) is dropped here.
-fn pod_facts(spec: &Value) -> PodFacts {
+/// The containers of a Pod: where the spec has them, and where the status does.
+const CONTAINERS: [(&str, &str, ContainerKind); 3] = [
+    ("containers", "containerStatuses", ContainerKind::Regular),
+    (
+        "initContainers",
+        "initContainerStatuses",
+        ContainerKind::Init,
+    ),
+    (
+        "ephemeralContainers",
+        "ephemeralContainerStatuses",
+        ContainerKind::Ephemeral,
+    ),
+];
+
+/// ConfigMap volumes, the mounts that reach them, and the state of the Pod.
+/// Everything else in it (env, commands, Secret volumes) is dropped here.
+fn pod_facts(pod: &Value) -> PodFacts {
+    let spec = &pod["spec"];
     let (mut optional, mut required) = (BTreeSet::new(), BTreeSet::new());
     let config_maps_by_volume: BTreeMap<String, Vec<String>> = spec["volumes"]
         .as_array()
@@ -222,11 +241,7 @@ fn pod_facts(spec: &Value) -> PodFacts {
         })
         .collect();
     let mut mounts = Vec::new();
-    for (field, container_kind) in [
-        ("containers", ContainerKind::Regular),
-        ("initContainers", ContainerKind::Init),
-        ("ephemeralContainers", ContainerKind::Ephemeral),
-    ] {
+    for (field, _, container_kind) in CONTAINERS {
         for container in spec[field].as_array().into_iter().flatten() {
             let container_name = container["name"].as_str().unwrap_or_default();
             for mount in container["volumeMounts"].as_array().into_iter().flatten() {
@@ -248,7 +263,108 @@ fn pod_facts(spec: &Value) -> PodFacts {
         config_maps_by_volume,
         optional_config_maps: &optional - &required,
         mounts,
+        state: pod_state(pod),
     }
+}
+
+/// `None` when the status is not one.
+fn pod_state(pod: &Value) -> Option<PodState> {
+    let (spec, raw) = (&pod["spec"], &pod["status"]);
+    let status: Option<PodStatus> = serde_json::from_value(raw.clone()).ok()?;
+    let status = status.unwrap_or_default();
+    let has_node = spec["nodeName"].as_str().is_some_and(|n| !n.is_empty());
+    let mut containers = Vec::new();
+    for (field, statuses, kind) in CONTAINERS {
+        let known = match kind {
+            ContainerKind::Init => &status.init_container_statuses,
+            ContainerKind::Regular => &status.container_statuses,
+            ContainerKind::Ephemeral => &status.ephemeral_container_statuses,
+        };
+        for container in spec[field].as_array().into_iter().flatten() {
+            let name = container["name"].as_str().unwrap_or_default();
+            let mut known = known.iter().flatten().enumerate();
+            let found = known.find(|(_, status)| status.name == name);
+            containers.push(ContainerState {
+                name: name.into(),
+                kind,
+                sidecar: kind == ContainerKind::Init && container["restartPolicy"] == "Always",
+                ready: found.is_some_and(|(_, status)| status.ready),
+                restarts: found.map_or(0, |(_, s)| s.restart_count.max(0).unsigned_abs()),
+                now: match found {
+                    Some((ix, status)) => now(status, &raw[statuses][ix]),
+                    None if has_node => Now::Unknown,
+                    None => Now::NotStarted,
+                },
+                last: found.and_then(|(ix, status)| {
+                    let last = status.last_state.as_ref()?.terminated.as_ref()?;
+                    Some(ended(last, &raw[statuses][ix]["lastState"]["terminated"]))
+                }),
+            });
+        }
+    }
+    // As they run: init containers first.
+    containers.sort_by_key(|c| c.kind != ContainerKind::Init);
+    let conditions = status.conditions.into_iter().flatten();
+    Some(PodState {
+        phase: status.phase.unwrap_or_default(),
+        reason: reason(status.reason.as_deref()),
+        message: quoted(status.message.as_deref()),
+        conditions: conditions
+            .map(|c| Condition {
+                reason: reason(c.reason.as_deref()),
+                message: quoted(c.message.as_deref()),
+                since: seconds(c.last_transition_time.as_ref()),
+                kind: c.type_,
+                status: c.status,
+            })
+            .collect(),
+        containers,
+    })
+}
+
+/// `raw` is the same status as the server sent it.
+fn now(status: &ContainerStatus, raw: &Value) -> Now {
+    let Some(state) = &status.state else {
+        return Now::Unknown;
+    };
+    if let Some(stopped) = &state.terminated {
+        Now::Ended(ended(stopped, &raw["state"]["terminated"]))
+    } else if let Some(running) = &state.running {
+        Now::Running {
+            since: seconds(running.started_at.as_ref()),
+        }
+    } else if let Some(waiting) = &state.waiting {
+        Now::Waiting {
+            reason: reason(waiting.reason.as_deref()),
+            message: quoted(waiting.message.as_deref()),
+        }
+    } else {
+        Now::Unknown
+    }
+}
+
+/// The library reads a missing exit code as 0, so only `raw` tells them apart.
+fn ended(ended: &ContainerStateTerminated, raw: &Value) -> Ended {
+    Ended {
+        reason: reason(ended.reason.as_deref()),
+        message: Quoted(message_end(ended.message.as_deref().unwrap_or_default())),
+        exit_code: raw["exitCode"].is_number().then_some(ended.exit_code),
+        signal: ended.signal.filter(|signal| *signal != 0),
+        started: seconds(ended.started_at.as_ref()),
+        finished: seconds(ended.finished_at.as_ref()),
+    }
+}
+
+fn seconds(time: Option<&Time>) -> Option<i64> {
+    time.map(|time| time.0.as_second())
+}
+
+fn quoted(raw: Option<&str>) -> Quoted {
+    Quoted(message(raw.unwrap_or_default()))
+}
+
+fn reason(raw: Option<&str>) -> String {
+    cut(clean(raw.unwrap_or_default()), LONGEST_REASON)
 }
 
 /// Children of `source` named by owner reference: metadata only.
@@ -372,6 +488,7 @@ async fn selected_by(
 
 /// Of a message, in characters.
 const LONGEST_MESSAGE: usize = 1024;
+const LONGEST_REASON: usize = 128;
 
 /// The UID that Events of the object carry. The kubelet reports on a static Pod
 /// under the UID it gave it, which the Pod in the API has only as an annotation.
@@ -470,9 +587,26 @@ fn refined(at: Timestamp, name: &str) -> i64 {
 }
 
 fn message(raw: &str) -> String {
+    cut(clean_lines(raw), LONGEST_MESSAGE)
+}
+
+/// A termination message can be the end of a log, and the cause of a crash is
+/// at its end.
+fn message_end(raw: &str) -> String {
+    let text = clean_lines(raw);
+    match text.char_indices().rev().nth(LONGEST_MESSAGE - 1) {
+        Some((start, _)) if start > 0 => format!("\u{2026}{}", &text[start..]),
+        _ => text,
+    }
+}
+
+fn clean_lines(raw: &str) -> String {
     let lines: Vec<_> = raw.trim().lines().map(clean).collect();
-    let mut text = lines.join("\n");
-    if let Some((end, _)) = text.char_indices().nth(LONGEST_MESSAGE) {
+    lines.join("\n")
+}
+
+fn cut(mut text: String, longest: usize) -> String {
+    if let Some((end, _)) = text.char_indices().nth(longest) {
         text.truncate(end);
         text.push('\u{2026}');
     }
@@ -517,7 +651,7 @@ pub async fn read_within(
         let found = call(source_deadline, limit, &action, get)
             .await
             .map_err(fail)?;
-        found.map(|o| (o.metadata, Some(pod_facts(&o.data["spec"]))))
+        found.map(|o| (o.metadata, Some(pod_facts(&o.data))))
     } else {
         let get = || api_.get_metadata_opt(&source.name);
         let found = call(source_deadline, limit, &action, get)
@@ -542,13 +676,10 @@ pub async fn read_within(
                 vec![owns(deadline, client, catalog, ns, child).await?]
             }
             Kind::Pod => {
-                let pod = facts.pod.clone().unwrap_or(PodFacts {
-                    config_maps_by_volume: BTreeMap::new(),
-                    optional_config_maps: BTreeSet::new(),
-                    mounts: vec![],
-                });
+                let none = PodFacts::default();
+                let pod = facts.pod.as_ref().unwrap_or(&none);
                 vec![
-                    mounts(deadline, client, catalog, ns, &pod).await?,
+                    mounts(deadline, client, catalog, ns, pod).await?,
                     selected_by(deadline, client, catalog, ns).await?,
                 ]
             }

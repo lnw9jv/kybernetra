@@ -9,6 +9,7 @@ pub mod logs;
 pub mod manifest;
 pub mod navigation;
 pub mod picker;
+pub mod pod;
 pub mod sections;
 pub mod session;
 pub mod table_view;

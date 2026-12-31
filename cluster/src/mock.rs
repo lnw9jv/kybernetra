@@ -22,6 +22,7 @@ use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
 use std::collections::BTreeMap;
 
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
 use kybernetra::topology::{
     ContainerKind, Facts, IssueKind, Kind, Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot,
     TopologyError,
@@ -1432,6 +1433,88 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     (contexts, connector)
 }
 
+/// The state of a Pod, as its row, its Events and its logs say.
+fn demo_state(work: &Workload, pod: &DemoPod) -> PodState {
+    let now = Timestamp::now().as_second();
+    let created = now - i64::try_from(work.age.as_secs()).expect("a short age");
+    let is_ready = pod.waiting.is_none();
+    let condition = |kind: &str, holds: bool, after: i64| Condition {
+        kind: kind.into(),
+        status: if holds { "True" } else { "False" }.into(),
+        reason: if holds { "" } else { "ContainersNotReady" }.into(),
+        message: Quoted(if holds {
+            String::new()
+        } else {
+            "containers with unready status: [app]".into()
+        }),
+        since: Some(created + after),
+    };
+    let ended = |reason: &str, code: i32, message: &str, from: i64, to: i64| Ended {
+        reason: reason.into(),
+        message: Quoted(message.into()),
+        exit_code: Some(code),
+        signal: None,
+        started: Some(from),
+        finished: Some(to),
+    };
+    let container = |name: &str, kind, now| ContainerState {
+        name: name.into(),
+        kind,
+        sidecar: false,
+        ready: true,
+        restarts: 0,
+        now,
+        last: None,
+    };
+
+    let mut containers = vec![];
+    let running = Now::Running {
+        since: Some(created + 40),
+    };
+    let mut app = container("app", ContainerKind::Regular, running);
+    if let Some((reason, restarts)) = pod.waiting {
+        let message = if reason == "ImagePullBackOff" {
+            format!(
+                "Back-off pulling image \"registry.example/{}:v2\"",
+                work.app
+            )
+        } else {
+            "back-off 5m0s restarting failed container app".into()
+        };
+        app.ready = false;
+        app.restarts = restarts;
+        app.now = Now::Waiting {
+            reason: reason.into(),
+            message: Quoted(message),
+        };
+        let crash = ended("Error", 1, "panic: cannot reach ledger", now - 25, now - 20);
+        app.last = (restarts > 0).then_some(crash);
+    } else if work.app == "checkout" {
+        let done = Now::Ended(ended("Completed", 0, "", created + 5, created + 10));
+        containers.push(container("migrate", ContainerKind::Init, done));
+        app.restarts = 2;
+        let text = "panic: missing DATABASE_URL";
+        app.last = Some(ended("Error", 1, text, created + 20, created + 25));
+    }
+    containers.push(app);
+    PodState {
+        // One that crashes has started, so only an image that is missing keeps it pending.
+        phase: match pod.waiting {
+            Some((_, 0)) => "Pending",
+            _ => "Running",
+        }
+        .into(),
+        conditions: vec![
+            condition("Initialized", true, 10),
+            condition("Ready", is_ready, 40),
+            condition("ContainersReady", is_ready, 40),
+            condition("PodScheduled", true, 0),
+        ],
+        containers,
+        ..Default::default()
+    }
+}
+
 /// Each of `workloads` gets a Deployment, ReplicaSet, ConfigMap and Service and
 /// its Pods, and the table rows come from them.
 fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Facts>)> {
@@ -1459,7 +1542,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
             ..plain(ns, kind, name, app)
         }
     };
-    let pod = |ns: &str, name: &str, app: &str, rs: &str| Facts {
+    let pod = |ns: &str, name: &str, app: &str, rs: &str, state: PodState| Facts {
         pod: Some(PodFacts {
             config_maps_by_volume: BTreeMap::from([(
                 "config".into(),
@@ -1472,6 +1555,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
                 volume: "config".into(),
                 path: format!("/etc/{app}"),
             }],
+            state: Some(state),
         }),
         ..owned(ns, Kind::Pod, name, app, (Kind::ReplicaSet, rs))
     };
@@ -1489,7 +1573,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
         let set = format!("{}-{}", work.app, work.hash);
         work.pods
             .iter()
-            .map(move |p| (work.namespace, work.pod_name(p), work.app, set.clone()))
+            .map(move |p| (work, work.pod_name(p), set.clone(), demo_state(work, p)))
     });
     vec![
         (
@@ -1505,7 +1589,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
         ),
         (
             Kind::Pod,
-            pods.map(|(ns, name, app, set)| pod(ns, &name, app, &set))
+            pods.map(|(work, name, set, state)| pod(work.namespace, &name, work.app, &set, state))
                 .collect(),
         ),
         (

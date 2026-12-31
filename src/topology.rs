@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::Resource;
 use crate::events::Events;
+use crate::pod::PodState;
 use crate::session::Failure;
 
 /// An object inside one request. The five kinds topology supports are
@@ -43,7 +44,7 @@ pub struct Mount {
     pub path: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PodFacts {
     /// Volume name to the ConfigMaps it carries, sorted: one for a direct
     /// ConfigMap volume, any number for a projected one.
@@ -51,6 +52,8 @@ pub struct PodFacts {
     /// The names every reference marks `optional`: the Pod runs without them.
     pub optional_config_maps: BTreeSet<String>,
     pub mounts: Vec<Mount>,
+    /// `None` when the status could not be read.
+    pub state: Option<PodState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
