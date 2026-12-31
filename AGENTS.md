@@ -140,7 +140,11 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   (`kybernetra::events`), read together with the relationships and matched by UID,
   for a static Pod by the one in its mirror annotation. Refused Events are said to be
   so and hide nothing else. An Event's message may quote a container: keep it out of
-  logs, errors and Debug output. Keys:
+  logs, errors and Debug output. The conditions and container states of a Pod
+  (`kybernetra::pod`) come from the same GET as its volumes and stand above the links.
+  Their messages are `Quoted`, for the same reason. A state or an exit code that the
+  server did not give is unknown, never 0; only a Pod without a node
+  has containers that are "not started". Keys:
   - Table: Up/Down highlight; Enter or a click opens a Deployment,
     ReplicaSet, Pod, Service or ConfigMap.
   - Table: `/` searches: words are parts of a name or namespace, `key=value` is an

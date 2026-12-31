@@ -7,11 +7,15 @@ use gpui_kit::{
 };
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::health::Level;
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
-use kybernetra::topology::{IssueKind, Kind, ObjectRef, Snapshot, TopologyError, resolve};
+use kybernetra::topology::{
+    ContainerKind, IssueKind, Kind, ObjectRef, Snapshot, TopologyError, resolve,
+};
 use kybernetra_app::shell::Shell;
 use kybernetra_app::topology::{
-    Item, body, event_facts, event_level, event_title, links, panel, relationships,
+    Item, Line, StateItem, body, event_facts, event_level, event_title, links, panel, state_level,
+    state_lines, state_title,
 };
 use kybernetra_cluster::mock::MockCluster;
 
@@ -124,6 +128,7 @@ fn texts(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
                 Item::Heading(t) | Item::Note(_, t) => t,
                 Item::Link { label, .. } => format!("link {label}"),
                 Item::Event(event) => event_title(&event),
+                Item::State(_, state) => state_title(&state),
             })
             .collect()
     })
@@ -1893,13 +1898,8 @@ async fn events_follow_the_relationships(cx: &mut TestAppContext) {
     assert_eq!(links(&with), links(&without));
     let in_order = links(&with);
 
-    // What an arrow key looks through: no event is copied for it.
-    let related = relationships(&with);
-    assert!(!related.iter().any(|item| matches!(item, Item::Event(_))));
-
     let (with, without) = (body(&with), body(&without));
     let start = with.len() - 3;
-    assert_eq!(related, with[..start], "a link has the same place in both");
     let shown = with.iter().filter_map(|item| match item {
         Item::Link { target, .. } => Some((**target).clone()),
         _ => None,
@@ -2000,6 +2000,21 @@ async fn debug_of_the_panel_hides_messages(cx: &mut TestAppContext) {
     let text = shell.read_with(&cx, |s, _| format!("{:?}", panel(s.session())));
     assert!(text.contains("BackOff"), "{text}");
     assert!(!text.contains("sentinel"), "{text}");
+
+    let stopped = ContainerState {
+        last: Some(Ended {
+            message: Quoted("sentinel-secret-value".into()),
+            ..killed("OOMKilled")
+        }),
+        ..container("app", Now::Unknown)
+    };
+    let state = PodState {
+        containers: vec![stopped],
+        ..Default::default()
+    };
+    let text = format!("{:?}", body(&with_state(&shell, &cx, Some(state))));
+    assert!(text.contains("OOMKilled"), "{text}");
+    assert!(!text.contains("sentinel"), "{text}");
 }
 
 #[gpui_kit::test]
@@ -2082,17 +2097,654 @@ async fn page_keys_reach_the_last_event(cx: &mut TestAppContext) {
     assert_eq!(details_offset(&shell, &cx), end, "the table has the keys");
 
     focus(&shell, &mut cx, |s| s.details_focus());
-    for _ in 0..=pages {
+    // More than came down: that began at the link, below the state of the Pod.
+    for _ in 0..100 {
+        if details_offset(&shell, &cx) == px(0.) {
+            break;
+        }
         cx.simulate_keystrokes("pageup");
+        cx.run_until_parked();
     }
-    cx.run_until_parked();
     assert_eq!(details_offset(&shell, &cx), px(0.));
 }
 
 #[gpui_kit::test]
 async fn a_panel_that_fits_offers_no_scrolling(cx: &mut TestAppContext) {
     let (shell, mut cx, _) = at_pod(cx, vec![]).await;
-    cx.simulate_resize(gpui_kit::size(px(1200.), px(1000.)));
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(1400.)));
     cx.run_until_parked();
     assert!(!offers_scrolling(&shell, &mut cx));
+}
+
+// ---- the state of a Pod ----------------------------------------------------
+
+const AT: i64 = 10_000;
+
+fn condition(kind: &str, status: &str) -> Condition {
+    Condition {
+        kind: kind.into(),
+        status: status.into(),
+        reason: String::new(),
+        message: Quoted::default(),
+        since: None,
+    }
+}
+
+fn container(name: &str, now: Now) -> ContainerState {
+    ContainerState {
+        name: name.into(),
+        kind: ContainerKind::Regular,
+        sidecar: false,
+        ready: false,
+        restarts: 0,
+        now,
+        last: None,
+    }
+}
+
+/// Killed two minutes ago after 40 s.
+fn killed(reason: &str) -> Ended {
+    Ended {
+        reason: reason.into(),
+        message: Quoted::default(),
+        exit_code: Some(137),
+        signal: None,
+        started: Some(AT - 160),
+        finished: Some(AT - 120),
+    }
+}
+
+fn waiting(reason: &str) -> Now {
+    Now::Waiting {
+        reason: reason.into(),
+        message: Quoted::default(),
+    }
+}
+
+/// The title, and then each line; a message stands in quotes.
+fn said(item: &StateItem) -> Vec<String> {
+    let lines = state_lines(item, AT).into_iter().map(|line| match line {
+        Line::Facts(text) => text,
+        Line::Message(text) => format!("{text:?}"),
+    });
+    [state_title(item)].into_iter().chain(lines).collect()
+}
+
+fn of_condition(condition: &Condition) -> StateItem {
+    StateItem::Condition(condition.clone())
+}
+
+fn of_container(container: &ContainerState) -> StateItem {
+    StateItem::Container(container.clone())
+}
+
+#[test]
+fn a_condition_says_what_why_and_since_when() {
+    let full = Condition {
+        reason: "Unschedulable".into(),
+        message: Quoted("0/3 nodes are available".into()),
+        since: Some(9_700),
+        ..condition("PodScheduled", "False")
+    };
+    let title = "PodScheduled: False";
+    assert_eq!(
+        said(&of_condition(&full)),
+        [
+            title,
+            "Unschedulable, since 5m ago",
+            "\"0/3 nodes are available\""
+        ]
+    );
+    let bare = Condition {
+        message: Quoted::default(),
+        ..full
+    };
+    let unexplained = Condition {
+        reason: String::new(),
+        ..bare.clone()
+    };
+    assert_eq!(said(&of_condition(&unexplained)), [title, "since 5m ago"]);
+    let undated = Condition {
+        since: None,
+        ..bare
+    };
+    assert_eq!(said(&of_condition(&undated)), [title, "Unschedulable"]);
+    let neither = condition("PodScheduled", "False");
+    assert_eq!(said(&of_condition(&neither)), [title]);
+}
+
+#[test]
+fn a_container_says_how_it_is_and_why_it_stopped() {
+    let ended = |reason: &str, exit_code, signal| {
+        Now::Ended(Ended {
+            exit_code,
+            signal,
+            started: None,
+            finished: None,
+            ..killed(reason)
+        })
+    };
+    let running = Now::Running { since: Some(9_700) };
+    for (now, expected) in [
+        (Now::NotStarted, vec!["app: Not started"]),
+        (Now::Unknown, vec!["app: State unknown"]),
+        (waiting(""), vec!["app: Waiting"]),
+        (waiting("CrashLoopBackOff"), vec!["app: CrashLoopBackOff"]),
+        (
+            running.clone(),
+            vec!["app: Running", "not ready, since 5m ago"],
+        ),
+        (
+            ended("OOMKilled", Some(137), Some(9)),
+            vec!["app: OOMKilled", "Stopped: exit code 137, signal 9"],
+        ),
+        (
+            ended("", Some(137), Some(9)),
+            vec!["app: Signal 9", "Stopped: exit code 137, signal 9"],
+        ),
+        (
+            ended("", Some(1), None),
+            vec!["app: Exit code 1", "Stopped: exit code 1"],
+        ),
+        (
+            ended("", None, None),
+            vec!["app: Stopped", "Stopped: exit code unknown"],
+        ),
+    ] {
+        assert_eq!(said(&of_container(&container("app", now))), expected);
+    }
+
+    for (kind, sidecar, restarts, facts) in [
+        (ContainerKind::Regular, false, 0, "not ready, since 5m ago"),
+        (
+            ContainerKind::Regular,
+            false,
+            1,
+            "not ready, since 5m ago, 1 restart",
+        ),
+        (ContainerKind::Init, false, 0, "init, since 5m ago"),
+        (
+            ContainerKind::Init,
+            true,
+            14,
+            "sidecar, not ready, since 5m ago, 14 restarts",
+        ),
+        (
+            ContainerKind::Ephemeral,
+            false,
+            0,
+            "ephemeral, since 5m ago",
+        ),
+    ] {
+        let container = ContainerState {
+            kind,
+            sidecar,
+            restarts,
+            ..container("app", running.clone())
+        };
+        assert_eq!(said(&of_container(&container))[1], facts);
+    }
+    let ready = ContainerState {
+        ready: true,
+        ..container("app", running)
+    };
+    assert_eq!(said(&of_container(&ready))[1], "since 5m ago");
+
+    let crashing = ContainerState {
+        restarts: 14,
+        last: Some(Ended {
+            message: Quoted("panic".into()),
+            ..killed("OOMKilled")
+        }),
+        ..container(
+            "app",
+            Now::Waiting {
+                reason: "CrashLoopBackOff".into(),
+                message: Quoted("back-off 5m0s".into()),
+            },
+        )
+    };
+    assert_eq!(
+        said(&of_container(&crashing)),
+        [
+            "app: CrashLoopBackOff",
+            "14 restarts",
+            "\"back-off 5m0s\"",
+            "Last stopped: OOMKilled, exit code 137, 2m ago, ran for <1m",
+            "\"panic\"",
+        ]
+    );
+    let unknown = |reason: &str| Ended {
+        exit_code: None,
+        started: None,
+        ..killed(reason)
+    };
+    let twice = ContainerState {
+        last: Some(unknown("OOMKilled")),
+        ..container("app", Now::Ended(unknown("Error")))
+    };
+    assert_eq!(
+        said(&of_container(&twice)),
+        [
+            "app: Error",
+            "Stopped: exit code unknown, 2m ago",
+            "Last stopped: OOMKilled, exit code unknown, 2m ago",
+        ]
+    );
+    assert_eq!(
+        state_level(&of_container(&twice), "Running"),
+        Level::Warning
+    );
+}
+
+#[test]
+fn an_unknown_state_still_says_why_it_last_stopped() {
+    let app = of_container(&ContainerState {
+        restarts: 3,
+        last: Some(killed("Error")),
+        ..container("app", Now::Unknown)
+    });
+    assert_eq!(
+        said(&app),
+        [
+            "app: State unknown",
+            "3 restarts",
+            "Last stopped: Error, exit code 137, 2m ago, ran for <1m",
+        ]
+    );
+    assert_eq!(state_level(&app, "Running"), Level::Neutral);
+}
+
+#[test]
+fn levels_of_a_pod_that_failed_and_one_that_finished() {
+    use Level::{Bad, Good, Neutral, Warning};
+    for kind in [
+        "PodScheduled",
+        "Initialized",
+        "ContainersReady",
+        "Ready",
+        "PodReadyToStartContainers",
+    ] {
+        for (status, level) in [("True", Good), ("False", Warning), ("Unknown", Warning)] {
+            assert_eq!(
+                state_level(&of_condition(&condition(kind, status)), "Running"),
+                level
+            );
+        }
+        let finished = Condition {
+            reason: "PodCompleted".into(),
+            ..condition(kind, "False")
+        };
+        assert_eq!(state_level(&of_condition(&finished), "Running"), Neutral);
+    }
+    for (kind, status, level) in [
+        ("DisruptionTarget", "True", Warning),
+        ("DisruptionTarget", "False", Neutral),
+        ("example.com/gate", "False", Neutral),
+        ("example.com/gate", "True", Neutral),
+    ] {
+        assert_eq!(
+            state_level(&of_condition(&condition(kind, status)), "Running"),
+            level
+        );
+    }
+
+    let ended = |exit_code| {
+        Now::Ended(Ended {
+            exit_code,
+            ..killed("Error")
+        })
+    };
+    let running = Now::Running { since: None };
+    for (now, level) in [
+        (Now::NotStarted, Neutral),
+        (Now::Unknown, Neutral),
+        (waiting(""), Neutral),
+        (waiting("ContainerCreating"), Neutral),
+        (waiting("PodInitializing"), Neutral),
+        (waiting("ImagePullBackOff"), Bad),
+        (running.clone(), Warning),
+        (ended(Some(0)), Neutral),
+        (ended(Some(1)), Bad),
+        (ended(None), Warning),
+    ] {
+        assert_eq!(
+            state_level(&of_container(&container("app", now)), "Running"),
+            level
+        );
+    }
+    for (kind, sidecar, ready, level) in [
+        (ContainerKind::Regular, false, true, Good),
+        (ContainerKind::Init, true, true, Good),
+        (ContainerKind::Init, true, false, Warning),
+        (ContainerKind::Init, false, false, Neutral),
+        (ContainerKind::Ephemeral, false, false, Neutral),
+    ] {
+        let container = ContainerState {
+            kind,
+            sidecar,
+            ready,
+            ..container("app", running.clone())
+        };
+        assert_eq!(state_level(&of_container(&container), "Running"), level);
+    }
+}
+
+/// The snapshot on screen, of a Pod in this `state`.
+fn with_state(
+    shell: &Entity<Shell>,
+    cx: &VisualTestContext,
+    state: Option<PodState>,
+) -> DetailState {
+    let DetailState::Ready {
+        mut snapshot,
+        branches,
+    } = with_events(shell, cx, Events::default())
+    else {
+        unreachable!()
+    };
+    snapshot.source.pod.as_mut().expect("a Pod").state = state;
+    DetailState::Ready { snapshot, branches }
+}
+
+#[gpui_kit::test]
+async fn a_pod_reason_may_be_missing_or_unknown(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![]).await;
+    let first = |phase: &str, reason: &str, message: &str| {
+        let state = PodState {
+            phase: phase.into(),
+            reason: reason.into(),
+            message: Quoted(message.into()),
+            ..Default::default()
+        };
+        match body(&with_state(&shell, &cx, Some(state))).remove(0) {
+            Item::State(level, item) => Some((said(&item), level)),
+            Item::Heading(_) => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    let said = |lines: &[&str], level| {
+        let lines = lines.iter().map(|line| line.to_string());
+        Some((lines.collect::<Vec<_>>(), level))
+    };
+    assert_eq!(first("Running", "", ""), None);
+    assert_eq!(
+        first("Running", "", "low"),
+        said(&["Pod status", "\"low\""], Level::Neutral)
+    );
+    assert_eq!(
+        first("Running", "Other", ""),
+        said(&["Other"], Level::Neutral)
+    );
+    assert_eq!(first("Failed", "Other", ""), said(&["Other"], Level::Bad));
+    for phase in ["Failed", "Running"] {
+        assert_eq!(
+            first(phase, "Evicted", "low"),
+            said(&["Evicted", "\"low\""], Level::Bad)
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn the_state_comes_before_the_links(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![]).await;
+    let evicted = with_state(
+        &shell,
+        &cx,
+        Some(PodState {
+            phase: "Failed".into(),
+            reason: "Evicted".into(),
+            conditions: vec![condition("Ready", "False")],
+            containers: vec![container("app", Now::Unknown)],
+            ..Default::default()
+        }),
+    );
+    let titles: Vec<_> = body(&evicted)
+        .iter()
+        .take(6)
+        .map(|item| match item {
+            Item::Heading(text) => text.clone(),
+            Item::State(_, item) => state_title(item),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "Evicted",
+            "Conditions",
+            "Ready: False",
+            "Containers",
+            "app: State unknown",
+            "Mounts ConfigMaps"
+        ]
+    );
+    assert_eq!(links(&evicted), links(&with_state(&shell, &cx, None)));
+    assert_eq!(links(&evicted).len(), 2);
+}
+
+#[gpui_kit::test]
+async fn a_pod_without_a_state_says_so(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = at_pod(cx, vec![]).await;
+    let items = body(&with_state(&shell, &cx, None));
+    let text = "Incomplete: the state of this Pod could not be read";
+    assert_eq!(items[0], Item::Note(Level::Warning, text.into()));
+    assert_eq!(items[1], Item::Heading("Mounts ConfigMaps".into()));
+
+    let items = body(&with_state(&shell, &cx, Some(PodState::default())));
+    assert_eq!(items[0], Item::Heading("Conditions".into()));
+    let text = "No conditions reported";
+    assert_eq!(items[1], Item::Note(Level::Neutral, text.into()));
+
+    focus_table(&shell, &mut cx);
+    shell.update(&mut cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let found = items.iter().find(|r| r.plural == "deployments");
+        let deployments = found.unwrap().clone();
+        shell.select(deployments, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(texts(&shell, &cx)[0], "Owns ReplicaSets");
+}
+
+/// Gives the opened Pod this `state` the next time it is read.
+fn set_state(
+    shell: &Entity<Shell>,
+    cx: &VisualTestContext,
+    cluster: &MockCluster,
+    state: PodState,
+) {
+    let DetailState::Ready { snapshot, .. } = with_state(shell, cx, Some(state)) else {
+        unreachable!()
+    };
+    cluster.set_facts(Kind::Pod, vec![snapshot.source]);
+}
+
+/// Ten containers that each say a lot, in a small window.
+async fn at_long_pod(cx: &mut TestAppContext) -> (Entity<Shell>, VisualTestContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let containers = (0..10).map(|ix| ContainerState {
+        last: Some(Ended {
+            message: Quoted("x".repeat(1024)),
+            ..killed("Error")
+        }),
+        ..container(&format!("c{ix}"), waiting("CrashLoopBackOff"))
+    });
+    let state = PodState {
+        containers: containers.collect(),
+        ..Default::default()
+    };
+    set_state(&shell, &cx, &cluster, state);
+    cx.simulate_resize(gpui_kit::size(px(640.), px(480.)));
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    (shell, cx)
+}
+
+/// Whether the ConfigMap's link is wholly in view.
+fn link_in_view(cx: &mut VisualTestContext) -> bool {
+    let list = cx.debug_bounds("details-items").unwrap();
+    let link = cx.debug_bounds("link-ConfigMap checkout-config").unwrap();
+    link.top() >= list.top() && link.bottom() <= list.bottom()
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_link_below_a_long_state_can_be_reached(cx: &mut TestAppContext) {
+    let (shell, mut cx) = at_long_pod(cx).await;
+    let list = cx.debug_bounds("details-items").unwrap();
+    let link = cx.debug_bounds("link-ConfigMap checkout-config").unwrap();
+    assert!(link.top() > list.bottom(), "it starts out of view");
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        link_highlight(&shell, &cx).as_deref(),
+        Some("checkout-config")
+    );
+    assert!(link_in_view(&mut cx));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_long_message_can_be_read_to_its_end(cx: &mut TestAppContext) {
+    let (_shell, mut cx) = at_long_pod(cx).await;
+    let details = cx.debug_bounds("details").unwrap();
+    let mut above = px(f32::MIN);
+    for ix in 0..10 {
+        let row: &'static str = format!("container-c{ix}").leak();
+        let message: &'static str = format!("container-message-c{ix}").leak();
+        let row = cx.debug_bounds(row).unwrap();
+        let message = cx.debug_bounds(message).unwrap();
+        assert!(message.size.height > px(100.), "{message:?}");
+        assert!(message.top() >= row.top() && message.bottom() <= row.bottom());
+        assert!(message.left() >= details.left() && message.right() <= details.right());
+        assert!(row.top() >= above, "over the one before it");
+        above = row.bottom();
+    }
+    let below = |cx: &mut VisualTestContext| {
+        let list = cx.debug_bounds("details-items").unwrap();
+        cx.debug_bounds("container-message-c9").unwrap().bottom() > list.bottom()
+    };
+    assert!(below(&mut cx));
+    let mut pages = 0;
+    while below(&mut cx) && pages < 100 {
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        pages += 1;
+    }
+    assert!(!below(&mut cx), "{pages} pages");
+}
+
+#[gpui_kit::test]
+async fn refresh_reads_the_state_again(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let of = |now| PodState {
+        containers: vec![container("app", now)],
+        ..Default::default()
+    };
+    let has = |shell: &Entity<Shell>, cx: &VisualTestContext, title: &str| {
+        texts(shell, cx).iter().any(|text| text == title)
+    };
+    set_state(&shell, &cx, &cluster, of(waiting("CrashLoopBackOff")));
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert!(has(&shell, &cx, "app: CrashLoopBackOff"));
+
+    set_state(&shell, &cx, &cluster, of(Now::Running { since: None }));
+    assert!(has(&shell, &cx, "app: CrashLoopBackOff"), "a snapshot");
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert!(has(&shell, &cx, "app: Running"));
+    assert!(!has(&shell, &cx, "app: CrashLoopBackOff"));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn refresh_keeps_the_link_when_the_list_above_it_grows(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    cx.simulate_resize(gpui_kit::size(px(640.), px(480.)));
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let highlighted = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, _| s.highlighted_link().map(|l| l.uid.clone()))
+    };
+    let link = highlighted(&cx).expect("a link");
+    assert!(link_in_view(&mut cx));
+
+    let state = |conditions: usize| PodState {
+        conditions: (0..conditions)
+            .map(|ix| Condition {
+                message: Quoted("x".repeat(1024)),
+                ..condition(&format!("Gate{ix}"), "False")
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for conditions in [6, 0] {
+        set_state(&shell, &cx, &cluster, state(conditions));
+        cx.simulate_keystrokes("r");
+        cx.run_until_parked();
+        assert_eq!(highlighted(&cx).as_ref(), Some(&link));
+        assert!(link_in_view(&mut cx), "{conditions} conditions");
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let opened = shell.read_with(&cx, |s, _| {
+        s.session().detail().map(|d| d.source().uid.clone())
+    });
+    assert_eq!(opened, Some(link));
+}
+
+/// The kubelet stops the sandbox of a finished Pod, and the sidecars with it.
+#[test]
+fn a_pod_that_succeeded_needs_no_attention() {
+    let sandbox = of_condition(&condition("PodReadyToStartContainers", "False"));
+    assert_eq!(state_level(&sandbox, "Running"), Level::Warning);
+    assert_eq!(state_level(&sandbox, "Succeeded"), Level::Neutral);
+    let scheduled = of_condition(&condition("PodScheduled", "True"));
+    assert_eq!(state_level(&scheduled, "Succeeded"), Level::Good);
+
+    let stopped = |kind, sidecar, exit_code| {
+        let ended = Ended {
+            exit_code,
+            ..killed("Error")
+        };
+        of_container(&ContainerState {
+            kind,
+            sidecar,
+            ..container("proxy", Now::Ended(ended))
+        })
+    };
+    let sidecar = |exit_code| stopped(ContainerKind::Init, true, exit_code);
+    assert_eq!(state_level(&sidecar(Some(143)), "Failed"), Level::Bad);
+    assert_eq!(
+        state_level(&sidecar(Some(143)), "Succeeded"),
+        Level::Neutral
+    );
+    assert_eq!(state_level(&sidecar(None), "Succeeded"), Level::Warning);
+
+    // Nothing stops the others from outside, so theirs is a failure of their own.
+    for kind in [
+        ContainerKind::Ephemeral,
+        ContainerKind::Regular,
+        ContainerKind::Init,
+    ] {
+        let failed = stopped(kind, false, Some(1));
+        assert_eq!(state_level(&failed, "Succeeded"), Level::Bad, "{kind:?}");
+        let done = stopped(kind, false, Some(0));
+        assert_eq!(state_level(&done, "Succeeded"), Level::Neutral, "{kind:?}");
+    }
 }

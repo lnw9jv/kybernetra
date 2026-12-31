@@ -4,9 +4,11 @@ use futures::executor::block_on;
 use futures::{FutureExt, StreamExt};
 use kybernetra::catalog::Resource;
 use kybernetra::events::ObjectEvent;
+use kybernetra::pod::Now;
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{
-    Branch, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError, resolve,
+    Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot,
+    TopologyError, resolve,
 };
 use kybernetra_cluster::mock::{MockCluster, demo};
 use kybernetra_cluster::{Backend, Connector};
@@ -494,4 +496,51 @@ fn the_demo_explains_its_failing_pods() {
     assert!(unpulled[0].message.contains("registry.example/notifier"));
 
     assert!(of(Kind::Pod, "ledger-5c4b-fghij").is_empty());
+}
+
+#[test]
+fn the_demo_says_why_a_pod_does_not_run() {
+    let f = staging();
+    let of = |name: &str| {
+        let row = f.row(Kind::Pod, name);
+        let snapshot = f.topology_with(row, &f.catalog).unwrap();
+        let state = snapshot.source.pod.unwrap().state.expect("a state");
+        let ready = state.conditions.iter().find(|c| c.kind == "Ready").unwrap();
+        let ready = ready.status == "True";
+        let mut rows = f.backend.watch(&f.resource(Kind::Pod), Some("payments"));
+        let Some(WatchUpdate::Snapshot(rows)) = block_on(rows.next()) else {
+            panic!("no snapshot")
+        };
+        let row = rows.into_iter().find(|row| row.name == name).unwrap();
+        let health = row.health.unwrap();
+        assert_eq!(ready, health.ready == health.desired, "as in the table");
+        (ready, state.containers)
+    };
+
+    let (ready, containers) = of("refunds-9c6f-x8vzt");
+    assert!(!ready);
+    let [app] = &containers[..] else {
+        panic!("{containers:?}")
+    };
+    assert!(matches!(&app.now, Now::Waiting { reason, .. } if reason == "CrashLoopBackOff"));
+    assert_eq!((app.name.as_str(), app.restarts), ("app", 14));
+    let last = app.last.as_ref().unwrap();
+    assert_eq!((last.reason.as_str(), last.exit_code), ("Error", Some(1)));
+    assert_eq!(last.message.0, "panic: cannot reach ledger");
+
+    let (ready, containers) = of("notifier-58cc-m4wlt");
+    assert!(!ready);
+    let app = &containers[0];
+    assert!(matches!(&app.now, Now::Waiting { reason, .. } if reason == "ImagePullBackOff"));
+    assert_eq!((app.restarts, &app.last), (0, &None));
+
+    let (ready, containers) = of("checkout-7d9f-abcde");
+    assert!(ready);
+    let [migrate, app] = &containers[..] else {
+        panic!("{containers:?}")
+    };
+    assert_eq!(migrate.kind, ContainerKind::Init);
+    assert!(matches!(&migrate.now, Now::Ended(ended) if ended.reason == "Completed"));
+    assert!(matches!(app.now, Now::Running { .. }));
+    assert_eq!((app.ready, app.restarts), (true, 2));
 }

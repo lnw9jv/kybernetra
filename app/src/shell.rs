@@ -13,11 +13,11 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Theme, h_flex, v_flex};
 use gpui_kit::{
-    Action, Animation, AnimationExt as _, App, AppContext as _, Bounds, ClickEvent, Context, Div,
-    Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    KeyBinding, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement as _, Pixels, Rems, Render, ScrollHandle, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    Action, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent,
+    Context, Div, Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Rems, Render, ScrollHandle,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
     UniformListScrollHandle, Window, WindowBackgroundAppearance, actions, canvas, div, point,
     prelude::FluentBuilder as _, px, relative, rgb, uniform_list,
 };
@@ -50,7 +50,7 @@ use crate::table_tools::{
 use crate::tabs::{MAX_TERMINALS, Tabs};
 use crate::terminal::{ContainerPick, TerminalEvent, TerminalView};
 use crate::theme::{palette, selected};
-use crate::topology::{self as view, Item, SNAPSHOT_NOTE};
+use crate::topology::{self as view, Item, SNAPSHOT_NOTE, StateItem};
 use crate::ui::{SMALL, TEXT, button, icon_button, keep_end, note, once, symbol};
 use crate::yaml::{Leave, Stage, YamlPane, YamlSummary};
 
@@ -505,8 +505,8 @@ pub struct Shell {
     sidebar_scroll: ScrollHandle,
     /// The list height last drawn; a change (window resize) rescrolls to the highlight.
     picker_room: Cell<Pixels>,
-    /// Set by Refresh: scroll the highlighted link into view once the new
-    /// snapshot is shown, because items may have been added above it.
+    /// Set by the arrows and by Refresh: scroll the highlighted link into view
+    /// when it is next drawn. After Refresh, items may have been added above it.
     scroll_link: Cell<bool>,
     /// Where focus was when the picker opened; a cancel gives it back.
     picker_return: Option<FocusHandle>,
@@ -566,6 +566,44 @@ pub(crate) fn mark<E: Styled>(row: E, has_keys: bool, cx: &App) -> E {
     } else {
         row.bg(theme.muted)
     }
+}
+
+/// Something the cluster reported: a symbol, a title, and the lines under it.
+fn entry(
+    kind: &str,
+    name: &str,
+    level: Level,
+    title: String,
+    lines: Vec<view::Line>,
+    cx: &App,
+) -> AnyElement {
+    let selector = format!("{kind}-{name}");
+    let message = format!("{kind}-message-{name}");
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .debug_selector(move || selector)
+        .items_start()
+        .gap(px(6.))
+        .px(px(14.))
+        .py_1()
+        .child(div().flex_none().pt(px(5.)).child(symbol(level, cx)))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(title)
+                .children(lines.into_iter().map(|line| {
+                    let message = message.clone();
+                    let line_of = div().text_size(px(12.));
+                    match line {
+                        view::Line::Facts(text) => line_of.text_color(muted).child(text),
+                        view::Line::Message(text) => {
+                            line_of.debug_selector(move || message).child(text)
+                        }
+                    }
+                })),
+        )
+        .into_any_element()
 }
 
 /// Where `target` sits among the panel's items.
@@ -1772,15 +1810,8 @@ impl Shell {
         let Some(next) = Self::step(current, links.len(), down) else {
             return;
         };
-        let target = links[next].clone();
-        if let Some(item) = self
-            .session
-            .detail()
-            .and_then(|detail| link_index(&view::relationships(detail), &target))
-        {
-            self.details_scroll.scroll_to_item(item);
-        }
-        self.link_highlight = Some(target);
+        self.link_highlight = Some(links[next].clone());
+        self.scroll_link.set(true); // drawing knows where it is
         cx.notify();
     }
 
@@ -3487,7 +3518,7 @@ impl Shell {
             .collect();
         let snapshot = self.session.shown_detail();
         let highlighted = self.highlighted_link();
-        // After Refresh, keep the highlighted link in view once its snapshot is shown.
+        // While loading there is no link yet to scroll to.
         if self.scroll_link.get() && !matches!(self.session.detail(), Some(DetailState::Loading(_)))
         {
             if let Some(ix) = highlighted.and_then(|target| link_index(&panel.body, target)) {
@@ -3519,40 +3550,21 @@ impl Shell {
                 .child(div().flex_1().min_w_0().child(text.clone()))
                 .into_any_element(),
             Item::Event(event) => {
-                let (row, message) = (event.name.clone(), event.name.clone());
-                h_flex()
-                    .debug_selector(move || format!("event-{row}"))
-                    .items_start()
-                    .gap(px(6.))
-                    .px(px(14.))
-                    .py_1()
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(px(5.))
-                            .child(symbol(view::event_level(event), cx)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(view::event_title(event))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(muted)
-                                    .child(view::event_facts(event, now())),
-                            )
-                            .when(!event.message.is_empty(), |text| {
-                                text.child(
-                                    div()
-                                        .debug_selector(move || format!("event-message-{message}"))
-                                        .text_size(px(12.))
-                                        .child(event.message.clone()),
-                                )
-                            }),
-                    )
-                    .into_any_element()
+                let mut lines = vec![view::Line::Facts(view::event_facts(event, now()))];
+                if !event.message.is_empty() {
+                    lines.push(view::Line::Message(event.message.clone()));
+                }
+                let (level, title) = (view::event_level(event), view::event_title(event));
+                entry("event", &event.name, level, title, lines, cx)
+            }
+            Item::State(level, item) => {
+                let (kind, name) = match &**item {
+                    StateItem::Pod { .. } => ("pod", "reason"),
+                    StateItem::Condition(condition) => ("condition", condition.kind.as_str()),
+                    StateItem::Container(container) => ("container", container.name.as_str()),
+                };
+                let lines = view::state_lines(item, now());
+                entry(kind, name, *level, view::state_title(item), lines, cx)
             }
             Item::Link {
                 target,

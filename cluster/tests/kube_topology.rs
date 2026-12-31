@@ -12,9 +12,11 @@ use kube::Client;
 use kube::client::Body;
 use kybernetra::catalog::Resource;
 use kybernetra::events::ObjectEvent;
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
-    Branch, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError, resolve,
+    Branch, ContainerKind, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError,
+    resolve,
 };
 use kybernetra_cluster::Backend;
 use kybernetra_cluster::kube::KubeBackend;
@@ -1595,4 +1597,392 @@ async fn slow_pages_of_events_end_at_the_deadline() {
     assert_links(&snapshot);
     assert_eq!(event_names(&snapshot), ["e.3", "e.2", "e.1"]);
     assert_eq!(snapshot.events.issue, Some(IssueKind::Transient));
+}
+
+// ---- the state of a Pod ----------------------------------------------------
+
+/// A Pod with this spec and status, read together with its links.
+async fn state_of(spec: Value, status: Value) -> Snapshot {
+    let pod_body = json!({"apiVersion": "v1", "kind": "Pod",
+        "metadata": meta(POD_NAME, "p1", None), "spec": spec, "status": status});
+    let (client, _) = serve_with(move |path, _| match path {
+        POD => ok(pod_body.clone()),
+        CM => ok(meta_one(meta("checkout-config", "c1", None))),
+        SVC_LIST => services_reply(),
+        _ => err(404, "NotFound"),
+    });
+    run(client, pod(), catalog()).await.unwrap()
+}
+
+fn state(snapshot: &Snapshot) -> &PodState {
+    let pod = snapshot.source.pod.as_ref().expect("pod facts");
+    pod.state.as_ref().expect("a state")
+}
+
+fn one_container() -> Value {
+    json!({"nodeName": "node-b", "containers": [{"name": "app"}]})
+}
+
+/// `HH:MM:SS` on the day of [`NOON`].
+fn day(time: &str) -> String {
+    format!("2026-12-31T{time}Z")
+}
+
+fn quoted(text: &str) -> Quoted {
+    Quoted(text.into())
+}
+
+#[tokio::test]
+async fn an_unschedulable_pod_keeps_its_message() {
+    let snapshot = state_of(
+        json!({"containers": [{"name": "app"}, {"name": "proxy"}]}),
+        json!({"phase": "Pending", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+            "message": "0/3 nodes are available", "lastTransitionTime": day("12:00:00")}]}),
+    )
+    .await;
+    let state = state(&snapshot);
+    assert_eq!(
+        state.conditions,
+        [Condition {
+            kind: "PodScheduled".into(),
+            status: "False".into(),
+            reason: "Unschedulable".into(),
+            message: quoted("0/3 nodes are available"),
+            since: Some(NOON),
+        }]
+    );
+    let containers: Vec<_> = state
+        .containers
+        .iter()
+        .map(|c| (c.name.as_str(), &c.now))
+        .collect();
+    assert_eq!(
+        containers,
+        [("app", &Now::NotStarted), ("proxy", &Now::NotStarted)]
+    );
+    assert_eq!(state.phase, "Pending");
+}
+
+#[tokio::test]
+async fn a_state_that_is_missing_is_unknown() {
+    let snapshot = state_of(
+        json!({"nodeName": "node-b", "containers": [{"name": "app"}, {"name": "proxy"}]}),
+        json!({"containerStatuses": [{"name": "app", "restartCount": 3, "ready": false,
+            "lastState": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}]}),
+    )
+    .await;
+    let [app, proxy] = &state(&snapshot).containers[..] else {
+        panic!("two containers")
+    };
+    assert_eq!((&app.now, app.restarts), (&Now::Unknown, 3));
+    assert_eq!(app.last.as_ref().unwrap().reason, "OOMKilled");
+    assert_eq!((&proxy.now, &proxy.last), (&Now::Unknown, &None));
+
+    let snapshot = state_of(
+        json!({"containers": [{"name": "app"}]}),
+        json!({"containerStatuses": [{"name": "app", "state": {}}]}),
+    )
+    .await;
+    assert_eq!(state(&snapshot).containers[0].now, Now::Unknown);
+}
+
+#[tokio::test]
+async fn every_kind_of_container_has_its_own_state() {
+    let snapshot = state_of(
+        json!({"nodeName": "node-b",
+            "containers": [{"name": "app"}],
+            "initContainers": [{"name": "migrate"}, {"name": "proxy", "restartPolicy": "Always"}],
+            "ephemeralContainers": [{"name": "debug"}]}),
+        json!({"phase": "Running",
+            "initContainerStatuses": [
+                {"name": "proxy", "ready": true, "restartCount": 1,
+                    "state": {"running": {"startedAt": day("12:01:00")}}},
+                {"name": "migrate", "ready": true, "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 0, "reason": "Completed",
+                        "startedAt": day("12:00:00"), "finishedAt": day("12:00:30")}}}],
+            "containerStatuses": [{"name": "app", "ready": false, "restartCount": 14,
+                "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off"}},
+                "lastState": {"terminated": {"exitCode": 137, "signal": 9, "reason": "OOMKilled",
+                    "startedAt": day("12:02:00"), "finishedAt": day("12:03:00")}}}],
+            "ephemeralContainerStatuses": [{"name": "debug", "ready": false, "restartCount": 0,
+                "state": {"running": {"startedAt": day("12:04:00")}}}]}),
+    )
+    .await;
+    let container = |name: &str, kind, now| ContainerState {
+        name: name.into(),
+        kind,
+        sidecar: false,
+        ready: false,
+        restarts: 0,
+        now,
+        last: None,
+    };
+    let migrated = Ended {
+        reason: "Completed".into(),
+        message: quoted(""),
+        exit_code: Some(0),
+        signal: None,
+        started: Some(NOON),
+        finished: Some(NOON + 30),
+    };
+    let killed = Ended {
+        reason: "OOMKilled".into(),
+        exit_code: Some(137),
+        signal: Some(9),
+        started: Some(NOON + 120),
+        finished: Some(NOON + 180),
+        ..migrated.clone()
+    };
+    let running = |after: i64| Now::Running {
+        since: Some(NOON + after),
+    };
+    let waiting = Now::Waiting {
+        reason: "CrashLoopBackOff".into(),
+        message: quoted("back-off"),
+    };
+    assert_eq!(
+        state(&snapshot).containers,
+        [
+            ContainerState {
+                ready: true,
+                ..container("migrate", ContainerKind::Init, Now::Ended(migrated))
+            },
+            ContainerState {
+                sidecar: true,
+                ready: true,
+                restarts: 1,
+                ..container("proxy", ContainerKind::Init, running(60))
+            },
+            ContainerState {
+                restarts: 14,
+                last: Some(killed),
+                ..container("app", ContainerKind::Regular, waiting)
+            },
+            container("debug", ContainerKind::Ephemeral, running(240)),
+        ]
+    );
+}
+
+/// The library reads a missing exit code as 0, which would be a success.
+#[tokio::test]
+async fn a_missing_exit_code_is_not_zero() {
+    let ended = |code: Option<Value>| {
+        let mut ended = json!({"reason": "Error", "finishedAt": day("12:00:00")});
+        if let Some(code) = code {
+            ended["exitCode"] = code;
+        }
+        json!({"terminated": ended})
+    };
+    for (code, expected) in [
+        (None, None),
+        (Some(Value::Null), None),
+        (Some(json!(0)), Some(0)),
+    ] {
+        let status = json!({"containerStatuses": [{"name": "app",
+            "state": ended(code.clone()), "lastState": ended(code)}]});
+        let snapshot = state_of(one_container(), status).await;
+        let app = &state(&snapshot).containers[0];
+        let Now::Ended(now) = &app.now else {
+            panic!("{app:?}")
+        };
+        for ended in [now, app.last.as_ref().unwrap()] {
+            assert_eq!(ended.exit_code, expected);
+            assert_eq!(ended.reason, "Error");
+            assert_eq!(ended.finished, Some(NOON));
+        }
+    }
+
+    let snapshot = state_of(
+        json!({"nodeName": "node-b", "containers": [{"name": "app"}, {"name": "proxy"}]}),
+        json!({"containerStatuses": [
+            {"name": "proxy", "state": ended(None)},
+            {"name": "app", "state": ended(Some(json!(2)))}]}),
+    )
+    .await;
+    let codes = state(&snapshot).containers.iter().map(|c| match &c.now {
+        Now::Ended(ended) => ended.exit_code,
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(codes.collect::<Vec<_>>(), [Some(2), None]);
+}
+
+#[tokio::test]
+async fn a_condition_is_dated_by_its_last_transition() {
+    let snapshot = state_of(
+        one_container(),
+        json!({"conditions": [
+            {"type": "Ready", "status": "True",
+                "lastProbeTime": day("12:05:00"), "lastTransitionTime": day("12:00:00")},
+            {"type": "Initialized", "status": "True", "lastProbeTime": day("12:05:00")}]}),
+    )
+    .await;
+    let since: Vec<_> = state(&snapshot)
+        .conditions
+        .iter()
+        .map(|c| c.since)
+        .collect();
+    assert_eq!(since, [Some(NOON), None]);
+}
+
+#[tokio::test]
+async fn an_evicted_pod_says_why() {
+    let text = "The node was low on resource: memory.";
+    let status = json!({"phase": "Failed", "reason": "Evicted", "message": text});
+    let snapshot = state_of(one_container(), status).await;
+    let evicted = state(&snapshot);
+    assert_eq!(evicted.phase, "Failed");
+    assert_eq!(evicted.reason, "Evicted");
+    assert_eq!(evicted.message, quoted(text));
+
+    let snapshot = state_of(one_container(), json!({"message": text})).await;
+    let unnamed = state(&snapshot);
+    assert_eq!(
+        (unnamed.reason.as_str(), &unnamed.message.0[..]),
+        ("", text)
+    );
+}
+
+#[tokio::test]
+async fn a_long_reason_is_cut() {
+    for (length, shown) in [
+        (128, "é".repeat(128)),
+        (129, format!("{}\u{2026}", "é".repeat(128))),
+    ] {
+        let reason = "é".repeat(length);
+        let snapshot = state_of(
+            one_container(),
+            json!({"reason": reason,
+                "conditions": [{"type": "Ready", "status": "False", "reason": reason}],
+                "containerStatuses": [{"name": "app",
+                    "state": {"waiting": {"reason": reason}},
+                    "lastState": {"terminated": {"exitCode": 1, "reason": reason}}}]}),
+        )
+        .await;
+        let state = state(&snapshot);
+        let app = &state.containers[0];
+        let Now::Waiting {
+            reason: waiting, ..
+        } = &app.now
+        else {
+            panic!("{app:?}")
+        };
+        let last = &app.last.as_ref().unwrap().reason;
+        for reason in [&state.reason, &state.conditions[0].reason, waiting, last] {
+            assert_eq!(*reason, shown);
+        }
+    }
+}
+
+/// A crash ends with its cause, so the end is what is kept.
+#[tokio::test]
+async fn a_termination_message_keeps_its_end() {
+    let kept = "é".repeat(1024);
+    for (waits, waited, stopped, end) in [
+        (
+            "é".repeat(1025),
+            format!("{kept}\u{2026}"),
+            format!("a{kept}"),
+            format!("\u{2026}{kept}"),
+        ),
+        (kept.clone(), kept.clone(), kept.clone(), kept.clone()),
+        (
+            "a\n\u{1b}[31mb".into(),
+            "a\nb".into(),
+            "a\n\u{1b}[31mb\n".into(),
+            "a\nb".into(),
+        ),
+    ] {
+        let snapshot = state_of(
+            one_container(),
+            json!({"containerStatuses": [{"name": "app",
+                "state": {"waiting": {"message": waits}},
+                "lastState": {"terminated": {"exitCode": 1, "message": stopped}}}]}),
+        )
+        .await;
+        let app = &state(&snapshot).containers[0];
+        let Now::Waiting { message, .. } = &app.now else {
+            panic!("{app:?}")
+        };
+        assert_eq!(message.0, waited);
+        assert_eq!(app.last.as_ref().unwrap().message.0, end);
+    }
+}
+
+#[tokio::test]
+async fn debug_shows_no_message_of_a_container() {
+    let ended = json!({"terminated":
+        {"exitCode": 137, "reason": "OOMKilled", "message": SENTINEL}});
+    let snapshot = state_of(
+        json!({"nodeName": "node-b", "containers": [
+            {"name": "app", "command": [SENTINEL], "args": [SENTINEL],
+                "env": [{"name": "TOKEN", "value": SENTINEL}]},
+            {"name": "proxy"}]}),
+        json!({"message": SENTINEL,
+            "conditions": [{"type": "Ready", "status": "False", "message": SENTINEL}],
+            "containerStatuses": [
+                {"name": "app", "state": {"waiting": {"message": SENTINEL}}, "lastState": ended},
+                {"name": "proxy", "state": ended}]}),
+    )
+    .await;
+    assert_eq!(state(&snapshot).message, quoted(SENTINEL), "it is kept");
+    let text = format!("{snapshot:?}");
+    assert!(!text.contains(SENTINEL), "{text}");
+    assert!(text.contains("OOMKilled"), "{text}");
+}
+
+#[tokio::test]
+async fn a_status_that_does_not_parse_hides_no_link() {
+    let spec = json!({
+        "volumes": [{"name": "cfg", "configMap": {"name": "checkout-config"}}],
+        "containers": [{"name": "app",
+            "volumeMounts": [{"name": "cfg", "mountPath": "/etc/checkout"}]}]});
+    let broken = state_of(spec.clone(), json!({"containerStatuses": "x"})).await;
+    assert_eq!(broken.source.pod.as_ref().unwrap().state, None);
+    let absent = state_of(spec, Value::Null).await;
+    assert_eq!(state(&absent).containers[0].now, Now::NotStarted);
+    for snapshot in [broken, absent] {
+        let branches = resolve(&snapshot);
+        assert_eq!(names(&branches[0]), ["checkout-config"]);
+        assert_eq!(names(&branches[1]), ["checkout"]);
+    }
+}
+
+/// A list that is `null` is one that is empty, and hides nothing beside it.
+#[tokio::test]
+async fn status_lists_that_are_null_hide_nothing() {
+    let lists = json!({
+        "conditions": [{"type": "PodScheduled", "status": "False",
+            "message": "0/3 nodes are available"}],
+        "initContainerStatuses": null,
+        "containerStatuses": null,
+        "ephemeralContainerStatuses": null});
+    for (node, now) in [
+        (Value::Null, Now::NotStarted),
+        (json!("node-b"), Now::Unknown),
+    ] {
+        let spec = json!({"nodeName": node,
+            "initContainers": [{"name": "migrate"}],
+            "containers": [{"name": "app"}],
+            "ephemeralContainers": [{"name": "debug"}]});
+        let snapshot = state_of(spec, lists.clone()).await;
+        let state = state(&snapshot);
+        assert_eq!(
+            state.conditions[0].message,
+            quoted("0/3 nodes are available")
+        );
+        let containers = state.containers.iter().map(|c| (c.name.as_str(), &c.now));
+        assert_eq!(
+            containers.collect::<Vec<_>>(),
+            [("migrate", &now), ("app", &now), ("debug", &now)]
+        );
+    }
+
+    let unlisted = state_of(
+        one_container(),
+        json!({"phase": "Running", "conditions": null}),
+    )
+    .await;
+    assert!(state(&unlisted).conditions.is_empty());
+    assert_eq!(state(&unlisted).phase, "Running");
 }

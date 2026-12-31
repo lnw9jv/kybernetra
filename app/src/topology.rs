@@ -5,16 +5,16 @@ use std::collections::BTreeSet;
 
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::health::{Level, age};
+use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted};
 use kybernetra::session::{DetailState, Row, Session};
 use kybernetra::topology::{
-    Branch, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, TopologyError,
+    Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, TopologyError,
 };
 
 use crate::shell::failure_message;
 
 /// Shown with every loaded snapshot: nothing here updates by itself.
-pub const SNAPSHOT_NOTE: &str =
-    "Relationships and events were read when opened. Refresh to read them again.";
+pub const SNAPSHOT_NOTE: &str = "This list was read when opened. Refresh to read it again.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -28,6 +28,25 @@ pub enum Item {
     },
     /// Boxed as the target of a link is. Its Debug leaves the message out.
     Event(Box<ObjectEvent>),
+    State(Level, Box<StateItem>),
+}
+
+/// A part of the state of a Pod.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateItem {
+    /// What the cluster says about the Pod itself, for example that it was evicted.
+    Pod {
+        reason: String,
+        message: Quoted,
+    },
+    Condition(Condition),
+    Container(ContainerState),
+}
+
+/// What stands under a title. No Debug: a message may quote a container.
+pub enum Line {
+    Facts(String),
+    Message(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,16 +132,14 @@ fn issue_level(kind: IssueKind) -> Level {
 }
 
 pub fn body(state: &DetailState) -> Vec<Item> {
-    let mut items = relationships(state);
+    let mut items = before_events(state);
     if let DetailState::Ready { snapshot, .. } = state {
         items.extend(events(&snapshot.events));
     }
     items
 }
 
-/// The start of `body`, with every link at its place there. The events after it
-/// can be long, and an arrow key has no use for them.
-pub fn relationships(state: &DetailState) -> Vec<Item> {
+fn before_events(state: &DetailState) -> Vec<Item> {
     let note = |level, text: String| vec![Item::Note(level, text)];
     match state {
         DetailState::Loading(_) => note(Level::Neutral, "Loading\u{2026}".into()),
@@ -134,7 +151,10 @@ pub fn relationships(state: &DetailState) -> Vec<Item> {
             if branches.is_empty() {
                 return note(Level::Neutral, NO_RELATIONSHIPS.into());
             }
-            branches.iter().flat_map(|b| branch(kind, b)).collect()
+            let pod = snapshot.source.pod.iter();
+            pod.flat_map(|pod| pod_state(pod.state.as_ref()))
+                .chain(branches.iter().flat_map(|b| branch(kind, b)))
+                .collect()
         }
     }
 }
@@ -169,6 +189,188 @@ fn branch(source: Option<Kind>, branch: &Branch) -> Vec<Item> {
         items.push(Item::Note(Level::Neutral, "No matches".into()));
     }
     items
+}
+
+fn pod_state(state: Option<&PodState>) -> Vec<Item> {
+    let Some(state) = state else {
+        let text = "Incomplete: the state of this Pod could not be read";
+        return vec![Item::Note(Level::Warning, text.into())];
+    };
+    let item = |item| Item::State(state_level(&item, &state.phase), Box::new(item));
+    let mut items = vec![];
+    if !(state.reason.is_empty() && state.message.0.is_empty()) {
+        items.push(item(StateItem::Pod {
+            reason: state.reason.clone(),
+            message: state.message.clone(),
+        }));
+    }
+    items.push(Item::Heading("Conditions".into()));
+    if state.conditions.is_empty() {
+        let text = "No conditions reported";
+        items.push(Item::Note(Level::Neutral, text.into()));
+    }
+    let conditions = state.conditions.iter().cloned();
+    items.extend(conditions.map(|c| item(StateItem::Condition(c))));
+    items.push(Item::Heading("Containers".into()));
+    let containers = state.containers.iter().cloned();
+    items.extend(containers.map(|c| item(StateItem::Container(c))));
+    items
+}
+
+/// `phase` is that of the Pod.
+pub fn state_level(item: &StateItem, phase: &str) -> Level {
+    match item {
+        StateItem::Pod { reason, .. } => {
+            if reason == "Evicted" || phase == "Failed" {
+                Level::Bad
+            } else {
+                Level::Neutral
+            }
+        }
+        StateItem::Condition(c) => match (c.kind.as_str(), c.status.as_str()) {
+            _ if c.reason == "PodCompleted" => Level::Neutral,
+            (
+                "PodScheduled"
+                | "Initialized"
+                | "ContainersReady"
+                | "Ready"
+                | "PodReadyToStartContainers",
+                status,
+            ) => {
+                if status == "True" {
+                    Level::Good
+                } else if phase == "Succeeded" {
+                    // Its sandbox is stopped, as it should be.
+                    Level::Neutral
+                } else {
+                    Level::Warning
+                }
+            }
+            ("DisruptionTarget", "True") => Level::Warning,
+            // Which way is good is known only to whoever set it.
+            _ => Level::Neutral,
+        },
+        StateItem::Container(c) => match &c.now {
+            Now::NotStarted | Now::Unknown => Level::Neutral,
+            Now::Waiting { reason, .. } => match reason.as_str() {
+                "" | "ContainerCreating" | "PodInitializing" => Level::Neutral,
+                _ => Level::Bad,
+            },
+            Now::Running { .. } if !serves(c) => Level::Neutral,
+            Now::Running { .. } if c.ready => Level::Good,
+            Now::Running { .. } => Level::Warning,
+            Now::Ended(ended) => match ended.exit_code {
+                Some(0) => Level::Neutral,
+                // A sidecar that was stopped once the others were done.
+                Some(_) if c.sidecar && phase == "Succeeded" => Level::Neutral,
+                Some(_) => Level::Bad,
+                None => Level::Warning,
+            },
+        },
+    }
+}
+
+/// Whether the Pod is ready only when this container is.
+fn serves(container: &ContainerState) -> bool {
+    container.kind == ContainerKind::Regular || container.sidecar
+}
+
+/// `Ready: False`, `app: CrashLoopBackOff`
+pub fn state_title(item: &StateItem) -> String {
+    match item {
+        StateItem::Pod { reason, .. } if reason.is_empty() => "Pod status".into(),
+        StateItem::Pod { reason, .. } => reason.clone(),
+        StateItem::Condition(c) => format!("{}: {}", c.kind, c.status),
+        StateItem::Container(c) => {
+            let state = match &c.now {
+                Now::NotStarted => "Not started".into(),
+                Now::Unknown => "State unknown".into(),
+                Now::Waiting { reason, .. } if reason.is_empty() => "Waiting".into(),
+                Now::Waiting { reason, .. } => reason.clone(),
+                Now::Running { .. } => "Running".into(),
+                Now::Ended(ended) => match (ended.reason.as_str(), ended.signal, ended.exit_code) {
+                    ("", Some(signal), _) => format!("Signal {signal}"),
+                    ("", None, Some(code)) => format!("Exit code {code}"),
+                    ("", None, None) => "Stopped".into(),
+                    (reason, ..) => reason.into(),
+                },
+            };
+            format!("{}: {state}", c.name)
+        }
+    }
+}
+
+/// The lines under the title, none of them empty. `now` is in Unix seconds.
+pub fn state_lines(item: &StateItem, now: i64) -> Vec<Line> {
+    let since = |at: Option<i64>| at.map(|at| format!("since {} ago", age(Some(at), now)));
+    let message = |text: &Quoted| Line::Message(text.0.clone());
+    let lines = match item {
+        StateItem::Pod { message: text, .. } => vec![message(text)],
+        StateItem::Condition(c) => {
+            let facts = [Some(c.reason.clone()), since(c.since)];
+            vec![facts_line(facts), message(&c.message)]
+        }
+        StateItem::Container(c) => {
+            let kind = match c.kind {
+                ContainerKind::Init if c.sidecar => "sidecar",
+                ContainerKind::Init => "init",
+                ContainerKind::Regular => "",
+                ContainerKind::Ephemeral => "ephemeral",
+            };
+            let (unready, started) = match c.now {
+                Now::Running { since: at } => (serves(c) && !c.ready, since(at)),
+                _ => (false, None),
+            };
+            let restarts = match c.restarts {
+                0 => None,
+                1 => Some("1 restart".into()),
+                restarts => Some(format!("{restarts} restarts")),
+            };
+            let unready = unready.then(|| "not ready".into());
+            let mut lines = vec![facts_line([Some(kind.into()), unready, started, restarts])];
+            match &c.now {
+                Now::Waiting { message: text, .. } => lines.push(message(text)),
+                // The title has the reason.
+                Now::Ended(ended) => {
+                    lines.push(Line::Facts(format!("Stopped: {}", stop(ended, now))));
+                    lines.push(message(&ended.message));
+                }
+                Now::NotStarted | Now::Unknown | Now::Running { .. } => {}
+            }
+            if let Some(last) = &c.last {
+                let reason = Some(last.reason.clone()).filter(|reason| !reason.is_empty());
+                let facts = reason.into_iter().chain([stop(last, now)]);
+                let facts = facts.collect::<Vec<_>>().join(", ");
+                lines.push(Line::Facts(format!("Last stopped: {facts}")));
+                lines.push(message(&last.message));
+            }
+            lines
+        }
+    };
+    let is_said = |line: &Line| match line {
+        Line::Facts(text) | Line::Message(text) => !text.is_empty(),
+    };
+    lines.into_iter().filter(is_said).collect()
+}
+
+fn facts_line<const N: usize>(facts: [Option<String>; N]) -> Line {
+    let known = facts.into_iter().flatten().filter(|fact| !fact.is_empty());
+    Line::Facts(known.collect::<Vec<_>>().join(", "))
+}
+
+/// `exit code 137, signal 9, 2m ago, ran for 1h`
+fn stop(ended: &Ended, now: i64) -> String {
+    let code = ended.exit_code.map(|code| format!("exit code {code}"));
+    let ran = ended.started.zip(ended.finished);
+    let facts = [
+        Some(code.unwrap_or_else(|| "exit code unknown".into())),
+        ended.signal.map(|signal| format!("signal {signal}")),
+        ended
+            .finished
+            .map(|at| format!("{} ago", age(Some(at), now))),
+        ran.map(|(from, to)| format!("ran for {}", age(Some(from), to))),
+    ];
+    facts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 fn events(events: &Events) -> Vec<Item> {
