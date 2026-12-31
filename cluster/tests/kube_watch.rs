@@ -2,6 +2,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream};
@@ -19,9 +20,9 @@ use kybernetra::session::{Failure, Row, Trouble, WatchUpdate, Why};
 use kybernetra::topology::{ObjectRef, TopologyError};
 use kybernetra_cluster::kube::{
     AbortOnDrop, Io, KubeBackend, KubeConnector, Rows, classify_watch, forward_latest, restarting,
-    update_for,
+    stamped, update_for,
 };
-use kybernetra_cluster::{Backend, Connector, ContextEntry, Source, watch_together};
+use kybernetra_cluster::{Backend, Connector, ContextEntry, Source, Timed, Told, watch_together};
 use serde_json::{Value, json};
 use support::{client_and_handle, hang, json_response, serve, status};
 use tokio::runtime::{Builder, Handle};
@@ -251,7 +252,7 @@ fn a_failed_credential_refresh_is_retried_but_a_401_is_not() {
 
 #[tokio::test]
 async fn an_unavailable_kind_ends_the_watch() {
-    let input = stream::iter(vec![
+    let input = untimed(vec![
         WatchUpdate::Failed(Failure::Unavailable("gone".into())),
         snapshots(1).remove(0),
     ]);
@@ -674,16 +675,20 @@ fn snapshots(count: usize) -> Vec<WatchUpdate> {
         .collect()
 }
 
+fn untimed(updates: Vec<WatchUpdate>) -> impl futures::Stream<Item = Timed> + Unpin {
+    stream::iter(updates).map(Timed::from)
+}
+
 /// Runs `forward` while reading everything it sends, so a full channel
 /// never stalls the test.
 async fn drain(
     forward: impl std::future::Future<Output = ()>,
-    mut rx: mpsc::Receiver<WatchUpdate>,
+    mut rx: mpsc::Receiver<Timed>,
 ) -> Vec<WatchUpdate> {
     let collect = async {
         let mut got = Vec::new();
-        while let Some(update) = rx.recv().await {
-            got.push(update);
+        while let Some(told) = rx.recv().await {
+            got.push(told.update);
         }
         got
     };
@@ -693,15 +698,15 @@ async fn drain(
 #[tokio::test]
 async fn slow_consumer_gets_latest_snapshot() {
     let (tx, mut rx) = mpsc::channel(1);
-    let mut forward = Box::pin(forward_latest(stream::iter(snapshots(50)), tx));
+    let mut forward = Box::pin(forward_latest(untimed(snapshots(50)), tx));
     // One poll reads the whole input, then waits for room in the channel.
     assert!(futures::poll!(forward.as_mut()).is_pending());
 
     let first = rx.recv().await.unwrap();
     forward.await;
-    let mut got = vec![first];
-    while let Some(update) = rx.recv().await {
-        got.push(update);
+    let mut got = vec![first.update];
+    while let Some(told) = rx.recv().await {
+        got.push(told.update);
     }
 
     assert!(got.len() <= 2, "{} items", got.len());
@@ -720,7 +725,7 @@ async fn terminal_failure_is_not_coalesced_away() {
         forbidden.clone(),
     ];
     let (tx, rx) = mpsc::channel(1);
-    let mut forward = Box::pin(forward_latest(stream::iter(input), tx));
+    let mut forward = Box::pin(forward_latest(untimed(input), tx));
     assert!(futures::poll!(forward.as_mut()).is_pending());
 
     let got = drain(forward, rx).await;
@@ -729,7 +734,7 @@ async fn terminal_failure_is_not_coalesced_away() {
 
 #[tokio::test]
 async fn forwarding_stops_reading_after_a_terminal_failure() {
-    let input = stream::iter(vec![
+    let input = untimed(vec![
         WatchUpdate::Failed(Failure::Unauthorized("no".into())),
         snapshots(1).remove(0),
     ]);
@@ -737,7 +742,7 @@ async fn forwarding_stops_reading_after_a_terminal_failure() {
     forward_latest(input, tx).await;
 
     assert!(matches!(
-        rx.recv().await,
+        rx.recv().await.map(|told| told.update),
         Some(WatchUpdate::Failed(Failure::Unauthorized(_)))
     ));
     assert!(
@@ -750,7 +755,7 @@ async fn forwarding_stops_reading_after_a_terminal_failure() {
 async fn forwarding_stops_when_the_receiver_closes() {
     let (tx, rx) = mpsc::channel(1);
     drop(rx);
-    let never = stream::pending::<WatchUpdate>();
+    let never = stream::pending::<Timed>();
     tokio::time::timeout(Duration::from_secs(1), forward_latest(never, tx))
         .await
         .expect("forward_latest must return when the receiver is gone");
@@ -764,14 +769,14 @@ async fn a_disconnect_is_replaced_by_a_newer_snapshot() {
         snapshots(3).remove(2),
     ];
     let (tx, mut rx) = mpsc::channel(1);
-    let mut forward = Box::pin(forward_latest(stream::iter(input), tx));
+    let mut forward = Box::pin(forward_latest(untimed(input), tx));
     assert!(futures::poll!(forward.as_mut()).is_pending());
 
     let first = rx.recv().await.unwrap();
     forward.await;
-    let mut got = vec![first];
-    while let Some(update) = rx.recv().await {
-        got.push(update);
+    let mut got = vec![first.update];
+    while let Some(told) = rx.recv().await {
+        got.push(told.update);
     }
     assert!(
         !got.iter().any(|u| matches!(u, WatchUpdate::Failed(_))),
@@ -788,7 +793,7 @@ async fn a_disconnect_does_not_overwrite_an_unread_snapshot() {
         disconnect.clone(),
     ];
     let (tx, rx) = mpsc::channel(1);
-    let mut forward = Box::pin(forward_latest(stream::iter(input), tx));
+    let mut forward = Box::pin(forward_latest(untimed(input), tx));
     assert!(futures::poll!(forward.as_mut()).is_pending());
 
     let got = drain(forward, rx).await;
@@ -797,6 +802,98 @@ async fn a_disconnect_does_not_overwrite_an_unread_snapshot() {
     match &got[got.len() - 2] {
         WatchUpdate::Snapshot(rows) => assert_eq!(rows.len(), 2),
         other => panic!("expected the newest snapshot before the failure, got {other:?}"),
+    }
+}
+
+// ---- when data arrived --------------------------------------------------------
+
+#[tokio::test]
+async fn a_time_is_of_the_arrival_not_of_the_reading() {
+    let clock = Arc::new(AtomicI64::new(100));
+    let now = clock.clone();
+    let updates = stamped(stream::iter(snapshots(2)), move || {
+        now.load(Ordering::SeqCst)
+    });
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut forward = Box::pin(forward_latest(Box::pin(updates), tx));
+    // One waits in the channel now, the other for room in it.
+    assert!(futures::poll!(forward.as_mut()).is_pending());
+    clock.store(300, Ordering::SeqCst);
+
+    let first = rx.recv().await.unwrap();
+    forward.await;
+    let second = rx.recv().await.unwrap();
+    assert_eq!((first.at, second.at), (Some(100), Some(100)));
+}
+
+/// Three snapshots with nobody reading, so that the third replaces the second.
+async fn last_of_three(second: Option<i64>, third: Option<i64>) -> Timed {
+    let times = [Some(1), second, third];
+    let updates = snapshots(3).into_iter().zip(times);
+    let updates = updates.map(|(update, at)| Timed { update, at });
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut forward = Box::pin(forward_latest(stream::iter(updates), tx));
+    assert!(futures::poll!(forward.as_mut()).is_pending());
+    assert_eq!(rx.recv().await.unwrap().at, Some(1));
+    forward.await;
+    let last = rx.recv().await.unwrap();
+    assert!(matches!(&last.update, WatchUpdate::Snapshot(rows) if rows.len() == 3));
+    assert_eq!(rx.recv().await, None);
+    last
+}
+
+#[tokio::test]
+async fn a_count_does_not_make_a_waiting_list_newer() {
+    assert_eq!(last_of_three(Some(100), None).await.at, Some(100));
+}
+
+#[tokio::test]
+async fn a_newer_list_brings_its_own_time() {
+    assert_eq!(last_of_three(Some(100), Some(200)).await.at, Some(200));
+}
+
+#[tokio::test]
+async fn only_a_list_has_a_time() {
+    let updates = vec![
+        WatchUpdate::Snapshot(vec![]),
+        WatchUpdate::Failed(Failure::Disconnected("eof".into())),
+        WatchUpdate::WatchDenied("no".into()),
+    ];
+    let told: Vec<_> = stamped(stream::iter(updates.clone()), || 100)
+        .collect()
+        .await;
+    let expected = updates.into_iter().zip([Some(100), None, None]);
+    let expected: Vec<_> = expected.map(|(update, at)| Timed { update, at }).collect();
+    assert_eq!(told, expected);
+}
+
+/// Whole objects, Nodes with their Pods counted, and tables. That the time is taken
+/// before anything waits is held by the types: what may wait takes `Timed`.
+#[tokio::test]
+async fn each_way_through_a_backend_has_a_time() {
+    let kind = |kind: &str, plural: &str, namespaced| Resource {
+        kind: kind.into(),
+        singular: kind.to_lowercase(),
+        plural: plural.into(),
+        namespaced,
+        ..configmaps()
+    };
+    for (resource, path, list) in [
+        (
+            kind("Pod", "pods", true),
+            "/api/v1/namespaces/ns/pods",
+            "PodList",
+        ),
+        (kind("Node", "nodes", false), "/api/v1/nodes", "NodeList"),
+        (configmaps(), LIST_PATH, "ConfigMapList"),
+    ] {
+        let body = json!({"apiVersion": "v1", "kind": list,
+            "metadata": {"resourceVersion": "5"}, "items": []});
+        let client = serve(vec![support::ok(path, body)]);
+        let told = next(&mut backend(client).watch_timed(&resource, Some("ns"))).await;
+        let told = told.unwrap();
+        assert_eq!(told.update, WatchUpdate::Snapshot(vec![]), "{list}");
+        assert!(told.at.is_some(), "{list}");
     }
 }
 
@@ -851,9 +948,7 @@ fn backend(client: kube::Client) -> Arc<KubeBackend> {
     Arc::new(KubeBackend::new(client, Handle::current()))
 }
 
-async fn next(
-    stream: &mut (impl futures::Stream<Item = WatchUpdate> + Unpin),
-) -> Option<WatchUpdate> {
+async fn next<S: futures::Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
     tokio::time::timeout(Duration::from_secs(5), stream.next())
         .await
         .expect("watch item")
@@ -1714,14 +1809,16 @@ async fn a_refused_watch_keeps_the_list_and_ends() {
     let (make, starts) = scripted(vec![run]);
     let (tx, mut rx) = mpsc::channel(1);
     let updates = restarting(make, "list configmaps".into(), Duration::from_millis(1));
+    let updates = updates.map(Timed::from);
     let task = tokio::spawn(forward_latest(Box::pin(updates), tx));
 
-    assert!(matches!(rx.recv().await, Some(WatchUpdate::Snapshot(_))));
+    let mut told = async || rx.recv().await.map(|told| told.update);
+    assert!(matches!(told().await, Some(WatchUpdate::Snapshot(_))));
     assert_eq!(
-        rx.recv().await,
+        told().await,
         Some(WatchUpdate::WatchDenied("cannot watch configmaps".into()))
     );
-    assert_eq!(rx.recv().await, None, "nothing is retried");
+    assert_eq!(told().await, None, "nothing is retried");
     task.await.unwrap();
     assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -1903,7 +2000,8 @@ async fn several_namespaces_are_read_one_by_one_and_closed_together() {
     let scope = [Some("a"), Some("b"), Some("closed")];
     let mut together = watch_together(&*backend, &configmaps(), &scope, Default::default());
 
-    let Some(WatchUpdate::Partial { rows, troubles }) = next(&mut together).await else {
+    let told = next(&mut together).await.map(|told| told.update);
+    let Some(WatchUpdate::Partial { rows, troubles }) = told else {
         panic!("expected the rows of two and the refusal of one");
     };
     let shown: Vec<_> = rows
@@ -1936,7 +2034,10 @@ async fn several_namespaces_are_read_one_by_one_and_closed_together() {
     let mut together = watch_together(&*backend, &configmaps(), &scope, known);
     assert!(matches!(
         next(&mut together).await,
-        Some(WatchUpdate::Partial { .. })
+        Some(Told {
+            update: WatchUpdate::Partial { .. },
+            ..
+        })
     ));
     becomes("two again", || backend.active_requests() == 2).await;
 
@@ -1946,7 +2047,8 @@ async fn several_namespaces_are_read_one_by_one_and_closed_together() {
     let before = paths.lock().unwrap()[0].len();
     let scope = [Some("b"), Some("c")];
     let mut together = watch_together(&*backend, &configmaps(), &scope, Default::default());
-    let Some(WatchUpdate::Snapshot(rows)) = next(&mut together).await else {
+    let told = next(&mut together).await.map(|told| told.update);
+    let Some(WatchUpdate::Snapshot(rows)) = told else {
         panic!("expected the rows of both");
     };
     assert_eq!(rows.len(), 2);

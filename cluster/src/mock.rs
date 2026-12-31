@@ -10,6 +10,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{self, BoxFuture};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
+use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
 use kybernetra::columns::{Column, Extra};
@@ -26,7 +27,7 @@ use kybernetra::topology::{
 };
 
 use crate::manifest::{check, notes, render, whole};
-use crate::{Backend, Connector, ContextEntry, ContextId, Discovery, Source};
+use crate::{Backend, Connector, ContextEntry, ContextId, Discovery, Source, Timed};
 
 mod shell;
 
@@ -41,11 +42,13 @@ struct Watcher {
     /// Only rows of this namespace reach the watch; `None` sees every row.
     namespace: Option<String>,
     // shortcut: unbounded; mock rows are tiny and test-driven.
-    tx: mpsc::UnboundedSender<WatchUpdate>,
+    tx: mpsc::UnboundedSender<Timed>,
 }
 
 #[derive(Default)]
 struct State {
+    /// See [`MockCluster::set_clock`].
+    clock: Option<i64>,
     catalog: Vec<Resource>,
     rows: HashMap<Key, Vec<Row>>,
     forbidden: HashSet<Key>,
@@ -133,6 +136,16 @@ pub struct MockCluster {
     pending: Arc<AtomicUsize>,
 }
 
+impl State {
+    /// Rows that arrive now.
+    fn list(&self, rows: Vec<Row>) -> Timed {
+        Timed {
+            update: WatchUpdate::Snapshot(rows),
+            at: Some(self.clock.unwrap_or_else(|| Timestamp::now().as_second())),
+        }
+    }
+}
+
 fn key(group: &str, plural: &str) -> Key {
     (group.into(), plural.into())
 }
@@ -152,19 +165,22 @@ impl MockCluster {
         self.state.lock().expect("mock state")
     }
 
+    /// What is listed or set from now on arrives at `at`, in Unix seconds, and no
+    /// longer by this machine's clock.
+    pub fn set_clock(&self, at: i64) {
+        self.state().clock = Some(at);
+    }
+
     /// Replaces the rows of a kind and pushes them to its open watches.
     pub fn set_rows(&self, group: &str, plural: &str, rows: Vec<Row>) {
         let key = key(group, plural);
         let mut state = self.state();
-        state.watchers.retain(|w| {
-            w.key != key
-                || w.tx
-                    .unbounded_send(WatchUpdate::Snapshot(in_namespace(
-                        &rows,
-                        w.namespace.as_deref(),
-                    )))
-                    .is_ok()
+        let mut watchers = std::mem::take(&mut state.watchers);
+        watchers.retain(|w| {
+            let list = || state.list(in_namespace(&rows, w.namespace.as_deref()));
+            w.key != key || w.tx.unbounded_send(list()).is_ok()
         });
+        state.watchers = watchers;
         state.rows.insert(key, rows);
     }
 
@@ -189,7 +205,8 @@ impl MockCluster {
     pub fn revoke(&self, group: &str, plural: &str) {
         self.forbid(group, plural);
         let key = key(group, plural);
-        let failed = WatchUpdate::Failed(Failure::Forbidden(format!("cannot read {plural}")));
+        let failed: Timed =
+            WatchUpdate::Failed(Failure::Forbidden(format!("cannot read {plural}"))).into();
         self.state()
             .watchers
             .retain(|w| w.key != key || w.tx.unbounded_send(failed.clone()).is_ok());
@@ -198,7 +215,7 @@ impl MockCluster {
     /// Open watches of this kind report a dropped connection and stay open.
     pub fn disconnect(&self, group: &str, plural: &str, reason: &str) {
         let key = key(group, plural);
-        let failed = WatchUpdate::Failed(Failure::Disconnected(reason.into()));
+        let failed: Timed = WatchUpdate::Failed(Failure::Disconnected(reason.into())).into();
         self.state()
             .watchers
             .retain(|w| w.key != key || w.tx.unbounded_send(failed.clone()).is_ok());
@@ -207,7 +224,7 @@ impl MockCluster {
     /// Like [`disconnect`](Self::disconnect), for the watches of one namespace.
     pub fn disconnect_in(&self, group: &str, plural: &str, namespace: &str, reason: &str) {
         let key = key(group, plural);
-        let failed = WatchUpdate::Failed(Failure::Disconnected(reason.into()));
+        let failed: Timed = WatchUpdate::Failed(Failure::Disconnected(reason.into())).into();
         self.state().watchers.retain(|w| {
             w.key != key
                 || w.namespace.as_deref() != Some(namespace)
@@ -252,7 +269,8 @@ impl MockCluster {
     /// The list is refused on the open watches of one namespace, which end.
     pub fn refuse_in(&self, group: &str, plural: &str, namespace: &str) {
         let key = key(group, plural);
-        let failed = WatchUpdate::Failed(Failure::Forbidden(format!("cannot watch {plural}")));
+        let failed: Timed =
+            WatchUpdate::Failed(Failure::Forbidden(format!("cannot watch {plural}"))).into();
         self.state().watchers.retain(|w| {
             if w.key != key || w.namespace.as_deref() != Some(namespace) {
                 return true;
@@ -277,7 +295,7 @@ impl MockCluster {
     /// Open watches of this kind are refused further updates and end.
     pub fn deny_watch(&self, group: &str, plural: &str) {
         let key = key(group, plural);
-        let denied = WatchUpdate::WatchDenied(format!("cannot watch {plural}"));
+        let denied: Timed = WatchUpdate::WatchDenied(format!("cannot watch {plural}")).into();
         self.state().watchers.retain(|w| {
             if w.key != key {
                 return true;
@@ -696,11 +714,11 @@ impl Backend for MockCluster {
         self.state().namespace.clone()
     }
 
-    fn watch(
+    fn watch_timed(
         &self,
         resource: &Resource,
         namespace: Option<&str>,
-    ) -> BoxStream<'static, WatchUpdate> {
+    ) -> BoxStream<'static, Timed> {
         let key = key(&resource.group, &resource.plural);
         let (tx, rx) = mpsc::unbounded();
         let mut state = self.state();
@@ -719,7 +737,7 @@ impl Backend for MockCluster {
             } else {
                 what
             });
-            let _ = tx.unbounded_send(WatchUpdate::Failed(failure));
+            let _ = tx.unbounded_send(WatchUpdate::Failed(failure).into());
             // `tx` drops here, so the stream ends after that item.
         } else {
             // A cluster-scoped kind has no namespace to filter by.
@@ -728,17 +746,16 @@ impl Backend for MockCluster {
                 .clone()
                 .map(|namespace| (key.clone(), Some(namespace)));
             let offline = this.and_then(|at| state.offline.remove(&at));
-            let first = match offline.or_else(|| state.offline.remove(&(key.clone(), None))) {
-                Some(reason) => {
-                    reason.map(|reason| WatchUpdate::Failed(Failure::Disconnected(reason)))
-                }
-                None => Some(WatchUpdate::Snapshot(
-                    state
-                        .rows
-                        .get(&key)
-                        .map_or_else(Vec::new, |rows| in_namespace(rows, namespace.as_deref())),
-                )),
-            };
+            let first =
+                match offline.or_else(|| state.offline.remove(&(key.clone(), None))) {
+                    Some(reason) => reason
+                        .map(|reason| WatchUpdate::Failed(Failure::Disconnected(reason)).into()),
+                    None => Some(
+                        state.list(state.rows.get(&key).map_or_else(Vec::new, |rows| {
+                            in_namespace(rows, namespace.as_deref())
+                        })),
+                    ),
+                };
             if let Some(first) = first {
                 let _ = tx.unbounded_send(first);
             }

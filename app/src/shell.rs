@@ -1437,11 +1437,11 @@ impl Shell {
         let known = self.session.known_rows();
         let mut updates = watch_together(&*backend, &nav.selected, &namespaces, known);
         self.list_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(update) = updates.next().await {
+            while let Some(told) = updates.next().await {
                 // Rows that may no longer be read never wait to go.
-                let is_refused = matches!(update, WatchUpdate::Refused(_));
+                let is_refused = matches!(told.update, WatchUpdate::Refused(_));
                 let applied = this.update(cx, |this, cx| {
-                    this.session.apply_list(ticket, update);
+                    this.session.apply_list(ticket, told.update);
                     #[cfg(feature = "baseline")]
                     this.baseline.list_changed(ticket, this.session.list());
                     // A snapshot may have refused the read that was running.

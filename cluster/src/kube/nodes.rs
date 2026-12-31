@@ -19,6 +19,7 @@ use serde_json::Value;
 use super::classify;
 use super::status::{RowSource, address, titles};
 use super::table::AS_TABLE;
+use crate::Timed;
 
 /// What Kubernetes itself reports of a node in trouble. An add-on's conditions
 /// may mean anything.
@@ -127,15 +128,15 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(40);
 type Counts = BTreeMap<String, u32>;
 
 /// Fills in how many Pods each node of `rows` runs, asking `count` while the
-/// nodes are live.
+/// nodes are live. A new count is no new data of the nodes, and has no time.
 ///
 /// shortcut: polled, so a count is up to [`COUNT_EVERY`] old, or a few minutes
 /// when answers are lost; watch the same
 /// table if it must be live.
 pub fn with_pod_counts<F>(
-    rows: impl Stream<Item = WatchUpdate> + Unpin + Send,
+    rows: impl Stream<Item = Timed> + Unpin + Send,
     count: impl Fn() -> F + Send,
-) -> impl Stream<Item = WatchUpdate> + Send
+) -> impl Stream<Item = Timed> + Send
 where
     F: Future<Output = Result<Counts, Failure>> + Send + 'static,
 {
@@ -161,11 +162,12 @@ where
     };
     futures::stream::unfold(state, |mut st| async move {
         loop {
+            let mut at = None;
             tokio::select! {
                 biased;
-                update = st.updates.next() => match update? {
-                    WatchUpdate::Snapshot(rows) => {
-                        st.rows = rows;
+                told = st.updates.next() => match told? {
+                    Timed { update: WatchUpdate::Snapshot(rows), at: came } => {
+                        (st.rows, at) = (rows, came);
                         if st.asking.is_none() && !st.refused {
                             st.asking = Some((st.count)().boxed());
                         }
@@ -214,7 +216,8 @@ where
                     None => String::new(),
                 };
             }
-            return Some((WatchUpdate::Snapshot(rows), st));
+            let update = WatchUpdate::Snapshot(rows);
+            return Some((Timed { update, at }, st));
         }
     })
 }

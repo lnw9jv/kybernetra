@@ -44,6 +44,10 @@ impl Row {
     }
 }
 
+/// When the data of each namespace last arrived, in Unix seconds. A list that is one
+/// watch, whatever its scope, is under `""`.
+pub type Received = BTreeMap<String, i64>;
+
 /// Proof that a topology result belongs to the latest detail request. It comes
 /// from the same counter as [`Ticket`] but is a separate type, so a list ticket
 /// can never stand in for it.
