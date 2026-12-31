@@ -330,6 +330,81 @@ cycles 2 to 4 and 8 to 10, over the 1 MiB that asks for a longer look. One clien
 then switched 40 times: 139,328 KiB after the first, 143,040 at most, 133,616 after the
 last. It does not keep growing.
 
+## 2f80126, refresh
+
+[Raw A](refresh-1.md) · [Raw B](refresh-2.md)
+
+2026-12-31, 20:47 to 21:10, on mains power, with the 5K display and the built-in one, as
+in M6.0. No sample was rejected.
+
+### app/refresh
+
+| Metric | A | B | B − A |
+|---|---:|---:|---:|
+| first_render_ms | 333.6 | 334.0 | 0.4 |
+| rss_loaded_kib | 136800 | 137056 | 256 |
+| refresh_01_ms | 301.7 | 303.0 | 1.3 |
+| refresh_02_ms | 297.2 | 301.4 | 4.2 |
+| refresh_05_ms | 302.0 | 297.2 | -4.8 |
+| refresh_10_ms | 300.0 | 300.0 | 0.0 |
+| refresh_15_ms | 298.0 | 298.1 | 0.1 |
+| refresh_20_ms | 300.3 | 300.3 | 0.0 |
+| rss_refresh_01_kib | 153536 | 153376 | -160 |
+| rss_refresh_02_kib | 154480 | 154256 | -224 |
+| rss_refresh_03_kib | 154480 | 154272 | -208 |
+| rss_refresh_04_kib | 154464 | 154432 | -32 |
+| rss_refresh_10_kib | 154560 | 154576 | 16 |
+| rss_refresh_18_kib | 154640 | 154656 | 16 |
+| rss_refresh_19_kib | 154640 | 154656 | 16 |
+| rss_refresh_20_kib | 154704 | 154688 | -16 |
+| rss_refresh_before_kib | 154720 | 154736 | 16 |
+| rss_refresh_peak_kib | 154720 | 154736 | 16 |
+| rss_refresh_rise_kib | 0 | 0 | 0 |
+| requests | 2632.0 | 2632.0 | 0.0 |
+| peak_rss_kib | 155168 | 155104 | -64 |
+| peak_footprint_kib | 168657 | 167489 | -1168 |
+
+- **Time:** the medians of the 20 rounds are 296.0 to 304.5 ms in A and 296.6 to 303.8 in
+  B. The slowest of all 200 took 312.7 ms. Later rounds are no slower than the first.
+- **Memory:** the median of rounds 18 to 20 is 160 KiB over that of 2 to 4 in A, and 384
+  in B. No single client grew by more than 512 KiB, so none asks for a longer run.
+- The first refresh takes about 16 MiB, which is kept, and the later ones take almost
+  none. That fits the old rows staying until the new list is complete; what holds the
+  memory was not looked into.
+
+### app/one
+
+| Metric | A | B | B − A |
+|---|---:|---:|---:|
+| first_response_ms | 3.2 | 3.4 | 0.2 |
+| complete_list_ms | 313.0 | 313.7 | 0.7 |
+| snapshot_ready_ms | 314.6 | 315.1 | 0.5 |
+| first_render_ms | 333.4 | 325.5 | -7.9 |
+| rss_ready_kib | 100272 | 100240 | -32 |
+| rss_loaded_kib | 136272 | 136688 | 416 |
+| cpu_idle_percent | 0.0 | 0.0 | 0.0 |
+| cpu_churn_percent | 26.5 | 26.0 | -0.5 |
+| events_per_second | 100.1 | 100.1 | 0.0 |
+| rss_churned_kib | 141600 | 141728 | 128 |
+| rss_cycle_02_kib | 144736 | 143328 | -1408 |
+| rss_cycle_10_kib | 144992 | 144800 | -192 |
+| requests | 1137.0 | 1137.0 | 0.0 |
+| list_kib | 82610 | 82610 | 0 |
+| snapshots | 100.0 | 100.0 | 0.0 |
+| frames | 100.0 | 100.0 | 0.0 |
+| display_scale | 2.0 | 2.0 | 0.0 |
+| peak_rss_kib | 145168 | 144992 | -176 |
+| peak_footprint_kib | 152449 | 152529 | 80 |
+
+Within all its targets. CPU during changes was 26.5% and 26.0%, over the 24.9% and 21.6%
+of b018965. They were measured on different days, so this does not tell a change of the
+code from one of the machine.
+
+One client of B grew by 1,136 KiB between the medians of cycles 2 to 4 and 8 to 10, over
+the 1 MiB that asks for a longer look; the medians of the batches grew by 224 and 816.
+[Another client](cycles-40-preliminary.md) was then switched 40 times: 144,768 KiB after
+the third, 145,024 after the tenth and 145,168 after the last. It does not keep growing.
+
 ## Typing, 927e420
 
 [Raw A](typing-1.md) · [Raw B](typing-2.md)
