@@ -1,6 +1,6 @@
 //! Serves one case of the M6.0 performance baseline until stdin ends.
 //!
-//! `cargo run --release -p kybernetra-cluster --example baseline_api -- <one|all|discovery>`
+//! `cargo run --release -p kybernetra-cluster --example baseline_api -- <case>`
 //!
 //! Prints `ready <kubeconfig>`, then one line for each command: `hold-last-page`,
 //! `release`, `churn`, `status` or `quit`. `baseline_run` drives it.
@@ -25,7 +25,9 @@ fn say(line: impl std::fmt::Display) -> io::Result<()> {
 async fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let case = args.next().and_then(|name| BaselineCase::parse(&name));
-    let case = case.ok_or_else(|| io::Error::other("usage: baseline_api <one|all|discovery>"))?;
+    let case = case.ok_or_else(|| {
+        io::Error::other("usage: baseline_api <one|all|discovery|one-varied|all-varied>")
+    })?;
     let fault = match args.next().as_deref() {
         None => Fault::None,
         Some("stalled-churn") => Fault::StalledChurn,

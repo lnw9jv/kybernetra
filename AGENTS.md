@@ -229,7 +229,7 @@ a SOCKS proxy set they fail, so run
 
 The timing marks of the performance baseline (`docs/decisions/performance-baseline.md`)
 exist only with `--features baseline`. When you change `start_list`, `apply_catalog`,
-`render_rows` or `kube::backend::rows_of`, run Clippy and the tests with it too, as CI
+`render_rows`, `Shell::search` or `kube::backend::rows_of`, run Clippy and the tests with it too, as CI
 does. Never compare its times unless they come from release builds on one machine.
 
 Add regression tests for changed behavior. For navigation, cover alias matching,

@@ -194,12 +194,14 @@ impl Shell {
 
     fn search(&mut self, query: String, cx: &mut Context<Self>) {
         if self.tools.query != query {
+            #[cfg(feature = "baseline")]
+            self.baseline.asks();
             self.ask_table(|view| view.set_query(&query), cx);
             self.tools.query = query;
         }
     }
 
-    pub(crate) fn sort_by(&mut self, by: SortBy, cx: &mut Context<Self>) {
+    pub fn sort_by(&mut self, by: SortBy, cx: &mut Context<Self>) {
         self.ask_table(|view| view.cycle_sort(by), cx);
     }
 

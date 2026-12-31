@@ -1,4 +1,4 @@
-# Medians of M6.0 and M6.2
+# Medians of M6.0, M6.2 and M6.3
 
 Each median uses five samples after warm-up. Differences use printed precision and percentage points for CPU. See the [procedure](../performance-baseline.md).
 
@@ -230,3 +230,136 @@ display too. Compare the three with each other first.
 | display_scale | 2.0 | 2.0 | 2.0 |
 | peak_rss_kib | 133072 | 142240 | 142032 |
 | peak_footprint_kib | 156129 | 151441 | 153009 |
+
+## b018965, for the targets of M6.3
+
+[Raw A](m63-1.md) · [Raw B](m63-2.md) · 6ac971f in turn with it, the same evening:
+[raw A](current-5.md) · [raw B](current-6.md)
+
+2026-12-30, 22:35 to 23:38, in the order main, 6ac971f, main, 6ac971f. On mains power,
+with the 5K display and the built-in one, as in M6.0. No sample was rejected. Runs of
+one commit differ by up to 49 ms in first paint (`app/all` on 6ac971f), more than the
+two commits do, so no change of the load times can be told from chance.
+
+### app/one
+
+| Metric | 6ac971f A | 6ac971f B | b018965 A | b018965 B |
+|---|---:|---:|---:|---:|
+| first_response_ms | 3.3 | 3.4 | 3.4 | 3.3 |
+| complete_list_ms | 320.0 | 332.3 | 320.6 | 324.7 |
+| snapshot_ready_ms | 321.3 | 333.8 | 322.4 | 326.4 |
+| first_render_ms | 333.4 | 348.2 | 334.3 | 339.6 |
+| rss_ready_kib | 99648 | 99616 | 100064 | 100016 |
+| rss_loaded_kib | 123808 | 125632 | 137248 | 136928 |
+| cpu_idle_percent | 0.0 | 0.0 | 0.0 | 0.0 |
+| cpu_churn_percent | 20.4 | 22.2 | 24.9 | 21.6 |
+| events_per_second | 100.1 | 100.1 | 100.1 | 100.1 |
+| rss_churned_kib | 129952 | 132064 | 142608 | 141440 |
+| rss_cycle_02_kib | 132960 | 135232 | 143504 | 144800 |
+| rss_cycle_10_kib | 133648 | 135648 | 144128 | 145072 |
+| requests | 1137.0 | 1137.0 | 1137.0 | 1137.0 |
+| list_kib | 82610 | 82610 | 82610 | 82610 |
+| snapshots | 101.0 | 101.0 | 100.0 | 100.0 |
+| frames | 100.0 | 100.0 | 100.0 | 100.0 |
+| display_scale | 2.0 | 2.0 | 2.0 | 2.0 |
+| peak_rss_kib | 133936 | 135936 | 144288 | 145248 |
+| peak_footprint_kib | 158449 | 150305 | 154337 | 152497 |
+
+### backend/all
+
+| Metric | 6ac971f A | 6ac971f B | b018965 A | b018965 B |
+|---|---:|---:|---:|---:|
+| first_response_ms | 3.3 | 3.4 | 3.2 | 3.0 |
+| complete_list_ms | 296.4 | 321.1 | 280.1 | 279.9 |
+| snapshot_ready_ms | 297.8 | 322.4 | 281.7 | 281.5 |
+| rss_ready_kib | 9888 | 9888 | 9904 | 9904 |
+| rss_loaded_kib | 32880 | 34736 | 43568 | 43504 |
+| cpu_idle_percent | 0.0 | 0.0 | 0.0 | 0.0 |
+| cpu_churn_percent | 13.2 | 14.4 | 18.1 | 15.5 |
+| events_per_second | 100.1 | 100.1 | 100.1 | 100.1 |
+| rss_churned_kib | 38848 | 38736 | 49568 | 49568 |
+| rss_cycle_02_kib | 39344 | 39296 | 49984 | 50016 |
+| rss_cycle_10_kib | 39648 | 39472 | 50832 | 50064 |
+| requests | 1135.0 | 1135.0 | 1135.0 | 1135.0 |
+| list_kib | 82610 | 82610 | 82610 | 82610 |
+| snapshots | 101.0 | 101.0 | 101.0 | 101.0 |
+| peak_rss_kib | 39872 | 40256 | 50944 | 50848 |
+| peak_footprint_kib | 30848 | 31824 | 41344 | 41376 |
+
+### app/all
+
+| Metric | 6ac971f A | 6ac971f B | b018965 A | b018965 B |
+|---|---:|---:|---:|---:|
+| first_response_ms | 3.2 | 3.6 | 3.6 | 3.6 |
+| complete_list_ms | 320.1 | 371.2 | 330.0 | 336.5 |
+| snapshot_ready_ms | 321.5 | 372.7 | 331.5 | 338.1 |
+| first_render_ms | 336.5 | 385.4 | 338.9 | 355.6 |
+| rss_ready_kib | 100096 | 100288 | 100560 | 100496 |
+| rss_loaded_kib | 125088 | 126096 | 135872 | 137008 |
+| cpu_idle_percent | 0.0 | 0.1 | 0.0 | 0.0 |
+| cpu_churn_percent | 20.5 | 21.5 | 22.6 | 24.1 |
+| events_per_second | 100.1 | 100.1 | 100.1 | 100.1 |
+| rss_churned_kib | 130640 | 131504 | 142208 | 143856 |
+| rss_cycle_02_kib | 133376 | 133680 | 144832 | 147216 |
+| rss_cycle_10_kib | 133792 | 133888 | 145024 | 147296 |
+| requests | 1139.0 | 1139.0 | 1139.0 | 1139.0 |
+| list_kib | 82610 | 82610 | 82610 | 82610 |
+| snapshots | 101.0 | 101.0 | 101.0 | 101.0 |
+| frames | 100.0 | 100.0 | 100.0 | 100.0 |
+| display_scale | 2.0 | 2.0 | 2.0 | 2.0 |
+| peak_rss_kib | 134064 | 134160 | 145184 | 147472 |
+| peak_footprint_kib | 145105 | 145777 | 153441 | 154913 |
+
+### app/discovery
+
+| Metric | 6ac971f A | 6ac971f B | b018965 A | b018965 B |
+|---|---:|---:|---:|---:|
+| discovery_ms | 2.6 | 2.7 | 3.8 | 2.8 |
+| rss_ready_kib | 94928 | 95088 | 95056 | 95008 |
+| rss_loaded_kib | 103440 | 103344 | 99936 | 103328 |
+| requests | 56.0 | 56.0 | 56.0 | 56.0 |
+| list_kib | 0 | 0 | 0 | 0 |
+| display_scale | 2.0 | 2.0 | 2.0 | 2.0 |
+| peak_rss_kib | 103856 | 103744 | 100256 | 104160 |
+| peak_footprint_kib | 145729 | 145617 | 128705 | 145873 |
+
+### Memory over a longer run
+
+Two clients of `app/one` on b018965 grew by 1,152 and 1,280 KiB between the medians of
+cycles 2 to 4 and 8 to 10, over the 1 MiB that asks for a longer look. One client was
+then switched 40 times: 139,328 KiB after the first, 143,040 at most, 133,616 after the
+last. It does not keep growing.
+
+## Typing, 927e420
+
+[Raw A](typing-1.md) · [Raw B](typing-2.md)
+
+2026-12-31, 09:18 to 09:38, on mains power, with the 5K display and the built-in one. No
+sample was rejected. All 4,800 keys were painted before the next, and all within 100 ms.
+In milliseconds, of 300 keys each:
+
+### app/one-varied
+
+| Keys | A p50 | A p95 | A max | B p50 | B p95 | B max |
+|---|---:|---:|---:|---:|---:|---:|
+| type-plain-idle | 14.8 | 22.3 | 32.7 | 15.0 | 23.6 | 33.3 |
+| type-sorted-idle | 15.9 | 24.2 | 50.4 | 16.0 | 24.8 | 48.0 |
+| type-plain-churn | 14.0 | 22.4 | 48.6 | 15.0 | 23.4 | 50.1 |
+| type-sorted-churn | 14.8 | 23.2 | 48.1 | 15.4 | 23.3 | 46.8 |
+
+### app/all-varied
+
+| Keys | A p50 | A p95 | A max | B p50 | B p95 | B max |
+|---|---:|---:|---:|---:|---:|---:|
+| type-plain-idle | 17.2 | 25.4 | 34.9 | 16.5 | 24.9 | 38.0 |
+| type-sorted-idle | 17.9 | 25.9 | 47.5 | 17.5 | 25.2 | 46.0 |
+| type-plain-churn | 16.2 | 24.8 | 45.0 | 16.2 | 24.4 | 45.6 |
+| type-sorted-churn | 16.3 | 24.5 | 45.5 | 16.3 | 24.3 | 44.6 |
+
+[Five single runs](typing-preliminary.md) from uncommitted sources came before, and are no
+evidence. All of their 2,400 keys were in time too, but the 95th percentile during changes
+was up to 40.8 ms, higher than in either batch here. Why was not looked into.
+
+Memory rises with the first typing and then levels off. In a separate check of one
+client each, from the uncommitted sources, 720 keys with a sort: 145,824 KiB after the first 60 and 146,544 after the last while idle,
+151,936 and 150,240 with changes, 155,792 at most.

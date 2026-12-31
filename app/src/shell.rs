@@ -475,7 +475,7 @@ pub struct Shell {
     repeats: bool,
     pub(crate) tools: TableTools,
     #[cfg(feature = "baseline")]
-    baseline: crate::baseline::Probe,
+    pub(crate) baseline: crate::baseline::Probe,
 }
 
 /// What the picker's own query line, padding and border take besides the list,
@@ -3236,6 +3236,8 @@ impl Shell {
             }))
             .child(self.render_tools(window, cx))
             .child(table);
+        #[cfg(feature = "baseline")]
+        let table = table.child(self.baseline.over_table());
 
         let has_keys = self.details_focus.is_focused(window);
         let details = view::panel(&self.session)

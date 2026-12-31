@@ -17,19 +17,44 @@ pub const GROUPS: usize = 50;
 pub const CHURNED: usize = 20;
 /// The status of the last Pod to change, once all changes are through.
 pub const FINAL_STATUS: &str = "BaselineFinal";
+/// In the order of the alphabet, as the table has them.
+const APPS: [&str; 10] = [
+    "api", "batch", "cache", "checkout", "gateway", "mail", "payments", "search", "web", "worker",
+];
+/// Typed into the search field and taken back, a letter at a time: it matches most
+/// Pods, then few, then none.
+pub const QUERY: &str = "api-00004x";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BaselineCase {
     One,
     All,
     Discovery,
+    /// As `One` and `All`, of Pods that differ in what is searched and sorted by.
+    OneVaried,
+    AllVaried,
 }
 
 impl BaselineCase {
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::One, Self::All, Self::Discovery]
-            .into_iter()
-            .find(|case| case.name() == name)
+        [
+            Self::One,
+            Self::All,
+            Self::Discovery,
+            Self::OneVaried,
+            Self::AllVaried,
+        ]
+        .into_iter()
+        .find(|case| case.name() == name)
+    }
+
+    pub fn is_varied(self) -> bool {
+        matches!(self, Self::OneVaried | Self::AllVaried)
+    }
+
+    /// Whether its Pods are read in all namespaces.
+    pub fn is_all(self) -> bool {
+        matches!(self, Self::All | Self::AllVaried)
     }
 
     pub fn name(self) -> &'static str {
@@ -37,21 +62,58 @@ impl BaselineCase {
             Self::One => "one",
             Self::All => "all",
             Self::Discovery => "discovery",
+            Self::OneVaried => "one-varied",
+            Self::AllVaried => "all-varied",
         }
     }
 }
 
 /// The Pod at `ix` in the order of the table: namespace, name, UID.
 pub fn pod_identity(case: BaselineCase, ix: usize) -> (String, String, String) {
-    let (namespace, number) = match case {
-        BaselineCase::All => (ix * NAMESPACES / PODS, ix % (PODS / NAMESPACES)),
-        _ => (0, ix),
+    let each = if case.is_all() {
+        PODS / NAMESPACES
+    } else {
+        PODS
+    };
+    let (namespace, number) = (ix / each, ix % each);
+    let name = if case.is_varied() {
+        APPS[number * APPS.len() / each]
+    } else {
+        "web-6d4b75cb6d"
     };
     (
         format!("ns-{namespace:03}"),
-        format!("web-6d4b75cb6d-{number:05}"),
+        format!("{name}-{number:05}"),
         format!("00000000-0000-4000-8000-{ix:012}"),
     )
+}
+
+/// When the varied Pod at `ix` was created, in minutes: no two at once, and in
+/// another order than that of the names.
+pub fn created_minute(ix: usize) -> usize {
+    ix * 7_919 % PODS
+}
+
+/// Why the varied Pod at `ix` waits. Most run.
+pub fn waits_for(ix: usize) -> Option<&'static str> {
+    match ix % 10 {
+        3 => Some("CrashLoopBackOff"),
+        7 => Some("ImagePullBackOff"),
+        _ => None,
+    }
+}
+
+/// The UIDs that `query`, one word, has to leave of the varied Pods, in their order:
+/// that of the names or, `by_age`, the youngest first.
+pub fn found(case: BaselineCase, query: &str, by_age: bool) -> Vec<String> {
+    let mut found: Vec<_> = (0..PODS)
+        .map(|ix| (ix, pod_identity(case, ix)))
+        .filter(|(_, (namespace, name, _))| namespace.contains(query) || name.contains(query))
+        .collect();
+    if by_age {
+        found.sort_by_key(|(ix, _)| std::cmp::Reverse(created_minute(*ix)));
+    }
+    found.into_iter().map(|(_, (.., uid))| uid).collect()
 }
 
 /// Whether `rows` are exactly the Pods of `case`. A plausible count is not enough:

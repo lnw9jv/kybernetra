@@ -27,7 +27,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use data::{BaselineCase, CHURNED, FINAL_STATUS, GROUPS, KINDS, PODS, pod_identity};
+use data::{
+    BaselineCase, CHURNED, FINAL_STATUS, GROUPS, KINDS, PODS, created_minute, pod_identity,
+    waits_for,
+};
 
 pub const PAGE: usize = 100;
 pub const CONTEXT: &str = "baseline";
@@ -304,6 +307,15 @@ fn pod(
     version: u64,
 ) -> Value {
     let (namespace, name, uid) = pod_identity(case, ix);
+    let varied = case.is_varied();
+    let waiting = waiting.or_else(|| waits_for(ix).filter(|_| varied));
+    let created = if varied {
+        let minute = created_minute(ix);
+        let (day, hour) = (minute / 1_440 + 1, minute / 60 % 24);
+        format!("2026-01-{day:02}T{hour:02}:{:02}:00Z", minute % 60)
+    } else {
+        CREATED.into()
+    };
     let names = ["app", "proxy"];
     let containers: Vec<_> = names.iter().map(|name| container(name)).collect();
     let statuses: Vec<_> = names
@@ -337,7 +349,13 @@ fn pod(
     .collect();
     let label = |key: &str| format!("app.example.invalid/{key}");
     let labels: BTreeMap<_, _> = (0..8)
-        .map(|n| (label(&format!("label-{n}")), format!("value-of-label-{n}")))
+        .map(|n| {
+            let value = if varied && n == 0 { ix % 8 } else { n };
+            (
+                label(&format!("label-{n}")),
+                format!("value-of-label-{value}"),
+            )
+        })
         .collect();
     let annotations: BTreeMap<_, _> = (0..4)
         .map(|n| (label(&format!("annotation-{n}")), format!("{n:064x}")))
@@ -346,7 +364,7 @@ fn pod(
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {
             "name": name, "generateName": "web-6d4b75cb6d-", "namespace": namespace, "uid": uid,
-            "resourceVersion": version.to_string(), "creationTimestamp": CREATED,
+            "resourceVersion": version.to_string(), "creationTimestamp": created,
             "labels": labels, "annotations": annotations,
             "ownerReferences": [{
                 "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-6d4b75cb6d",
@@ -560,8 +578,8 @@ async fn answer(
     };
     // Each case is listed in one way, so that no client measures another by mistake.
     let resource = match (shared.case, path.as_str()) {
-        (BaselineCase::One, "/api/v1/namespaces/ns-000/pods")
-        | (BaselineCase::All, "/api/v1/pods") => PODS_RESOURCE,
+        (BaselineCase::One | BaselineCase::OneVaried, "/api/v1/namespaces/ns-000/pods")
+        | (BaselineCase::All | BaselineCase::AllVaried, "/api/v1/pods") => PODS_RESOURCE,
         (_, "/apis/apps/v1/namespaces/ns-000/deployments" | "/apis/apps/v1/deployments") => {
             DEPLOYMENTS
         }

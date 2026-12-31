@@ -1,7 +1,7 @@
 //! Measures the native app for the M6.0 performance baseline. `baseline_run`
 //! drives it; see `docs/decisions/performance-baseline.md`.
 //!
-//! `baseline_app <kubeconfig of baseline_api> <one|all|discovery>`
+//! `baseline_app <kubeconfig of baseline_api> <case>`
 //!
 //! Speaks as `baseline_backend` does, and tells what its window did as well.
 
@@ -12,15 +12,19 @@ use std::cell::Cell;
 use std::io::{self, BufRead as _, Write as _};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use baseline_data::{BaselineCase, churn_is_over, validate_kinds, validate_pods};
+use baseline_data::{BaselineCase, QUERY, churn_is_over, found, validate_kinds, validate_pods};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, AsyncApp, Entity, QuitMode, px, size};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Entity, Focusable as _, Keystroke, QuitMode,
+    px, size,
+};
 use kybernetra::catalog::Resource;
 use kybernetra::navigation::Scope;
 use kybernetra::session::{CatalogState, ListState};
+use kybernetra::table_view::SortBy;
 use kybernetra_app::shell::Shell;
 use kybernetra_cluster::kube::baseline::{Point, RECORDER};
 use kybernetra_cluster::kube::{self, Io};
@@ -28,6 +32,13 @@ use serde_json::json;
 
 const WIDTH: f32 = 1100.;
 const HEIGHT: f32 = 760.;
+/// How often a key is pressed: fast typing, and no multiple of the 100 ms at which
+/// changes are shown, so that the two do not stay in step.
+const KEY_EVERY: Duration = Duration::from_millis(130);
+/// How long before the next key the answer to the last is looked at.
+const LOOK: Duration = Duration::from_millis(15);
+/// How often [`QUERY`] is typed and taken back.
+const ROUNDS: usize = 3;
 
 fn say(line: impl std::fmt::Display) {
     println!("{line}");
@@ -43,7 +54,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().unwrap_or_else(|| give_up("which kubeconfig?"));
     let case = args.next().and_then(|name| BaselineCase::parse(&name));
-    let case = case.unwrap_or_else(|| give_up("the case is one, all or discovery"));
+    let case = case.unwrap_or_else(|| give_up("which case?"));
     let io = Arc::new(Io::new().unwrap_or_else(|error| give_up(error)));
     // The fixture alone: neither the demo contexts nor `$KUBECONFIG`.
     let contexts = kube::from_paths(vec![path.into()], &io).ok().flatten();
@@ -201,13 +212,81 @@ impl Driver {
         Err("the window did not come up in its size".into())
     }
 
+    async fn sleep_until(&self, at: Instant) {
+        let wait = at.saturating_duration_since(Instant::now());
+        self.cx.background_executor().timer(wait).await;
+    }
+
+    /// Types and takes back [`QUERY`] at a fixed pace, whether or not the table keeps
+    /// up. The milliseconds from when each key was due until its rows were painted,
+    /// `None` when the next key came first. From when it was due: a window too busy
+    /// to take a key makes the user wait as well.
+    async fn type_query(&mut self, by_age: bool, churns: bool) -> Result<Vec<Option<f64>>, String> {
+        let typed = (1..=QUERY.len()).map(|len| (&QUERY[len - 1..len], len));
+        let taken = (0..QUERY.len()).rev().map(|len| ("backspace", len));
+        let keys = typed.chain(taken).map(|(key, len)| {
+            let key = Keystroke::parse(key).map_err(|error| error.to_string())?;
+            Ok((key, &QUERY[..len], found(self.case, &QUERY[..len], by_age)))
+        });
+        let keys = keys.collect::<Result<Vec<_>, String>>()?;
+        if by_age {
+            self.drive(|shell, _, cx| shell.sort_by(SortBy::Age, cx))?;
+        }
+        self.drive(|shell, window, cx| {
+            let field = shell.search_input().focus_handle(cx);
+            field.focus(window, cx);
+        })?;
+        let mut due = Instant::now() + 4 * KEY_EVERY; // for the sort and the focus to be drawn
+        let snapshots = self.shell(|shell| shell.baseline().snapshots());
+        let mut times = Vec::new();
+        for (key, query, wanted) in keys.iter().cycle().take(ROUNDS * keys.len()) {
+            self.sleep_until(due).await;
+            let before = self.shell(|shell| shell.baseline().asked());
+            let key = key.clone();
+            self.window
+                .update(&mut self.cx, |_, window, cx| {
+                    window.dispatch_keystroke(key, cx)
+                })
+                .map_err(|error| error.to_string())?;
+            let asked = self.shell(|shell| shell.baseline().asked());
+            if asked != before + 1 {
+                return Err(format!("the search did not take the key for {query:?}"));
+            }
+            self.sleep_until(due + KEY_EVERY - LOOK).await;
+            let painted = self.shell(|shell| {
+                let rows = shell.visible_rows();
+                let right = rows.iter().map(|row| &row.uid).eq(wanted);
+                right
+                    .then(|| shell.baseline().painted(asked))
+                    .ok_or(format!("{} wrong rows for {query:?}", rows.len()))
+            })?;
+            times.push(painted.map(|at| (at - due).as_secs_f64() * 1_000.));
+            if self.hidden.get() {
+                return Err("the window was hidden".into());
+            }
+            due += KEY_EVERY;
+        }
+        if times.iter().all(Option::is_none) {
+            return Err("no key was seen to be painted".into());
+        }
+        if (self.shell(|shell| shell.baseline().snapshots()) > snapshots) != churns {
+            return Err(format!("changes came: {}, wanted: {churns}", !churns));
+        }
+        if by_age {
+            // The largest first, and then as the list came.
+            self.drive(|shell, _, cx| shell.sort_by(SortBy::Age, cx))?;
+            self.drive(|shell, _, cx| shell.sort_by(SortBy::Age, cx))?;
+        }
+        Ok(times)
+    }
+
     async fn measure(&mut self) -> Result<(), String> {
         let scale = self.settle_window().await?;
         let discovery = self.case == BaselineCase::Discovery;
         if !discovery {
             self.drive(|shell, window, cx| shell.choose_context(0, window, cx))?;
             self.deployments().await?;
-            if self.case == BaselineCase::All {
+            if self.case.is_all() {
                 self.drive(|shell, window, cx| shell.choose_scope(Scope::All, window, cx))?;
                 self.deployments().await?;
             }
@@ -252,6 +331,7 @@ impl Driver {
         let seen = |shell: &Shell| (shell.baseline().snapshots(), shell.baseline().frames());
         let (mut before, mut churn) = (self.shell(seen), (0, 0));
         let mut on_pods = true;
+        let mut typing = serde_json::Map::new();
         loop {
             let command = self.commands.next().await;
             match (command.as_deref(), &kinds) {
@@ -280,6 +360,12 @@ impl Driver {
                         self.deployments().await?;
                     }
                     say("switched");
+                }
+                (Some(name), Some(_)) if name.starts_with("type-") => {
+                    let (by_age, churns) = (name.contains("sorted"), name.contains("churn"));
+                    let times = self.type_query(by_age, churns).await?;
+                    typing.insert(name.into(), times.into());
+                    say("typed");
                 }
                 (Some("quit"), _) => break,
                 (command, _) => return Err(format!("unexpected command {command:?}")),
@@ -311,6 +397,7 @@ impl Driver {
             }
             result["snapshots"] = churn.0.into();
             result["frames"] = churn.1.into();
+            result["typing"] = typing.into();
         }
         say(format_args!("done {result}"));
         Ok(())

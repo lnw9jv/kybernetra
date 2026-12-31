@@ -9,7 +9,7 @@ mod baseline_data;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use baseline_data::{KINDS, validate_kinds};
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, Focusable as _, Keystroke, TestAppContext, VisualTestContext};
 use kybernetra::catalog::Resource;
 use kybernetra::session::{CatalogState, Failure, Row, Skipped};
 use kybernetra_app::shell::Shell;
@@ -134,6 +134,78 @@ async fn baseline_visible_row(cx: &mut TestAppContext) {
     select(&shell, cx, kind("", "Pod")); // without a run, as in the switch cycles
     cx.run_until_parked();
     assert_eq!(frames(&shell, cx), left);
+}
+
+/// A key counts once the table was painted with what it asked for, also when that is
+/// nothing. A frame that shows no other text, as after a change, does not.
+#[gpui_kit::test]
+#[allow(clippy::await_holding_lock)]
+async fn baseline_typed_text(cx: &mut TestAppContext) {
+    let _alone = alone();
+    let cluster = cluster(2);
+    let (shell, mut cx) = open(cx, &cluster).await;
+    let cx = &mut cx;
+    choose(&shell, cx);
+    cx.run_until_parked();
+    select(&shell, cx, kind("", "Pod"));
+    cx.run_until_parked();
+    shell.update_in(cx, |shell, window, cx| {
+        let field = shell.search_input().focus_handle(cx);
+        field.focus(window, cx);
+    });
+    cx.run_until_parked();
+    let seen = |cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let asked = shell.baseline().asked();
+            let names: Vec<_> = shell
+                .visible_rows()
+                .iter()
+                .map(|r| r.name.clone())
+                .collect();
+            (asked, shell.baseline().painted(asked), names)
+        })
+    };
+    // As the harness types: one key a time, straight into the window.
+    let press = |cx: &mut VisualTestContext, key: &'static str| {
+        let key = Keystroke::parse(key).unwrap();
+        cx.update(|window, cx| window.dispatch_keystroke(key, cx));
+        cx.run_until_parked();
+    };
+    let (start, ..) = seen(cx);
+    let mut last = std::time::Instant::now();
+    for (ix, (key, names)) in [
+        ("a", &["a"][..]),
+        ("-", &[]),
+        ("backspace", &["a"]),
+        ("backspace", &["a", "b"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        press(cx, key);
+        let (asked, painted, shown) = seen(cx);
+        assert_eq!(
+            (asked, &shown[..]),
+            (
+                start + ix as u64 + 1,
+                &names.iter().map(|n| n.to_string()).collect::<Vec<_>>()[..]
+            )
+        );
+        let painted = painted.expect("painted");
+        assert!(painted > last, "a paint of its own");
+        last = painted;
+    }
+    cluster.set_rows("", "pods", rows(&["a", "c"]));
+    cx.run_until_parked();
+    let (asked, painted, _) = seen(cx);
+    assert_eq!((asked, painted), (start + 4, Some(last)));
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.baseline().painted(asked - 1),
+            None,
+            "another came since"
+        );
+    });
 }
 
 #[gpui_kit::test]
