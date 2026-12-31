@@ -2026,3 +2026,73 @@ async fn a_long_message_stays_in_a_narrow_panel(cx: &mut TestAppContext) {
     );
 }
 
+fn details_offset(shell: &Entity<Shell>, cx: &VisualTestContext) -> gpui_kit::Pixels {
+    shell.read_with(cx, |s, _| s.details_scroll().offset().y)
+}
+
+fn offers_scrolling(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+    let keys = cx.update(|window, cx| shell.read(cx).key_bar(window, cx));
+    keys.iter().any(|(_, text)| *text == "Scroll")
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn page_keys_reach_the_last_event(cx: &mut TestAppContext) {
+    let events = (0..50).map(|i| ObjectEvent {
+        last: Some(i),
+        ..event(&format!("e.{i:02}"), "BackOff")
+    });
+    let (shell, mut cx, _) = at_pod(cx, events.collect()).await;
+    cx.simulate_resize(gpui_kit::size(px(640.), px(480.)));
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let link = link_highlight(&shell, &cx);
+    assert!(link.is_some());
+    assert!(offers_scrolling(&shell, &mut cx));
+    let list = cx.debug_bounds("details-items").unwrap();
+    assert!(
+        list.size.height >= px(80.),
+        "no room to read an event: {list:?}"
+    );
+    let below = |cx: &mut VisualTestContext| {
+        let list = cx.debug_bounds("details-items").unwrap();
+        cx.debug_bounds("event-e.00").unwrap().bottom() > list.bottom()
+    };
+    assert!(below(&mut cx), "the last one starts out of view");
+
+    let mut pages = 0;
+    while below(&mut cx) && pages < 100 {
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        pages += 1;
+    }
+    assert!(pages > 1 && !below(&mut cx), "{pages} pages");
+    let end = details_offset(&shell, &cx);
+    cx.simulate_keystrokes("pagedown");
+    cx.run_until_parked();
+    assert_eq!(details_offset(&shell, &cx), end, "it stops at the end");
+    assert_eq!(link_highlight(&shell, &cx), link);
+
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("pageup");
+    cx.run_until_parked();
+    assert_eq!(details_offset(&shell, &cx), end, "the table has the keys");
+
+    focus(&shell, &mut cx, |s| s.details_focus());
+    for _ in 0..=pages {
+        cx.simulate_keystrokes("pageup");
+    }
+    cx.run_until_parked();
+    assert_eq!(details_offset(&shell, &cx), px(0.));
+}
+
+#[gpui_kit::test]
+async fn a_panel_that_fits_offers_no_scrolling(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = at_pod(cx, vec![]).await;
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(1000.)));
+    cx.run_until_parked();
+    assert!(!offers_scrolling(&shell, &mut cx));
+}

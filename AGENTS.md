@@ -150,7 +150,8 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
     `c` copies the name, namespace or UID of the highlighted row. Clearing a filter and
     opening a row take a key pressed anew (`Shell::key_repeats`), whatever it closed.
   - Details: Up/Down highlight a link; Enter or a click follows it; Escape
-    goes Back (an open picker closes first); `r` refreshes.
+    goes Back (an open picker closes first); `r` refreshes; Page Up/Page Down
+    scroll, as the arrows stop at the last link.
   - Tab and Shift-Tab move between the table and the details panel.
     Only the side that has the keys shows an accented highlight. `cmd-q` quits.
   - `cmd-w` in the table or the panel closes the panel, however long the trail.
