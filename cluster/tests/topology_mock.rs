@@ -3,6 +3,7 @@ use std::sync::Arc;
 use futures::executor::block_on;
 use futures::{FutureExt, StreamExt};
 use kybernetra::catalog::Resource;
+use kybernetra::events::ObjectEvent;
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{
     Branch, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError, resolve,
@@ -67,6 +68,20 @@ impl Fixture {
 
     fn branches(&self, source: ObjectRef) -> Vec<Branch> {
         resolve(&self.topology_with(source, &self.catalog).expect("snapshot"))
+    }
+}
+
+fn event(reason: &str, last: i64) -> ObjectEvent {
+    ObjectEvent {
+        name: format!("e.{last}"),
+        kind: "Warning".into(),
+        reason: reason.into(),
+        message: "synthetic".into(),
+        source: "kubelet".into(),
+        container: None,
+        first: None,
+        last: Some(last),
+        count: 1,
     }
 }
 
@@ -413,4 +428,70 @@ fn a_missing_optional_configmap_is_reported_as_optional() {
         branches[0].issues,
         [issue(Some("checkout-config"), IssueKind::MissingOptional)]
     );
+}
+
+#[test]
+fn events_belong_to_one_uid() {
+    let f = staging();
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let replica_set = f.row(Kind::ReplicaSet, "checkout-7d9f");
+    let events = vec![event("Older", 1), event("Newer", 2)];
+    f.cluster.set_events(&pod.uid, events);
+    let reasons = |source| -> Vec<String> {
+        let snapshot = f.topology_with(source, &f.catalog).unwrap();
+        let newest = snapshot.events.newest.into_iter();
+        newest.map(|e| e.reason).collect()
+    };
+    assert_eq!(reasons(pod.clone()), ["Newer", "Older"]);
+    assert!(reasons(replica_set).is_empty());
+
+    f.cluster.set_events(&pod.uid, vec![event("Only", 3)]);
+    assert_eq!(reasons(pod), ["Only"], "replaced, not added");
+}
+
+#[test]
+fn refused_events_leave_the_links() {
+    let f = staging();
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    f.cluster.set_events(&pod.uid, vec![event("Hidden", 1)]);
+    let allowed = f.topology_with(pod.clone(), &f.catalog).unwrap();
+    assert_eq!(allowed.events.newest.len(), 1);
+
+    f.cluster.forbid("", "events");
+    let refused = f.topology_with(pod, &f.catalog).unwrap();
+    assert_eq!(refused.events.issue, Some(IssueKind::Forbidden));
+    assert!(refused.events.newest.is_empty());
+    assert_eq!(resolve(&refused), resolve(&allowed));
+    assert!(resolve(&refused).iter().all(|b| b.links.len() == 1));
+}
+
+#[test]
+fn the_demo_explains_its_failing_pods() {
+    let f = staging();
+    let of = |kind, name| {
+        let snapshot = f.topology_with(f.row(kind, name), &f.catalog).unwrap();
+        snapshot.events.newest
+    };
+    let crashing = of(Kind::Pod, "refunds-9c6f-x8vzt");
+    let warning = &crashing[0];
+    assert_eq!(
+        (warning.kind.as_str(), warning.reason.as_str()),
+        ("Warning", "BackOff")
+    );
+    assert_eq!(
+        (warning.count, warning.container.as_deref()),
+        (14, Some("app"))
+    );
+    assert_eq!(crashing[1].reason, "Scheduled");
+    assert_eq!(
+        of(Kind::Deployment, "refunds")[0].reason,
+        "ScalingReplicaSet"
+    );
+
+    let unpulled = of(Kind::Pod, "notifier-58cc-m4wlt");
+    assert_eq!(unpulled.len(), 1, "scheduled too long ago");
+    assert_eq!(unpulled[0].reason, "Failed");
+    assert!(unpulled[0].message.contains("registry.example/notifier"));
+
+    assert!(of(Kind::Pod, "ledger-5c4b-fghij").is_empty());
 }
