@@ -157,11 +157,15 @@ room for the variation seen between runs, and not what to aim for. CI checks non
   after 50.4 ms.
 - **Memory over time:** the median of cycles 8 to 10 at most 1 MiB over that of 2 to 4.
   A client above it asks for a longer run; it proves no leak.
-- **Refresh:** no target yet; it awaits two measured batches. The one for memory will be
-  on `rss_refresh_20_kib`. `rss_refresh_rise_kib` will have none: what the first
-  refreshes took is kept, so it was 16 and 0 KiB in two preliminary runs.
+- **Refresh:** in `app/refresh`, the median of each of `refresh_01_ms` to `refresh_20_ms`
+  at most 350, and of `rss_refresh_20_kib` at most 164,000. On 2f80126 the highest were
+  [304.5 ms and 154,704 KiB](baseline-results/README.md#2f80126-refresh). The room for
+  memory is about that of `rss_loaded_kib` in `app/one`. The median of rounds 18 to 20 may
+  be at most 1 MiB over that of 2 to 4, as for the cycles. `rss_refresh_rise_kib` has no
+  target: what the first refreshes took is kept, so its median was 0 KiB in both batches.
 
-b018965 is within all of them, so nothing has to be made faster for M6.3 as it stands.
+b018965 is within all of them, and 2f80126 within those of `app/one` and refresh, the
+only series run on it. So nothing has to be made faster for M6.3 as it stands.
 
 ## Results
 
