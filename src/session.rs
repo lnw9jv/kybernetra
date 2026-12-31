@@ -133,13 +133,21 @@ pub enum WatchUpdate {
         rows: Vec<Row>,
         troubles: Vec<Trouble>,
     },
+    /// Of several namespaces being read again, some are refused while others have
+    /// yet to answer: their rows are to go now.
+    Refused(Vec<Trouble>),
 }
+
+/// What a list whose watch says no more, and never answered, is told to be.
+pub const LIST_ENDED: &str = "the list ended without an answer";
 
 /// What is wrong with one of several namespaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trouble {
     pub namespace: String,
     pub why: Why,
+    /// Its list was read, perhaps as empty, and what was read still stands.
+    pub known: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +156,8 @@ pub enum Why {
     Failed(Failure),
     /// Its rows will not change; see [`WatchUpdate::WatchDenied`].
     NotWatched,
+    /// Its watch says no more; its rows are the last known.
+    Ended,
 }
 
 impl Trouble {
@@ -197,6 +207,11 @@ pub enum ListState {
         rows: Vec<Row>,
         troubles: Vec<Trouble>,
     },
+    /// The watch says no more and nothing was refused: these rows, read before,
+    /// are the last known.
+    Ended {
+        rows: Vec<Row>,
+    },
     Failed(Failure),
 }
 
@@ -218,6 +233,12 @@ pub struct Session {
     next: u64,
     catalog_ticket: Option<Ticket>,
     list_ticket: Option<Ticket>,
+    /// The list is being read again while what is known of it stays.
+    refreshing: bool,
+    /// The latest request has read its list, so the user may see its rows.
+    list_read: bool,
+    /// The list of this kind and scope has been read, perhaps as empty.
+    list_known: bool,
     /// The discovery ticket whose catalog is installed. Object actions carry
     /// it, so one from an earlier visit to the same context is rejected.
     origin: Option<Ticket>,
@@ -398,7 +419,8 @@ impl Session {
             ListState::Ready(rows)
             | ListState::Disconnected { rows, .. }
             | ListState::WatchDenied { rows, .. }
-            | ListState::Partial { rows, .. } => rows,
+            | ListState::Partial { rows, .. }
+            | ListState::Ended { rows } => rows,
             _ => &[],
         }
     }
@@ -457,10 +479,84 @@ impl Session {
         Some(self.begin_list())
     }
 
+    /// Reads the list on screen again. Its rows stay until an answer replaces them.
+    /// `None` when `origin` is stale or an answer is already awaited.
+    pub fn refresh_list(&mut self, origin: Ticket) -> Option<Ticket> {
+        if !self.accepts(origin) || self.refreshing {
+            return None;
+        }
+        match self.list {
+            ListState::Loading => None,
+            ListState::Idle | ListState::Failed(_) => Some(self.begin_list()),
+            _ => {
+                self.refreshing = true;
+                self.list_read = false;
+                let ticket = self.ticket();
+                self.list_ticket = Some(ticket);
+                Some(ticket)
+            }
+        }
+    }
+
+    /// Whether the rows on screen are being read again.
+    pub fn is_refreshing(&self) -> bool {
+        self.refreshing
+    }
+
+    /// While several namespaces are read again, what is known of each, with an
+    /// entry also for one read as empty. No entries else.
+    pub fn known_rows(&self) -> BTreeMap<String, Vec<Row>> {
+        let mut known = BTreeMap::new();
+        let Some(nav) = self.nav.as_ref().filter(|_| self.refreshing) else {
+            return known;
+        };
+        let names = nav.scope.names();
+        if !nav.selected.namespaced || names.len() < 2 {
+            return known;
+        }
+        let troubles: &[Trouble] = match &self.list {
+            ListState::Partial { troubles, .. } => troubles,
+            _ => &[],
+        };
+        let lost = |name: &str| troubles.iter().any(|t| t.namespace == name && !t.known);
+        for name in names.into_iter().filter(|name| !lost(name)) {
+            known.insert(name, Vec::new());
+        }
+        for row in self.rows() {
+            let namespace = row.namespace.as_ref();
+            if let Some(rows) = namespace.and_then(|namespace| known.get_mut(namespace)) {
+                rows.push(row.clone());
+            }
+        }
+        known
+    }
+
+    /// The watch of `ticket` says no more. Whatever still waited for it is told.
+    /// `false`, changing nothing, when nothing did.
+    pub fn end_list(&mut self, ticket: Ticket) -> bool {
+        let loading = self.list == ListState::Loading;
+        let down = matches!(self.list, ListState::Disconnected { .. });
+        if self.list_ticket != Some(ticket) || !(loading || self.refreshing || down) {
+            return false;
+        }
+        self.refreshing = false;
+        self.revision += 1;
+        self.list = if !loading && self.list_known {
+            let rows = self.take_rows();
+            ListState::Ended { rows }
+        } else {
+            ListState::Failed(Failure::Unavailable(LIST_ENDED.into()))
+        };
+        true
+    }
+
     /// Whether a watch gave up, so that choosing the same again retries it.
     fn ended(&self) -> bool {
+        if self.refreshing {
+            return false;
+        }
         match &self.list {
-            ListState::Failed(_) | ListState::WatchDenied { .. } => true,
+            ListState::Failed(_) | ListState::WatchDenied { .. } | ListState::Ended { .. } => true,
             ListState::Partial { troubles, .. } => troubles.iter().any(|t| !t.is_retried()),
             _ => false,
         }
@@ -472,12 +568,20 @@ impl Session {
             return false;
         }
         self.revision += 1;
+        if let WatchUpdate::Refused(refused) = update {
+            self.refuse(refused);
+            return true;
+        }
+        self.refreshing = false;
         self.list = match update {
+            WatchUpdate::Refused(_) => return true, // handled above
             WatchUpdate::Snapshot(rows) => {
+                (self.list_read, self.list_known) = (true, true);
                 self.reconcile_detail(&rows);
                 ListState::Ready(rows)
             }
             WatchUpdate::Partial { rows, troubles } => {
+                (self.list_read, self.list_known) = (true, true);
                 // Rows missing from a namespace in trouble prove nothing.
                 let shown = self.detail.as_ref().map(|detail| detail.source());
                 let known =
@@ -488,22 +592,46 @@ impl Session {
                 ListState::Partial { rows, troubles }
             }
             WatchUpdate::Failed(Failure::Disconnected(reason)) => {
-                let rows = match std::mem::take(&mut self.list) {
-                    ListState::Ready(rows) | ListState::Disconnected { rows, .. } => rows,
-                    _ => Vec::new(),
-                };
+                let rows = self.take_rows();
                 ListState::Disconnected { rows, reason }
             }
             WatchUpdate::Failed(failure) => ListState::Failed(failure),
-            WatchUpdate::WatchDenied(reason) => match std::mem::take(&mut self.list) {
-                ListState::Ready(rows) | ListState::Disconnected { rows, .. } => {
-                    ListState::WatchDenied { rows, reason }
-                }
-                // Nothing was read: an ordinary refusal.
-                _ => ListState::Failed(Failure::Forbidden(reason)),
-            },
+            WatchUpdate::WatchDenied(reason) if self.list_read => {
+                let rows = self.take_rows();
+                ListState::WatchDenied { rows, reason }
+            }
+            // Nothing was read: an ordinary refusal. Rows of before prove nothing.
+            WatchUpdate::WatchDenied(reason) => ListState::Failed(Failure::Forbidden(reason)),
         };
         true
+    }
+
+    /// The rows of the list, which is left empty.
+    fn take_rows(&mut self) -> Vec<Row> {
+        match std::mem::take(&mut self.list) {
+            ListState::Ready(rows)
+            | ListState::Disconnected { rows, .. }
+            | ListState::WatchDenied { rows, .. }
+            | ListState::Partial { rows, .. }
+            | ListState::Ended { rows } => rows,
+            ListState::Idle | ListState::Loading | ListState::Failed(_) => Vec::new(),
+        }
+    }
+
+    /// Drops the rows of the namespaces in `refused` and names them. Rows that go
+    /// this way are not gone from the cluster, so the panel stays as it is.
+    fn refuse(&mut self, refused: Vec<Trouble>) {
+        let mut troubles = match &mut self.list {
+            ListState::Partial { troubles, .. } => std::mem::take(troubles),
+            _ => Vec::new(),
+        };
+        let mut rows = self.take_rows();
+        let lost = |namespace: &str| refused.iter().any(|t| t.namespace == namespace);
+        rows.retain(|row| !row.namespace.as_deref().is_some_and(lost));
+        troubles.retain(|old| !lost(&old.namespace));
+        troubles.extend(refused);
+        troubles.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        self.list = ListState::Partial { rows, troubles };
     }
 
     fn begin(&mut self, target: Target) -> Ticket {
@@ -516,6 +644,7 @@ impl Session {
         self.revision += 1;
         self.list = ListState::Idle;
         self.list_ticket = None;
+        (self.refreshing, self.list_read, self.list_known) = (false, false, false);
         let ticket = self.ticket();
         self.catalog_ticket = Some(ticket);
         ticket
@@ -524,6 +653,7 @@ impl Session {
     fn begin_list(&mut self) -> Ticket {
         self.revision += 1;
         self.list = ListState::Loading;
+        (self.refreshing, self.list_read, self.list_known) = (false, false, false);
         let ticket = self.ticket();
         self.list_ticket = Some(ticket);
         ticket

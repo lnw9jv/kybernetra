@@ -33,6 +33,8 @@ pub enum BaselineCase {
     /// As `One` and `All`, of Pods that differ in what is searched and sorted by.
     OneVaried,
     AllVaried,
+    /// As `One`, of a list that is read again and again.
+    Refresh,
 }
 
 impl BaselineCase {
@@ -43,6 +45,7 @@ impl BaselineCase {
             Self::Discovery,
             Self::OneVaried,
             Self::AllVaried,
+            Self::Refresh,
         ]
         .into_iter()
         .find(|case| case.name() == name)
@@ -64,8 +67,23 @@ impl BaselineCase {
             Self::Discovery => "discovery",
             Self::OneVaried => "one-varied",
             Self::AllVaried => "all-varied",
+            Self::Refresh => "refresh",
         }
     }
+}
+
+/// How often the list is read again in one sample.
+pub const REFRESHES: usize = 25;
+
+/// The status the first Pod has from the `round`th refresh on, the first being 1. In
+/// letters, as the app shows no other reason. Fails in another case, or without such
+/// a round.
+pub fn refreshed_status(case: BaselineCase, round: usize) -> Result<String, String> {
+    if case != BaselineCase::Refresh || !(1..=REFRESHES).contains(&round) {
+        return Err(format!("no refresh {round} of {}", case.name()));
+    }
+    let letter = char::from(b'A' + (round - 1) as u8);
+    Ok(format!("Refreshed{letter}"))
 }
 
 /// The Pod at `ix` in the order of the table: namespace, name, UID.

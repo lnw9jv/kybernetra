@@ -6,8 +6,8 @@ use std::sync::Arc;
 use kybernetra::catalog::Resource;
 use kybernetra::navigation::Scope;
 use kybernetra::session::{
-    CatalogState, DetailState, Failure, ListState, Row, Session, Skipped, Ticket, Trouble,
-    WatchUpdate, Why,
+    CatalogState, DetailState, Failure, LIST_ENDED, ListState, Row, Session, Skipped, Ticket,
+    Trouble, WatchUpdate, Why,
 };
 use kybernetra::topology::ObjectRef;
 
@@ -1417,6 +1417,7 @@ fn an_object_is_gone_only_when_its_own_namespace_was_read() {
         troubles: vec![Trouble {
             namespace: namespace.into(),
             why: Why::Failed(failure),
+            known: false,
         }],
     };
     let down = Failure::Disconnected("reset".into());
@@ -1432,4 +1433,360 @@ fn an_object_is_gone_only_when_its_own_namespace_was_read() {
     // One that gave up is tried again by choosing the same.
     session.apply_list(list, without("ns", Failure::Forbidden("no".into())));
     assert!(session.choose_scope(origin, both).is_some());
+}
+
+// ---- refreshing the list --------------------------------------------------
+
+fn ready(rows: &[&str]) -> (Session, Ticket, Ticket) {
+    let (mut session, list) = loaded(&[common::deployments(), common::configmaps()]);
+    let rows = rows.iter().map(|name| row(name)).collect();
+    assert!(session.apply_list(list, WatchUpdate::Snapshot(rows)));
+    let origin = session.origin().unwrap();
+    (session, origin, list)
+}
+
+fn down() -> Failure {
+    Failure::Disconnected("down".into())
+}
+
+fn refusal() -> Failure {
+    Failure::Forbidden("no".into())
+}
+
+fn trouble(namespace: &str, failure: Failure, known: bool) -> Trouble {
+    Trouble {
+        namespace: namespace.into(),
+        why: Why::Failed(failure),
+        known,
+    }
+}
+
+fn partial(rows: Vec<Row>, troubles: Vec<Trouble>) -> WatchUpdate {
+    WatchUpdate::Partial { rows, troubles }
+}
+
+/// `a`, `b` and `c` on screen together, with no list read yet.
+fn abc() -> (Session, Ticket, Ticket) {
+    let (mut session, _) = loaded(&[common::deployments()]);
+    let origin = session.origin().unwrap();
+    let names = ["a", "b", "c"].map(String::from).into();
+    let list = session
+        .choose_scope(origin, Scope::of(names).unwrap())
+        .unwrap();
+    (session, origin, list)
+}
+
+fn each_in(namespaces: &[&str]) -> Vec<Row> {
+    namespaces.iter().map(|ns| in_namespace(ns, "x")).collect()
+}
+
+fn names_in(session: &Session) -> Vec<&str> {
+    let rows = session.rows().iter();
+    rows.filter_map(|row| row.namespace.as_deref()).collect()
+}
+
+#[test]
+fn a_refresh_keeps_the_rows_until_it_is_answered() {
+    let (mut session, origin, _) = ready(&["x"]);
+    let before = session.revision();
+    let ticket = session.refresh_list(origin).expect("a ticket");
+    assert_eq!(session.list(), &ListState::Ready(vec![row("x")]));
+    assert!(session.is_refreshing());
+    assert_eq!(session.revision(), before);
+    assert!(session.refresh_list(origin).is_none());
+    session.apply_list(ticket, WatchUpdate::Snapshot(vec![]));
+    assert_eq!(session.list(), &ListState::Ready(vec![]));
+    assert!(!session.is_refreshing());
+}
+
+#[test]
+fn a_refresh_rejects_what_the_old_watch_still_says() {
+    let (mut session, origin, old) = ready(&["x"]);
+    let ticket = session.refresh_list(origin).unwrap();
+    assert!(!session.apply_list(old, WatchUpdate::Snapshot(vec![row("y")])));
+    assert_eq!(session.list(), &ListState::Ready(vec![row("x")]));
+    assert!(session.is_refreshing());
+    session.select(common::configmaps()).unwrap();
+    assert!(!session.apply_list(ticket, WatchUpdate::Snapshot(vec![row("x")])));
+    assert!(!session.is_refreshing());
+}
+
+#[test]
+fn a_refresh_that_is_disconnected_keeps_the_rows_of_any_state() {
+    let kept = ListState::Disconnected {
+        rows: vec![row("x")],
+        reason: "down".into(),
+    };
+    type State<'a> = &'a dyn Fn(&mut Session, Ticket, Ticket);
+    let states: [State; 5] = [
+        &|_, _, _| {},
+        &|session, list, _| {
+            session.apply_list(list, WatchUpdate::Failed(down()));
+        },
+        &|session, list, _| {
+            session.apply_list(list, WatchUpdate::WatchDenied("no".into()));
+        },
+        &|session, list, _| {
+            let troubles = vec![trouble("ns", down(), true)];
+            session.apply_list(list, partial(vec![row("x")], troubles));
+        },
+        &|session, _, origin| {
+            let ticket = session.refresh_list(origin).unwrap();
+            assert!(session.end_list(ticket));
+            assert!(matches!(session.list(), ListState::Ended { .. }));
+        },
+    ];
+    for state in states {
+        let (mut session, origin, list) = ready(&["x"]);
+        state(&mut session, list, origin);
+        let ticket = session.refresh_list(origin).unwrap();
+        session.apply_list(ticket, WatchUpdate::Failed(down()));
+        assert_eq!(session.list(), &kept);
+        assert!(!session.is_refreshing());
+    }
+}
+
+#[test]
+fn a_refresh_that_is_refused_drops_the_rows() {
+    let (mut session, origin, _) = ready(&["x"]);
+    let ticket = session.refresh_list(origin).unwrap();
+    session.apply_list(ticket, WatchUpdate::Failed(refusal()));
+    assert_eq!(session.list(), &ListState::Failed(refusal()));
+    assert!(session.rows().is_empty());
+}
+
+#[test]
+fn old_rows_do_not_prove_that_the_list_may_be_read() {
+    for disconnected in [false, true] {
+        let (mut session, origin, _) = ready(&["x"]);
+        let ticket = session.refresh_list(origin).unwrap();
+        if disconnected {
+            session.apply_list(ticket, WatchUpdate::Failed(down()));
+        }
+        session.apply_list(ticket, WatchUpdate::WatchDenied("no".into()));
+        assert_eq!(session.list(), &ListState::Failed(refusal()));
+    }
+    let (mut session, origin, _) = ready(&["x"]);
+    let ticket = session.refresh_list(origin).unwrap();
+    session.apply_list(ticket, WatchUpdate::Snapshot(vec![row("x")]));
+    session.apply_list(ticket, WatchUpdate::WatchDenied("no".into()));
+    assert!(matches!(session.list(), ListState::WatchDenied { rows, .. } if rows.len() == 1));
+}
+
+#[test]
+fn a_refresh_of_a_failed_list_loads() {
+    let (mut session, origin, list) = ready(&["x"]);
+    session.apply_list(list, WatchUpdate::Failed(refusal()));
+    assert!(session.refresh_list(origin).is_some());
+    assert_eq!(session.list(), &ListState::Loading);
+    assert!(!session.is_refreshing());
+    assert!(session.refresh_list(origin).is_none());
+}
+
+#[test]
+fn a_refresh_needs_a_list_and_a_current_origin() {
+    let mut session = Session::default();
+    let ticket = session.choose_context("a", "ns");
+    assert!(session.refresh_list(ticket).is_none(), "no catalog");
+    let (mut session, origin, _) = ready(&["x"]);
+    session.retry().unwrap();
+    assert!(session.refresh_list(origin).is_none(), "stale origin");
+}
+
+#[test]
+fn choosing_the_same_kind_leaves_a_refresh_alone() {
+    let (mut session, origin, list) = ready(&["x"]);
+    session.apply_list(list, WatchUpdate::WatchDenied("no".into()));
+    session.refresh_list(origin).unwrap();
+    assert!(session.select(common::deployments()).is_none());
+    assert_eq!(session.rows(), [row("x")]);
+}
+
+#[test]
+fn a_refresh_keeps_the_trail_and_does_not_follow_a_replacement() {
+    let (mut session, origin, _) = ready(&["x"]);
+    let source = session.object_ref(&row("x")).unwrap();
+    session.open_object(origin, source.clone()).unwrap();
+    let ticket = session.refresh_list(origin).unwrap();
+    assert_eq!(
+        session.detail(),
+        Some(&DetailState::Loading(source.clone()))
+    );
+    assert!(session.history().is_empty());
+    let replaced = Row {
+        uid: "uid-new".into(),
+        ..row("x")
+    };
+    session.apply_list(ticket, WatchUpdate::Snapshot(vec![replaced]));
+    assert_eq!(session.detail(), Some(&DetailState::Replaced(source)));
+}
+
+#[test]
+fn a_first_list_that_ends_unanswered_fails() {
+    let (mut session, list) = loaded(&[common::deployments()]);
+    assert!(session.end_list(list));
+    let ended = Failure::Unavailable(LIST_ENDED.into());
+    assert_eq!(session.list(), &ListState::Failed(ended));
+}
+
+#[test]
+fn a_refresh_that_ends_unanswered_keeps_the_rows() {
+    for disconnected in [false, true] {
+        let (mut session, origin, list) = ready(&["x"]);
+        let ticket = if disconnected {
+            session.apply_list(list, WatchUpdate::Failed(down()));
+            list
+        } else {
+            session.refresh_list(origin).unwrap()
+        };
+        assert!(session.end_list(ticket));
+        assert_eq!(
+            session.list(),
+            &ListState::Ended {
+                rows: vec![row("x")]
+            }
+        );
+        assert!(!session.is_refreshing());
+        assert!(session.select(common::deployments()).is_some());
+        assert_eq!(session.list(), &ListState::Loading);
+    }
+    let (mut session, origin, _) = ready(&["x"]);
+    let ticket = session.refresh_list(origin).unwrap();
+    session.end_list(ticket);
+    assert!(session.refresh_list(origin).is_some());
+    assert_eq!(session.rows(), [row("x")]);
+}
+
+#[test]
+fn an_end_that_changes_nothing() {
+    let updates = [
+        WatchUpdate::Snapshot(vec![row("x")]),
+        WatchUpdate::WatchDenied("no".into()),
+        WatchUpdate::Failed(refusal()),
+    ];
+    for update in updates {
+        let (mut session, _, list) = ready(&["x"]);
+        session.apply_list(list, update);
+        let before = session.list().clone();
+        assert!(!session.end_list(list));
+        assert_eq!(session.list(), &before);
+    }
+    let (mut session, origin, old) = ready(&["x"]);
+    session.refresh_list(origin).unwrap();
+    assert!(!session.end_list(old));
+    assert!(session.is_refreshing());
+}
+
+#[test]
+fn a_refusal_drops_only_its_rows_and_the_refresh_goes_on() {
+    let (mut session, origin, list) = abc();
+    let earlier = vec![trouble("b", down(), true), trouble("c", down(), true)];
+    session.apply_list(list, partial(each_in(&["a", "b", "c"]), earlier));
+    let ticket = session.refresh_list(origin).unwrap();
+    let before = session.revision();
+    let refused = vec![trouble("b", refusal(), false)];
+    session.apply_list(ticket, WatchUpdate::Refused(refused));
+    assert_eq!(names_in(&session), ["a", "c"]);
+    let ListState::Partial { troubles, .. } = session.list() else {
+        panic!("{:?}", session.list())
+    };
+    assert_eq!(
+        troubles,
+        &[trouble("b", refusal(), false), trouble("c", down(), true)]
+    );
+    assert!(session.revision() > before);
+    assert!(session.is_refreshing());
+    assert!(session.refresh_list(origin).is_none());
+}
+
+#[test]
+fn refusals_told_together_are_one_change() {
+    let (mut session, origin, list) = abc();
+    session.apply_list(list, WatchUpdate::Snapshot(each_in(&["a", "b", "c"])));
+    let ticket = session.refresh_list(origin).unwrap();
+    let before = session.revision();
+    let refused = vec![
+        trouble("a", refusal(), false),
+        trouble("b", refusal(), false),
+    ];
+    session.apply_list(ticket, WatchUpdate::Refused(refused.clone()));
+    assert_eq!(names_in(&session), ["c"]);
+    assert!(matches!(session.list(), ListState::Partial { troubles, .. } if *troubles == refused));
+    assert_eq!(session.revision(), before + 1);
+}
+
+#[test]
+fn an_empty_list_that_was_read_is_known() {
+    for known in [false, true] {
+        let (mut session, origin, list) = abc();
+        let troubles = vec![trouble("c", down(), known)];
+        session.apply_list(list, partial(each_in(&["a"]), troubles));
+        assert!(session.known_rows().is_empty(), "no refresh");
+        session.refresh_list(origin).unwrap();
+        let mut expected = std::collections::BTreeMap::from([
+            ("a".to_string(), each_in(&["a"])),
+            ("b".to_string(), vec![]),
+        ]);
+        if known {
+            expected.insert("c".into(), vec![]);
+        }
+        assert_eq!(session.known_rows(), expected);
+    }
+}
+
+#[test]
+fn an_end_tells_an_empty_list_from_none() {
+    let (mut session, origin, _) = ready(&[]);
+    let ticket = session.refresh_list(origin).unwrap();
+    session.end_list(ticket);
+    assert_eq!(session.list(), &ListState::Ended { rows: vec![] });
+
+    let ended = ListState::Failed(Failure::Unavailable(LIST_ENDED.into()));
+    for refreshed in [false, true] {
+        let (mut session, list) = loaded(&[common::deployments()]);
+        session.apply_list(list, WatchUpdate::Failed(down()));
+        let ticket = if refreshed {
+            session.refresh_list(session.origin().unwrap()).unwrap()
+        } else {
+            list
+        };
+        session.end_list(ticket);
+        assert_eq!(session.list(), &ended, "refreshed: {refreshed}");
+    }
+}
+
+#[test]
+fn a_refusal_does_not_call_an_open_object_gone() {
+    for open in ["a", "b"] {
+        let (mut session, origin, list) = abc();
+        session.apply_list(list, WatchUpdate::Snapshot(each_in(&["a", "b", "c"])));
+        let source = session.object_ref(&in_namespace(open, "x")).unwrap();
+        session.open_object(origin, source.clone()).unwrap();
+        let ticket = session.refresh_list(origin).unwrap();
+        let refused = vec![trouble("b", refusal(), false)];
+        session.apply_list(ticket, WatchUpdate::Refused(refused));
+        assert_eq!(session.detail(), Some(&DetailState::Loading(source)));
+    }
+}
+
+#[test]
+fn a_late_refresh_does_not_cross_a_reconnect_or_a_visit() {
+    let leave: [&dyn Fn(&mut Session); 2] = [
+        &|session| {
+            session.retry().unwrap();
+        },
+        &|session| {
+            session.choose_context("b", "ns");
+            session.choose_context("a", "ns");
+        },
+    ];
+    for leave in leave {
+        let (mut session, origin, _) = ready(&["x"]);
+        let ticket = session.refresh_list(origin).unwrap();
+        leave(&mut session);
+        assert!(!session.apply_list(ticket, WatchUpdate::Snapshot(vec![row("x")])));
+        assert!(!session.end_list(ticket));
+        assert!(!session.is_refreshing());
+        assert!(session.rows().is_empty());
+    }
 }

@@ -3,7 +3,7 @@
 //! `cargo run --release -p kybernetra-cluster --example baseline_api -- <case>`
 //!
 //! Prints `ready <kubeconfig>`, then one line for each command: `hold-last-page`,
-//! `release`, `churn`, `status` or `quit`. `baseline_run` drives it.
+//! `release`, `churn`, `renew-NN`, `status` or `quit`. `baseline_run` drives it.
 
 #[path = "../tests/support/baseline_fixture.rs"]
 mod baseline_fixture;
@@ -26,7 +26,7 @@ async fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let case = args.next().and_then(|name| BaselineCase::parse(&name));
     let case = case.ok_or_else(|| {
-        io::Error::other("usage: baseline_api <one|all|discovery|one-varied|all-varied>")
+        io::Error::other("usage: baseline_api <one|all|discovery|one-varied|all-varied|refresh>")
     })?;
     let fault = match args.next().as_deref() {
         None => Fault::None,
@@ -73,7 +73,13 @@ async fn main() -> io::Result<()> {
                 }))?;
             }
             "quit" => break,
-            other => say(format_args!("unknown command {other}"))?,
+            other => match other.strip_prefix("renew-").and_then(|n| n.parse().ok()) {
+                Some(round) => match fixture.renew(round) {
+                    Ok(()) => say("renewed")?,
+                    Err(why) => say(format_args!("failed {why}"))?,
+                },
+                None => say(format_args!("unknown command {other}"))?,
+            },
         }
     }
     Ok(()) // dropping the fixture removes its directory

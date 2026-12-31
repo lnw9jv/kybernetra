@@ -211,6 +211,16 @@ detected at once. A shorter `watcher::Config::timeout` in `watch_config` would
 shorten the stale period at the cost of more requests. Task 7's live check
 uses a reset, so it will not show this.
 
+A stream that ends without a word after it has answered still leaves the table
+"Live": only one that never answered, or was down, is said to have stopped.
+
+## Known limit: a refresh of Nodes counts the Pods anew
+
+`r` on Nodes opens a new watch, and `with_pod_counts` starts without counts. Until
+the Pods are counted again the Pods column shows a dash, and a sort by it falls back
+to the order of the list, as after Cmd-R. The last counts could be kept in
+`KubeBackend` to seed the next watch.
+
 ## Verification status
 
 - Step 3 passed on macOS with the offline demo backend.

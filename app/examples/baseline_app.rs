@@ -14,12 +14,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use baseline_data::{BaselineCase, QUERY, churn_is_over, found, validate_kinds, validate_pods};
+use baseline_data::{
+    BaselineCase, QUERY, churn_is_over, found, refreshed_status, validate_kinds, validate_pods,
+};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Entity, Focusable as _, Keystroke, QuitMode,
-    px, size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Entity, Focusable as _, KeyUpEvent, Keystroke,
+    PlatformInput, QuitMode, px, size,
 };
 use kybernetra::catalog::Resource;
 use kybernetra::navigation::Scope;
@@ -143,6 +145,7 @@ impl Driver {
                         Err(format!("{failure:?}"))
                     }
                     (_, ListState::Disconnected { reason, .. }) => Err(reason.clone()),
+                    (_, ListState::Ended { .. }) => Err("the list ended".into()),
                     _ => Ok(()),
                 },
             )?;
@@ -280,6 +283,40 @@ impl Driver {
         Ok(times)
     }
 
+    /// Presses `r` on the Pods, and the milliseconds until a row of the new list was
+    /// painted.
+    async fn refresh(&mut self, round: usize) -> Result<f64, String> {
+        let wanted = refreshed_status(self.case, round)?; // before anything is read
+        self.drive(|shell, window, cx| shell.table_focus().clone().focus(window, cx))?;
+        let keystroke = Keystroke::parse("r").map_err(|error| error.to_string())?;
+        let run = RECORDER.begin();
+        self.window
+            .update(&mut self.cx, |_, window, cx| {
+                window.dispatch_keystroke(keystroke.clone(), cx);
+                // Without it the next `r` is one that was held down.
+                let up = PlatformInput::KeyUp(KeyUpEvent { keystroke });
+                window.dispatch_event(up, cx);
+            })
+            .map_err(|error| error.to_string())?;
+        self.until(|_| RECORDER.has(run, Point::FirstRender))
+            .await?;
+        let took = RECORDER.finish(run, &[Point::FirstRender])?[0];
+        self.shell(|shell| {
+            let first = shell.session().rows().first();
+            let health = first.and_then(|row| row.health.as_ref());
+            let painted = shell.baseline().painted_status();
+            if painted.as_ref() != Some(&wanted) || health.is_none_or(|h| h.status != wanted) {
+                return Err(format!("{painted:?} painted instead of {wanted}"));
+            }
+            if shell.session().is_refreshing() {
+                return Err("still refreshing".into());
+            }
+            Ok(())
+        })?;
+        self.validate()?;
+        Ok(took.as_secs_f64() * 1_000.)
+    }
+
     async fn measure(&mut self) -> Result<(), String> {
         let scale = self.settle_window().await?;
         let discovery = self.case == BaselineCase::Discovery;
@@ -332,6 +369,7 @@ impl Driver {
         let (mut before, mut churn) = (self.shell(seen), (0, 0));
         let mut on_pods = true;
         let mut typing = serde_json::Map::new();
+        let mut refreshes = Vec::new();
         loop {
             let command = self.commands.next().await;
             match (command.as_deref(), &kinds) {
@@ -367,6 +405,12 @@ impl Driver {
                     typing.insert(name.into(), times.into());
                     say("typed");
                 }
+                (Some(name), Some(_)) if name.starts_with("refresh-") => {
+                    let round = name["refresh-".len()..].parse();
+                    let round = round.map_err(|_| format!("no round in {name}"))?;
+                    refreshes.push(self.refresh(round).await?);
+                    say("refreshed");
+                }
                 (Some("quit"), _) => break,
                 (command, _) => return Err(format!("unexpected command {command:?}")),
             }
@@ -398,6 +442,7 @@ impl Driver {
             result["snapshots"] = churn.0.into();
             result["frames"] = churn.1.into();
             result["typing"] = typing.into();
+            result["refresh_ms"] = refreshes.into();
         }
         say(format_args!("done {result}"));
         Ok(())
