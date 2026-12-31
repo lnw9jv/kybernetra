@@ -7,6 +7,7 @@ use gpui_kit::{
     AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, WindowOptions,
 };
 use kybernetra::catalog::Resource;
+use kybernetra::events::ObjectEvent;
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row, Skipped};
 use kybernetra::topology::{Kind, ObjectRef};
 use kybernetra_app::chrome::place;
@@ -1003,11 +1004,36 @@ impl Demo {
         })
     }
 
+    /// The reasons of the Events on screen; none without a panel.
+    fn reasons(&self) -> Vec<String> {
+        self.shell.read_with(&self.cx, |shell, _| {
+            let Some(DetailState::Ready { snapshot, .. }) = shell.session().detail() else {
+                return vec![];
+            };
+            let events = snapshot.events.newest.iter();
+            events.map(|e| e.reason.clone()).collect()
+        })
+    }
+
     fn ready(&self) -> bool {
         self.shell.read_with(&self.cx, |shell, _| {
             matches!(shell.session().detail(), Some(DetailState::Ready { .. }))
         })
     }
+}
+
+fn event(reason: &str) -> Vec<ObjectEvent> {
+    vec![ObjectEvent {
+        name: "e.1".into(),
+        kind: "Normal".into(),
+        reason: reason.into(),
+        message: "synthetic".into(),
+        source: "kubelet".into(),
+        container: None,
+        first: None,
+        last: Some(1),
+        count: 1,
+    }]
 }
 
 #[gpui_kit::test]
@@ -1037,7 +1063,9 @@ async fn opening_a_row_reads_it_and_links_follow_with_the_table(cx: &mut TestApp
 async fn back_discards_late_detail_failure(cx: &mut TestAppContext) {
     let mut d = staging(cx).await;
     let checkout = d.row("checkout");
-    d.open(checkout);
+    d.cluster.set_events(&checkout.uid, event("Before"));
+    d.open(checkout.clone());
+    assert_eq!(d.reasons(), ["Before"]);
     let (origin, shown, target) = (d.origin(), d.shown(), d.first_link());
 
     // The ReplicaSet read is held, then Back leaves before it answers.
@@ -1049,6 +1077,8 @@ async fn back_discards_late_detail_failure(cx: &mut TestAppContext) {
     d.cx.run_until_parked();
     assert_eq!(d.cluster.active_requests(), 2, "watch plus the held read");
     assert_eq!(d.selected(), "replicasets");
+    assert!(d.reasons().is_empty(), "nothing old while loading");
+    d.cluster.set_events(&checkout.uid, event("After"));
 
     let closed = d
         .shell
@@ -1067,6 +1097,7 @@ async fn back_discards_late_detail_failure(cx: &mut TestAppContext) {
     d.cx.run_until_parked();
     assert!(d.ready(), "a late answer changes nothing");
     assert_eq!(d.detail_source().as_deref(), Some("checkout"));
+    assert_eq!(d.reasons(), ["After"], "read again");
     assert_eq!(d.selected(), "deployments");
 }
 
@@ -1383,4 +1414,83 @@ async fn a_new_window_takes_the_system_appearance(cx: &mut TestAppContext) {
     task.await.expect("window opens");
 
     cx.update(|cx| assert!(!Theme::global(cx).mode.is_dark()));
+}
+
+#[gpui_kit::test]
+async fn a_pod_left_while_loading_shows_no_events(cx: &mut TestAppContext) {
+    let mut d = staging(cx).await;
+    d.shell
+        .update(&mut d.cx, |shell, cx| shell.select(pods(), cx));
+    d.cx.run_until_parked();
+    let (a, b) = (d.row("checkout-7d9f-abcde"), d.row("ledger-5c4b-fghij"));
+    d.cluster.set_events(&a.uid, event("OfA"));
+    d.cluster.set_events(&b.uid, event("OfB"));
+    d.open(a.clone());
+    assert_eq!(d.reasons(), ["OfA"], "it has one to show");
+
+    let gate = d.cluster.hold_topology();
+    d.open(a);
+    assert_eq!(d.cluster.active_requests(), 2, "watch plus the held read");
+    d.open(b);
+    assert_eq!(d.reasons(), ["OfB"]);
+    gate.release();
+    d.cx.run_until_parked();
+    assert_eq!(d.reasons(), ["OfB"]);
+    assert_eq!(d.cluster.active_requests(), 1);
+}
+
+fn pods() -> Resource {
+    Resource {
+        kind: "Pod".into(),
+        singular: "pod".into(),
+        ..kind("", "pods", true)
+    }
+}
+
+/// Two clusters made from one manifest can hold the same names, and here even
+/// the same UIDs.
+#[gpui_kit::test]
+async fn events_do_not_cross_contexts(cx: &mut TestAppContext) {
+    let staging = || {
+        let (contexts, connector) = demo();
+        connector.cluster(&contexts[0]).expect("staging cluster")
+    };
+    let (first, second) = (staging(), staging());
+    let contexts = ["first", "second"].map(|name| ContextEntry {
+        namespace: "payments".into(),
+        ..entry(name, Source::Demo)
+    });
+    let mut connector = MockConnector::new();
+    connector.add(&contexts[0], first.clone());
+    connector.add(&contexts[1], second.clone());
+    let (shell, cx) = common::open_with(cx, contexts.into(), Arc::new(connector)).await;
+    let mut d = Demo {
+        shell,
+        cx,
+        cluster: first.clone(),
+    };
+    let choose = |d: &mut Demo, index| {
+        d.shell.update_in(&mut d.cx, |shell, window, cx| {
+            shell.choose_context(index, window, cx)
+        });
+        d.cx.run_until_parked();
+    };
+    choose(&mut d, 0);
+    let checkout = d.row("checkout");
+    first.set_events(&checkout.uid, event("FromFirst"));
+    second.set_events(&checkout.uid, event("FromSecond"));
+    d.open(checkout.clone());
+    assert_eq!(d.reasons(), ["FromFirst"]);
+
+    let gate = first.hold_topology();
+    d.open(checkout.clone());
+    assert_eq!(first.active_requests(), 2, "watch plus the held read");
+    choose(&mut d, 1);
+    gate.release();
+    d.cx.run_until_parked();
+    assert!(d.detail_source().is_none());
+    let same = d.row("checkout");
+    assert_eq!(same.uid, checkout.uid);
+    d.open(same);
+    assert_eq!(d.reasons(), ["FromSecond"]);
 }

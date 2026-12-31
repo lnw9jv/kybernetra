@@ -5,11 +5,14 @@ use gpui_kit::{
     Background, Entity, FocusHandle, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, point, px,
 };
+use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::health::Level;
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
-use kybernetra::topology::{Kind, ObjectRef, TopologyError};
+use kybernetra::topology::{IssueKind, Kind, ObjectRef, Snapshot, TopologyError, resolve};
 use kybernetra_app::shell::Shell;
-use kybernetra_app::topology::{Item, body, panel};
+use kybernetra_app::topology::{
+    Item, body, event_facts, event_level, event_title, links, panel, relationships,
+};
 use kybernetra_cluster::mock::MockCluster;
 
 const KINDS: [Kind; 5] = [
@@ -120,6 +123,7 @@ fn texts(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
             .map(|item| match item {
                 Item::Heading(t) | Item::Note(_, t) => t,
                 Item::Link { label, .. } => format!("link {label}"),
+                Item::Event(event) => event_title(&event),
             })
             .collect()
     })
@@ -749,7 +753,14 @@ async fn configmaps_and_services_get_an_overview_with_back(cx: &mut TestAppConte
         "{}",
         panel.trail
     );
-    assert_eq!(panel.body.len(), 1, "one note, no links: {:?}", panel.body);
+    assert_eq!(
+        texts(&shell, &cx),
+        [
+            "Relationships from this kind are not read yet",
+            "Events",
+            NO_EVENTS
+        ]
+    );
 
     click(&mut cx, "details-back");
     cx.run_until_parked();
@@ -856,7 +867,7 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
     };
     let issue = |kind| Issue { target: None, kind };
     let state = |issues: Vec<Issue>, links: Vec<Link>| DetailState::Ready {
-        snapshot: snapshot.clone(),
+        snapshot: Box::new(snapshot.clone()),
         branches: vec![Branch {
             relation: Relation::Owns,
             links,
@@ -882,7 +893,11 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
         vec![issue(IssueKind::Transient)],
         vec![link.clone()],
     ));
-    assert_eq!(transient.len(), 3, "{transient:?}");
+    assert_eq!(
+        transient.get(3),
+        Some(&Item::Heading("Events".into())),
+        "nothing else about the relationship: {transient:?}"
+    );
     assert!(matches!(&transient[1], Item::Note(_, t) if t.starts_with("Incomplete")));
     assert!(matches!(&transient[2], Item::Link { label, .. } if label == "ReplicaSet web-1"));
 
@@ -1755,3 +1770,259 @@ async fn a_very_long_name_leaves_room_for_the_relationships(cx: &mut TestAppCont
     let items = cx.debug_bounds("details-items").unwrap();
     assert!(items.size.height >= px(160.), "{items:?}");
 }
+
+// ---- events ----------------------------------------------------------------
+
+const POD_UID: &str = "checkout-7d9f-abcde.pods.core";
+const NO_EVENTS: &str = "No events. Clusters keep them only for a while, by default one hour.";
+
+fn event(name: &str, reason: &str) -> ObjectEvent {
+    ObjectEvent {
+        name: name.into(),
+        kind: "Warning".into(),
+        reason: reason.into(),
+        message: "sentinel-secret-value".into(),
+        source: "kubelet".into(),
+        container: Some("app".into()),
+        first: Some(6_400_000_000),
+        last: Some(9_700_900_000),
+        count: 12,
+    }
+}
+
+/// `checkout-7d9f-abcde` opened, with `events`.
+async fn at_pod(
+    cx: &mut TestAppContext,
+    events: Vec<ObjectEvent>,
+) -> (Entity<Shell>, VisualTestContext, MockCluster) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_events(POD_UID, events);
+    open_pod(&shell, &mut cx);
+    assert_eq!(
+        shell.read_with(&cx, |s, _| s
+            .session()
+            .detail()
+            .map(|d| d.source().uid.clone())),
+        Some(POD_UID.into())
+    );
+    focus(&shell, &mut cx, |s| s.details_focus());
+    (shell, cx, cluster)
+}
+
+#[test]
+fn an_event_says_what_when_and_how_often() {
+    let now = 10_000;
+    let event = event("e", "BackOff");
+    assert_eq!(event_title(&event), "Warning: BackOff");
+    assert_eq!(
+        event_facts(&event, now),
+        "5m ago, 12 times over 1h, kubelet, container app"
+    );
+    let once = ObjectEvent {
+        count: 1,
+        ..event.clone()
+    };
+    assert_eq!(event_facts(&once, now), "5m ago, kubelet, container app");
+    let timeless = ObjectEvent {
+        first: None,
+        last: None,
+        count: 3,
+        ..event.clone()
+    };
+    assert_eq!(
+        event_facts(&timeless, now),
+        "time unknown, 3 times, kubelet, container app"
+    );
+    let bare = ObjectEvent {
+        last: Some(10_500_000_000),
+        source: String::new(),
+        container: None,
+        ..once
+    };
+    assert_eq!(event_facts(&bare, now), "<1m ago");
+
+    for (kind, reason, title) in [
+        ("Warning", "", "Warning"),
+        ("", "BackOff", "BackOff"),
+        ("", "", "Event"),
+    ] {
+        let event = ObjectEvent {
+            kind: kind.into(),
+            reason: reason.into(),
+            ..event.clone()
+        };
+        assert_eq!(event_title(&event), title);
+    }
+    assert_eq!(event_level(&event), Level::Warning);
+    for kind in ["Normal", "Else"] {
+        let kind = kind.into();
+        let event = ObjectEvent {
+            kind,
+            ..event.clone()
+        };
+        assert_eq!(event_level(&event), Level::Neutral);
+    }
+}
+
+/// The snapshot on screen with other `events`.
+fn with_events(shell: &Entity<Shell>, cx: &VisualTestContext, events: Events) -> DetailState {
+    shell.read_with(cx, |s, _| {
+        let Some(DetailState::Ready { snapshot, .. }) = s.session().detail() else {
+            panic!("not ready")
+        };
+        let snapshot = Snapshot {
+            events,
+            ..(**snapshot).clone()
+        };
+        let branches = resolve(&snapshot);
+        DetailState::Ready {
+            snapshot: Box::new(snapshot),
+            branches,
+        }
+    })
+}
+
+#[gpui_kit::test]
+async fn events_follow_the_relationships(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![]).await;
+    let without = with_events(&shell, &cx, Events::default());
+    let mut events = Events::default();
+    events.add(vec![event("e.1", "First"), event("e.2", "Second")]);
+    let with = with_events(&shell, &cx, events);
+    assert_eq!(links(&with).len(), 2);
+    assert_eq!(links(&with), links(&without));
+    let in_order = links(&with);
+
+    // What an arrow key looks through: no event is copied for it.
+    let related = relationships(&with);
+    assert!(!related.iter().any(|item| matches!(item, Item::Event(_))));
+
+    let (with, without) = (body(&with), body(&without));
+    let start = with.len() - 3;
+    assert_eq!(related, with[..start], "a link has the same place in both");
+    let shown = with.iter().filter_map(|item| match item {
+        Item::Link { target, .. } => Some((**target).clone()),
+        _ => None,
+    });
+    assert_eq!(in_order, shown.collect::<Vec<_>>());
+    assert_eq!(with[..start], without[..start], "links stay where they are");
+    assert_eq!(with[start], Item::Heading("Events".into()));
+    let names: Vec<_> = with[start + 1..]
+        .iter()
+        .map(|item| match item {
+            Item::Event(event) => event.name.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["e.2", "e.1"]);
+}
+
+#[gpui_kit::test]
+async fn refused_failed_and_no_events_differ(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![]).await;
+    let notes = |events: Events| -> Vec<(Level, String)> {
+        let items = body(&with_events(&shell, &cx, events));
+        let heading = Item::Heading("Events".into());
+        let start = items.iter().position(|i| *i == heading).unwrap();
+        items[start..]
+            .iter()
+            .filter_map(|item| match item {
+                Item::Note(level, text) => Some((*level, text.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let read = |count: usize, issue| Events {
+        newest: vec![event("e", "BackOff"); count],
+        older: 0,
+        issue,
+    };
+    let texts = [
+        (None, Level::Neutral, NO_EVENTS),
+        (
+            Some(IssueKind::Forbidden),
+            Level::Bad,
+            "Access denied: cannot list events",
+        ),
+        (
+            Some(IssueKind::UnavailableKind),
+            Level::Neutral,
+            "Unavailable: this cluster does not serve events",
+        ),
+        (
+            Some(IssueKind::Transient),
+            Level::Warning,
+            "Incomplete: some events could not be read",
+        ),
+    ];
+    for (issue, level, text) in texts {
+        assert_eq!(notes(read(0, issue)), [(level, text.to_string())]);
+    }
+    let partial = notes(read(1, Some(IssueKind::Transient)));
+    assert_eq!(partial.len(), 1);
+    assert!(partial[0].1.starts_with("Incomplete"), "{partial:?}");
+    assert!(notes(read(1, None)).is_empty());
+    for (older, text) in [
+        (1, "1 older event is not shown"),
+        (3, "3 older events are not shown"),
+    ] {
+        let events = Events {
+            older,
+            ..read(1, None)
+        };
+        assert_eq!(notes(events), [(Level::Neutral, text.to_string())]);
+    }
+}
+
+#[gpui_kit::test]
+async fn refused_events_keep_the_links_on_screen(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![event("e", "BackOff")]).await;
+    let before = texts(&shell, &cx);
+    assert_eq!(before.last().unwrap(), "Warning: BackOff");
+
+    cluster.forbid("", "events");
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    let after = texts(&shell, &cx);
+    assert_eq!(after.last().unwrap(), "Access denied: cannot list events");
+    assert_eq!(after[..after.len() - 1], before[..before.len() - 1]);
+    assert_eq!(after.iter().filter(|t| t.starts_with("link ")).count(), 2);
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        link_highlight(&shell, &cx).as_deref(),
+        Some("checkout-config")
+    );
+}
+
+#[gpui_kit::test]
+async fn debug_of_the_panel_hides_messages(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![event("e", "BackOff")]).await;
+    let text = shell.read_with(&cx, |s, _| format!("{:?}", panel(s.session())));
+    assert!(text.contains("BackOff"), "{text}");
+    assert!(!text.contains("sentinel"), "{text}");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_long_message_stays_in_a_narrow_panel(cx: &mut TestAppContext) {
+    let long = ObjectEvent {
+        message: "x".repeat(1024),
+        ..event("long", "Unhealthy")
+    };
+    let (_shell, mut cx, _) = at_pod(cx, vec![long]).await;
+    cx.simulate_resize(gpui_kit::size(px(640.), px(480.)));
+    cx.run_until_parked();
+    let row = cx.debug_bounds("event-long").expect("the event is drawn");
+    let details = cx.debug_bounds("details").unwrap();
+    assert!(row.size.height > px(100.), "{row:?}");
+    assert!(row.right() <= details.right(), "{row:?} {details:?}");
+    let message = cx.debug_bounds("event-message-long").unwrap();
+    assert!(
+        message.right() <= details.right(),
+        "{message:?} {details:?}"
+    );
+}
+

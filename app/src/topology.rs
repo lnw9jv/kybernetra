@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use kybernetra::health::Level;
+use kybernetra::events::{Events, ObjectEvent};
+use kybernetra::health::{Level, age};
 use kybernetra::session::{DetailState, Row, Session};
 use kybernetra::topology::{
     Branch, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, TopologyError,
@@ -12,7 +13,8 @@ use kybernetra::topology::{
 use crate::shell::failure_message;
 
 /// Shown with every loaded snapshot: nothing here updates by itself.
-pub const SNAPSHOT_NOTE: &str = "Relationships were read when opened. Refresh to read them again.";
+pub const SNAPSHOT_NOTE: &str =
+    "Relationships and events were read when opened. Refresh to read them again.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -24,6 +26,8 @@ pub enum Item {
         label: String,
         evidence: String,
     },
+    /// Boxed as the target of a link is. Its Debug leaves the message out.
+    Event(Box<ObjectEvent>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,13 +71,11 @@ pub fn panel(session: &Session) -> Option<Panel> {
 
 /// The links on screen, in the order the arrows visit them.
 pub fn links(detail: &DetailState) -> Vec<ObjectRef> {
-    body(detail)
-        .into_iter()
-        .filter_map(|item| match item {
-            Item::Link { target, .. } => Some(*target),
-            _ => None,
-        })
-        .collect()
+    let DetailState::Ready { branches, .. } = detail else {
+        return Vec::new();
+    };
+    let links = branches.iter().flat_map(|branch| &branch.links);
+    links.map(|link| link.target.clone()).collect()
 }
 
 /// Why an object could not be read.
@@ -111,6 +113,16 @@ fn issue_level(kind: IssueKind) -> Level {
 }
 
 pub fn body(state: &DetailState) -> Vec<Item> {
+    let mut items = relationships(state);
+    if let DetailState::Ready { snapshot, .. } = state {
+        items.extend(events(&snapshot.events));
+    }
+    items
+}
+
+/// The start of `body`, with every link at its place there. The events after it
+/// can be long, and an arrow key has no use for them.
+pub fn relationships(state: &DetailState) -> Vec<Item> {
     let note = |level, text: String| vec![Item::Note(level, text)];
     match state {
         DetailState::Loading(_) => note(Level::Neutral, "Loading\u{2026}".into()),
@@ -118,10 +130,10 @@ pub fn body(state: &DetailState) -> Vec<Item> {
         DetailState::Replaced(_) => note(Level::Warning, error_text(&TopologyError::Replaced)),
         DetailState::Failed(_, error) => note(error_level(error), error_text(error)),
         DetailState::Ready { snapshot, branches } => {
+            let kind = Kind::of(&snapshot.source.object.resource);
             if branches.is_empty() {
                 return note(Level::Neutral, NO_RELATIONSHIPS.into());
             }
-            let kind = Kind::of(&snapshot.source.object.resource);
             branches.iter().flat_map(|b| branch(kind, b)).collect()
         }
     }
@@ -157,6 +169,66 @@ fn branch(source: Option<Kind>, branch: &Branch) -> Vec<Item> {
         items.push(Item::Note(Level::Neutral, "No matches".into()));
     }
     items
+}
+
+fn events(events: &Events) -> Vec<Item> {
+    let mut items = vec![Item::Heading("Events".into())];
+    if let Some(kind) = events.issue {
+        let text = match kind {
+            IssueKind::Forbidden => "Access denied: cannot list events",
+            IssueKind::UnavailableKind => "Unavailable: this cluster does not serve events",
+            _ => "Incomplete: some events could not be read",
+        };
+        items.push(Item::Note(issue_level(kind), text.into()));
+    } else if events.newest.is_empty() {
+        let text = "No events. Clusters keep them only for a while, by default one hour.";
+        items.push(Item::Note(Level::Neutral, text.into()));
+    }
+    let newest = events.newest.iter().cloned();
+    items.extend(newest.map(|event| Item::Event(Box::new(event))));
+    let older = match events.older {
+        0 => return items,
+        1 => "1 older event is not shown".into(),
+        older => format!("{older} older events are not shown"),
+    };
+    items.push(Item::Note(Level::Neutral, older));
+    items
+}
+
+pub fn event_level(event: &ObjectEvent) -> Level {
+    match event.kind.as_str() {
+        "Warning" => Level::Warning,
+        _ => Level::Neutral,
+    }
+}
+
+/// `Warning: BackOff`
+pub fn event_title(event: &ObjectEvent) -> String {
+    match (event.kind.as_str(), event.reason.as_str()) {
+        ("", "") => "Event".into(),
+        (kind, "") => kind.into(),
+        ("", reason) => reason.into(),
+        (kind, reason) => format!("{kind}: {reason}"),
+    }
+}
+
+/// `5m ago, 12 times over 1h, kubelet, container app`. `now` is in Unix seconds.
+pub fn event_facts(event: &ObjectEvent, now: i64) -> String {
+    let since = |at: i64| age(Some(at.div_euclid(1_000_000)), now);
+    let last = event.last.map(|at| format!("{} ago", since(at)));
+    let times = (event.count > 1).then(|| match event.first {
+        Some(first) => format!("{} times over {}", event.count, since(first)),
+        None => format!("{} times", event.count),
+    });
+    let source = Some(event.source.clone()).filter(|source| !source.is_empty());
+    let container = event.container.as_ref();
+    let facts = [
+        Some(last.unwrap_or_else(|| "time unknown".into())),
+        times,
+        source,
+        container.map(|name| format!("container {name}")),
+    ];
+    facts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 fn issue(issue: &Issue) -> String {

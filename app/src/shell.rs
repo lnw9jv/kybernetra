@@ -1769,7 +1769,7 @@ impl Shell {
         if let Some(item) = self
             .session
             .detail()
-            .and_then(|detail| link_index(&view::body(detail), &target))
+            .and_then(|detail| link_index(&view::relationships(detail), &target))
         {
             self.details_scroll.scroll_to_item(item);
         }
@@ -3493,6 +3493,42 @@ impl Shell {
                 .child(div().flex_none().pt(px(5.)).child(symbol(*level, cx)))
                 .child(div().flex_1().min_w_0().child(text.clone()))
                 .into_any_element(),
+            Item::Event(event) => {
+                let (row, message) = (event.name.clone(), event.name.clone());
+                h_flex()
+                    .debug_selector(move || format!("event-{row}"))
+                    .items_start()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py_1()
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(5.))
+                            .child(symbol(view::event_level(event), cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(view::event_title(event))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(muted)
+                                    .child(view::event_facts(event, now())),
+                            )
+                            .when(!event.message.is_empty(), |text| {
+                                text.child(
+                                    div()
+                                        .debug_selector(move || format!("event-message-{message}"))
+                                        .text_size(px(12.))
+                                        .child(event.message.clone()),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
             Item::Link {
                 target,
                 label,

@@ -136,7 +136,11 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   and distinguish missing permissions from an empty result. Relationships
   are a snapshot read when opened, not a live view. A Service or ConfigMap
   panel shows only where you came from: its own relationships (a Service's
-  selected Pods) are not read yet. Keys:
+  selected Pods) are not read yet. Events are part of the snapshot
+  (`kybernetra::events`), read together with the relationships and matched by UID,
+  for a static Pod by the one in its mirror annotation. Refused Events are said to be
+  so and hide nothing else. An Event's message may quote a container: keep it out of
+  logs, errors and Debug output. Keys:
   - Table: Up/Down highlight; Enter or a click opens a Deployment,
     ReplicaSet, Pod, Service or ConfigMap.
   - Table: `/` searches: words are parts of a name or namespace, `key=value` is an
