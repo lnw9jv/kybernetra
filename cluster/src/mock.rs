@@ -674,6 +674,7 @@ impl MockCluster {
         Ok(Snapshot {
             source: facts,
             inputs,
+            events: Default::default(),
         })
     }
 }

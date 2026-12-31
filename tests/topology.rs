@@ -98,6 +98,7 @@ fn owns(source: Facts, candidates: Vec<Facts>) -> Vec<Branch> {
     resolve(&Snapshot {
         source,
         inputs: vec![input(Relation::Owns, candidates)],
+        events: Default::default(),
     })
 }
 
@@ -258,6 +259,7 @@ fn a_projected_volume_links_every_configmap_it_carries() {
                 configmap("extra-ca", "c2"),
             ],
         )],
+        events: Default::default(),
     });
     assert_eq!(
         names(&branches[0]),
@@ -286,6 +288,7 @@ fn mounts_ignore_unused_volumes_and_merge_paths() {
                 configmap("env-only", "c3"),
             ],
         )],
+        events: Default::default(),
     });
     assert_eq!(names(&branches[0]), vec![("checkout-config", "c1")]);
     assert_eq!(
@@ -313,6 +316,7 @@ fn two_volumes_for_one_configmap_yield_one_link() {
     let branches = resolve(&Snapshot {
         source: pod,
         inputs: vec![input(Relation::Mounts, vec![configmap("shared", "c1")])],
+        events: Default::default(),
     });
     assert_eq!(branches[0].links.len(), 1);
 }
@@ -337,6 +341,7 @@ fn missing_target_preserves_resolved_sibling() {
             candidates: vec![configmap("present", "c1")],
             issues: vec![issue.clone()],
         }],
+        events: Default::default(),
     });
     assert_eq!(names(&branches[0]), vec![("present", "c1")]);
     assert_eq!(branches[0].issues, vec![issue]);
@@ -370,6 +375,7 @@ fn selector_requires_every_label() {
                 service("empty-selector", "s7", Some(&[])),
             ],
         )],
+        events: Default::default(),
     });
     assert_eq!(names(&branches[0]), vec![("all", "s1"), ("subset", "s2")]);
     assert_eq!(
@@ -384,6 +390,7 @@ fn leaf_and_mismatched_sources_have_no_links() {
     let branches = resolve(&Snapshot {
         source: cm,
         inputs: vec![],
+        events: Default::default(),
     });
     assert!(branches.is_empty());
 
@@ -391,6 +398,7 @@ fn leaf_and_mismatched_sources_have_no_links() {
     let branches = resolve(&Snapshot {
         source: deployment(),
         inputs: vec![input(Relation::Mounts, vec![configmap("cfg", "c1")])],
+        events: Default::default(),
     });
     assert!(branches[0].links.is_empty());
 }
@@ -411,6 +419,7 @@ fn issues_are_copied_and_empty_complete_is_distinct_from_forbidden() {
                 issues: vec![forbidden.clone()],
             },
         ],
+        events: Default::default(),
     });
     assert!(branches[0].issues.is_empty() && branches[0].links.is_empty());
     assert_eq!(branches[1].issues, vec![forbidden]);
@@ -444,6 +453,7 @@ fn source_without_uid_links_nothing_for_any_relation() {
                 vec![service("svc", "s1", Some(&[("app", "checkout")]))],
             ),
         ],
+        events: Default::default(),
     });
     assert_eq!(branches.len(), 2);
     assert!(branches.iter().all(|b| b.links.is_empty()));

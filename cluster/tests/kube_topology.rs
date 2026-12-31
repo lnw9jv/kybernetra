@@ -11,6 +11,7 @@ use http::{Request, Response};
 use kube::Client;
 use kube::client::Body;
 use kybernetra::catalog::Resource;
+use kybernetra::events::ObjectEvent;
 use kybernetra::session::Failure;
 use kybernetra::topology::{
     Branch, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError, resolve,
@@ -110,8 +111,31 @@ fn serve_with(respond: impl Fn(&str, &str) -> Reply + Send + 'static) -> (Client
     (client, trace)
 }
 
+/// All requests but those for Events, in their order. Events are asked for at the
+/// same time, so no test may count on the order between the two.
+fn relation_requests(trace: &Trace) -> Vec<Seen> {
+    let seen = trace.lock().unwrap();
+    seen.iter().filter(|s| s.path != EVENTS).cloned().collect()
+}
+
 fn lines(trace: &Trace) -> Vec<String> {
-    trace.lock().unwrap().iter().map(Seen::line).collect()
+    relation_requests(trace).iter().map(Seen::line).collect()
+}
+
+fn event_lines(trace: &Trace) -> Vec<String> {
+    let seen = trace.lock().unwrap();
+    let events = seen.iter().filter(|s| s.path == EVENTS);
+    events.map(Seen::line).collect()
+}
+
+/// Whether ConfigMaps were asked for, and only for their metadata.
+fn reads_only_metadata_of_configmaps(trace: &Trace) -> bool {
+    let seen = trace.lock().unwrap();
+    let mut maps = seen
+        .iter()
+        .filter(|s| s.path.contains("/configmaps"))
+        .peekable();
+    maps.peek().is_some() && maps.all(|s| s.metadata_only)
 }
 
 // ---- fixtures --------------------------------------------------------------
@@ -174,6 +198,7 @@ const DEPLOY: &str = "/apis/apps/v1/namespaces/payments/deployments/checkout";
 const RS_LIST: &str = "/apis/apps/v1/namespaces/payments/replicasets";
 const POD: &str = "/api/v1/namespaces/payments/pods/checkout-7d9f-abcde";
 const SVC_LIST: &str = "/api/v1/namespaces/payments/services";
+const EVENTS: &str = "/api/v1/namespaces/payments/events";
 const CM: &str = "/api/v1/namespaces/payments/configmaps/checkout-config";
 
 fn deployment_reply() -> Reply {
@@ -496,7 +521,7 @@ async fn pod_reads_only_named_configmaps_and_services() {
         "no unused ConfigMap, Secret or per-candidate GET"
     );
     assert!(
-        trace.lock().unwrap()[1].metadata_only,
+        reads_only_metadata_of_configmaps(&trace),
         "ConfigMap contents are never read"
     );
     assert!(
@@ -541,6 +566,8 @@ async fn requests_stay_in_namespace_and_read_only() {
         );
         assert!(!seen.path.contains("secrets") && !seen.path.ends_with("/log"));
     }
+    assert!(reads_only_metadata_of_configmaps(&trace));
+    assert_eq!(event_lines(&trace).len(), 2, "one for each object");
 }
 
 #[tokio::test]
@@ -664,6 +691,7 @@ async fn leaf_and_unsupported_sources() {
     .unwrap();
     assert!(snapshot.inputs.is_empty());
     assert_eq!(lines(&trace), [format!("GET {CM}")]);
+    assert_eq!(event_lines(&trace).len(), 1);
 
     let widget = ObjectRef {
         resource: res("a.example", "Widget", "widgets"),
@@ -677,7 +705,7 @@ async fn leaf_and_unsupported_sources() {
     );
     assert_eq!(
         trace.lock().unwrap().len(),
-        1,
+        2,
         "unsupported kinds never reach the network"
     );
 }
@@ -971,12 +999,12 @@ async fn malformed_mount_keeps_valid_projected_links() {
         let branches = resolve(&snapshot);
         assert_eq!(names(&branches[0]), ["checkout-config"]);
         assert_eq!(branches[0].issues, [issue(None, expected)]);
-        let seen = trace.lock().unwrap();
+        let seen = relation_requests(&trace);
         assert_eq!(
             seen.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
             [POD, CM, SVC_LIST]
         );
-        assert!(seen[1].metadata_only);
+        assert!(reads_only_metadata_of_configmaps(&trace));
     }
 }
 
@@ -1196,4 +1224,375 @@ async fn an_absent_optional_configmap_is_not_reported_as_missing() {
             issue(Some("gamma"), IssueKind::MissingTarget),
         ]
     );
+}
+
+// ---- events ----------------------------------------------------------------
+
+const POD_NAME: &str = "checkout-7d9f-abcde";
+/// 2026-12-31 12:00:00 UTC.
+const NOON: i64 = 1_798_718_400;
+
+fn pod() -> ObjectRef {
+    source(Kind::Pod, POD_NAME, "p1")
+}
+
+/// An Event of the Pod `p1`, with `more` over what every one has.
+fn event(name: &str, more: Value) -> Value {
+    let mut event = json!({
+        "metadata": {"name": name, "namespace": NS},
+        "involvedObject": {"kind": "Pod", "name": POD_NAME, "namespace": NS, "uid": "p1"},
+        "type": "Normal", "reason": "Started", "message": "Started container app",
+        "source": {"component": "kubelet"},
+    });
+    for (key, value) in more.as_object().unwrap() {
+        event[key] = value.clone();
+    }
+    event
+}
+
+fn event_list(items: Vec<Value>, next: Option<&str>) -> Reply {
+    ok(json!({"apiVersion": "v1", "kind": "EventList",
+        "metadata": next.map_or(json!({}), |t| json!({"continue": t})), "items": items}))
+}
+
+/// The Pod `p1` with both its links; `events` answers for its Events.
+fn serve_events(events: impl Fn(&str) -> Reply + Send + 'static) -> (Client, Trace) {
+    serve_with(move |path, query| match path {
+        POD => pod_reply(),
+        CM => ok(meta_one(meta("checkout-config", "c1", None))),
+        SVC_LIST => services_reply(),
+        EVENTS => events(query),
+        _ => err(404, "NotFound"),
+    })
+}
+
+fn assert_links(snapshot: &Snapshot) {
+    let branches = resolve(snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-config"]);
+    assert_eq!(names(&branches[1]), ["checkout"]);
+    assert!(branches.iter().all(|b| b.issues.is_empty()));
+}
+
+fn event_names(snapshot: &Snapshot) -> Vec<&str> {
+    let events = snapshot.events.newest.iter();
+    events.map(|e| e.name.as_str()).collect()
+}
+
+/// The Events of the Pod, all of which the server gives on one page.
+async fn events_of(items: Vec<Value>) -> Vec<ObjectEvent> {
+    let (client, _) = serve_events(move |_| event_list(items.clone(), None));
+    let snapshot = run(client, pod(), catalog()).await.unwrap();
+    assert_eq!(snapshot.events.issue, None);
+    snapshot.events.newest
+}
+
+#[tokio::test]
+async fn events_are_asked_for_by_uid() {
+    let (client, trace) = serve_events(|_| event_list(vec![event("e.1", json!({}))], None));
+    let snapshot = run(client, pod(), catalog()).await.unwrap();
+    assert_links(&snapshot);
+    assert_eq!(event_names(&snapshot), ["e.1"]);
+    let asked = event_lines(&trace);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let query = asked[0].replace("%3D", "=");
+    assert!(
+        query.contains("fieldSelector=involvedObject.uid=p1"),
+        "{query}"
+    );
+    assert!(query.contains("limit=500"), "{query}");
+}
+
+#[tokio::test]
+async fn events_of_another_object_are_dropped() {
+    let about = |name: &str, uid: &str| json!({"involvedObject": {"name": name, "uid": uid}});
+    let events = events_of(vec![
+        event("own.1", about(POD_NAME, "p1")),
+        event("recreated.1", about(POD_NAME, "p0")),
+        event("other.1", about("ledger", "p1")),
+    ])
+    .await;
+    let names: Vec<_> = events.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["own.1"]);
+}
+
+#[tokio::test]
+async fn a_static_pod_is_matched_by_its_mirror_annotation() {
+    for (annotation, uid) in [("abc123", "abc123"), ("", "p1"), ("x,type=Normal", "p1")] {
+        let (client, trace) = serve_with(move |path, _| match path {
+            POD => {
+                let Reply::Json(_, mut pod) = pod_reply() else {
+                    unreachable!()
+                };
+                pod["metadata"]["annotations"] = json!({"kubernetes.io/config.mirror": annotation});
+                ok(pod)
+            }
+            EVENTS => event_list(
+                vec![event(
+                    "e.1",
+                    json!({"involvedObject": {"name": POD_NAME, "uid": uid}}),
+                )],
+                None,
+            ),
+            _ => err(404, "NotFound"),
+        });
+        let snapshot = run(client, pod(), catalog()).await.unwrap();
+        assert_eq!(event_names(&snapshot), ["e.1"], "{annotation:?}");
+        let asked = event_lines(&trace)[0].replace("%3D", "=");
+        let selector = format!("fieldSelector=involvedObject.uid={uid}");
+        assert!(
+            asked.split(['?', '&']).any(|part| part == selector),
+            "{asked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn event_times_and_counts_follow_kubectl() {
+    let events = events_of(vec![
+        event(
+            "series",
+            json!({"count": 1, "eventTime": "2026-12-31T11:00:00.250000Z",
+                "series": {"count": 7, "lastObservedTime": "2026-12-31T12:00:00.900000Z"}}),
+        ),
+        event(
+            "counted",
+            json!({"count": 12, "eventTime": null, "firstTimestamp": "2026-12-31T11:00:00Z",
+                "lastTimestamp": "2026-12-31T11:55:00Z"}),
+        ),
+        event(
+            "single",
+            json!({"eventTime": "2026-12-31T11:50:00.500000Z", "lastTimestamp": null}),
+        ),
+        event("old", json!({"firstTimestamp": "2026-12-31T11:40:00Z"})),
+        event("timeless", json!({})),
+    ])
+    .await;
+    let told: Vec<_> = events
+        .iter()
+        .map(|e| (e.name.as_str(), e.first, e.last, e.count))
+        .collect();
+    let at = |seconds: i64, micros: i64| Some((NOON + seconds) * 1_000_000 + micros);
+    assert_eq!(
+        told,
+        [
+            ("series", at(-3600, 250_000), at(0, 900_000), 7),
+            ("counted", at(-3600, 0), at(-300, 0), 12),
+            ("single", at(-600, 500_000), at(-600, 500_000), 1),
+            ("old", at(-1200, 0), at(-1200, 0), 1),
+            ("timeless", None, None, 1),
+        ]
+    );
+}
+
+/// A name as client-go makes it, `millis` after noon.
+fn made_at(millis: i64) -> String {
+    format!("{POD_NAME}.{:x}", (NOON * 1000 + millis) * 1_000_000)
+}
+
+#[tokio::test]
+async fn events_of_one_second_are_in_the_order_they_happened() {
+    const SECOND: &str = "2026-12-31T12:00:00Z";
+    let whole = |reason: &str, millis| {
+        event(
+            &made_at(millis),
+            json!({"reason": reason, "firstTimestamp": SECOND, "lastTimestamp": SECOND}),
+        )
+    };
+    let events = events_of(vec![
+        whole("Pulled", 600),
+        whole("Started", 800),
+        event(
+            &made_at(500),
+            json!({"reason": "Scheduled", "eventTime": "2026-12-31T12:00:00.500000Z"}),
+        ),
+        whole("Created", 700),
+        event(
+            &made_at(100),
+            json!({"reason": "Series", "eventTime": "2026-12-31T12:00:00.100000Z",
+                "series": {"count": 2, "lastObservedTime": "2026-12-31T12:00:00.900000Z"}}),
+        ),
+    ])
+    .await;
+    let reasons: Vec<_> = events.iter().map(|e| e.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        ["Series", "Started", "Created", "Pulled", "Scheduled"]
+    );
+}
+
+#[tokio::test]
+async fn a_name_refines_only_its_own_second() {
+    for name in [
+        made_at(700),
+        "checkout.0b4e9d0c-6f6e-4a55-9d55-0a4f3c1b2a99".into(),
+        "checkout".into(),
+        "checkout.ffffffffffffffffffff".into(),
+        "checkout.".into(),
+    ] {
+        let later = json!({"lastTimestamp": "2026-12-31T12:05:00Z"});
+        let events = events_of(vec![event(&name, later)]).await;
+        assert_eq!(events[0].last, Some((NOON + 300) * 1_000_000), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_newest_event_may_be_on_the_last_page() {
+    let (client, trace) = serve_events(|query| {
+        if query.contains("continue=t1") {
+            let newest = json!({"lastTimestamp": "2026-12-31T12:00:00Z"});
+            return event_list(vec![event("newest", newest)], None);
+        }
+        let old = json!({"lastTimestamp": "2026-12-31T11:00:00Z"});
+        let old = (0..500).map(|i| event(&format!("old-{i:03}"), old.clone()));
+        event_list(old.collect(), Some("t1"))
+    });
+    let snapshot = run(client, pod(), catalog()).await.unwrap();
+    assert_eq!(event_lines(&trace).len(), 2);
+    assert!(event_lines(&trace)[1].contains("fieldSelector="));
+    assert_eq!(event_names(&snapshot)[0], "newest");
+    assert_eq!(snapshot.events.newest.len(), 50);
+    assert_eq!(snapshot.events.older, 451);
+}
+
+#[tokio::test]
+async fn only_the_path_of_a_container_names_one() {
+    for (path, container) in [
+        ("spec.containers{app}", Some("app")),
+        ("spec.initContainers{init}", Some("init")),
+        ("spec.ephemeralContainers{debug}", Some("debug")),
+        ("spec.volumes{data}", None),
+        ("spec.containers{}", None),
+        ("spec.containers{app", None),
+        ("spec.containers[0]", None),
+    ] {
+        let about = json!({"name": POD_NAME, "uid": "p1", "fieldPath": path});
+        let events = events_of(vec![event("e", json!({"involvedObject": about}))]).await;
+        assert_eq!(events[0].container.as_deref(), container, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_event_is_reduced_to_what_is_shown() {
+    let events = events_of(vec![
+        event(
+            "c",
+            json!({"involvedObject": {"name": POD_NAME, "uid": "p1",
+                    "fieldPath": "spec.containers{app}"},
+                "reportingComponent": "ignored", "message": "a\n\u{1b}[31mb\tc"}),
+        ),
+        event(
+            "b",
+            json!({"source": {}, "reportingComponent": "default-scheduler",
+                "message": "é".repeat(1025)}),
+        ),
+        event("a", json!({"message": "é".repeat(1024)})),
+    ])
+    .await;
+    assert_eq!(events[0].container.as_deref(), Some("app"));
+    assert_eq!(events[0].source, "kubelet");
+    assert_eq!(events[0].message, "a\nb    c");
+    assert_eq!(events[1].container, None);
+    assert_eq!(events[1].source, "default-scheduler");
+    assert_eq!(events[1].message, format!("{}\u{2026}", "é".repeat(1024)));
+    assert_eq!(events[2].message, "é".repeat(1024));
+}
+
+#[tokio::test]
+async fn events_that_cannot_be_read_hide_no_link() {
+    let lost = || Reply::NetworkLoss;
+    let replies: [(fn() -> Reply, IssueKind); 4] = [
+        (|| err(403, "Forbidden"), IssueKind::Forbidden),
+        (|| err(404, "NotFound"), IssueKind::UnavailableKind),
+        (|| err(500, "InternalError"), IssueKind::Transient),
+        (lost, IssueKind::Transient),
+    ];
+    for (reply, kind) in replies {
+        let (client, _) = serve_events(move |_| reply());
+        let snapshot = run(client, pod(), catalog()).await.unwrap();
+        assert_links(&snapshot);
+        assert_eq!(snapshot.events.issue, Some(kind));
+        assert!(snapshot.events.newest.is_empty());
+        assert!(!format!("{snapshot:?}").contains(SENTINEL));
+    }
+}
+
+#[tokio::test]
+async fn a_401_on_events_ends_the_read() {
+    let (client, _) = serve_events(|_| err(401, "Unauthorized"));
+    let result = run(client, pod(), catalog()).await;
+    assert!(
+        matches!(
+            result,
+            Err(TopologyError::Failure(Failure::Unauthorized(_)))
+        ),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_page_of_events_that_fails_keeps_the_first() {
+    let (client, _) = serve_events(|query| match query.contains("continue=t1") {
+        false => event_list(vec![event("e.1", json!({}))], Some("t1")),
+        true => err(500, "InternalError"),
+    });
+    let snapshot = run(client, pod(), catalog()).await.unwrap();
+    assert_eq!(event_names(&snapshot), ["e.1"]);
+    assert_eq!(snapshot.events.issue, Some(IssueKind::Transient));
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_and_relationships_are_read_together() {
+    let (client, _) = serve_with(|path, _| match path {
+        POD => pod_reply(),
+        CM => ok(meta_one(meta("checkout-config", "c1", None))),
+        _ => Reply::Hang,
+    });
+    let start = tokio::time::Instant::now();
+    let snapshot = run(client, pod(), catalog()).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-config"]);
+    assert_eq!(branches[1].issues, [issue(None, IssueKind::Transient)]);
+    assert_eq!(snapshot.events.issue, Some(IssueKind::Transient));
+}
+
+#[tokio::test]
+async fn a_replaced_or_missing_object_asks_for_no_events() {
+    let replaced = || ok(meta_one(meta("checkout", "recreated", None)));
+    let missing = || err(404, "NotFound");
+    let answers: [(fn() -> Reply, TopologyError); 2] = [
+        (replaced, TopologyError::Replaced),
+        (missing, TopologyError::Missing),
+    ];
+    for (reply, error) in answers {
+        let (client, trace) = serve_with(move |path, _| match path {
+            DEPLOY => reply(),
+            _ => event_list(vec![], None),
+        });
+        let checkout = source(Kind::Deployment, "checkout", "d1");
+        assert_eq!(run(client, checkout, catalog()).await, Err(error));
+        assert_eq!(lines(&trace), [format!("GET {DEPLOY}")]);
+        assert!(event_lines(&trace).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_pages_of_events_end_at_the_deadline() {
+    let page = Mutex::new(0);
+    let (client, _) = serve_events(move |_| {
+        let mut page = page.lock().unwrap();
+        *page += 1;
+        let Reply::Json(_, body) =
+            event_list(vec![event(&format!("e.{page}"), json!({}))], Some("more"))
+        else {
+            unreachable!()
+        };
+        Reply::Late(Duration::from_secs(9), body)
+    });
+    let start = tokio::time::Instant::now();
+    let snapshot = run(client, pod(), catalog()).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert_links(&snapshot);
+    assert_eq!(event_names(&snapshot), ["e.3", "e.2", "e.1"]);
+    assert_eq!(snapshot.events.issue, Some(IssueKind::Transient));
 }

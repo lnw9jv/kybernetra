@@ -612,6 +612,7 @@ mod detail {
                 candidates,
                 issues: vec![],
             }],
+            events: Default::default(),
         }
     }
 

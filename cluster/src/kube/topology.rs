@@ -1,6 +1,7 @@
-//! One level of object links read through the connected client. Only the
-//! facts topology needs are projected; raw objects are dropped at once and no
-//! body or server message is kept, shown, or logged.
+//! One level of object links, and the object's Events, read through the connected
+//! client. Only what the panel needs is projected; raw objects are dropped at once
+//! and no server message is kept, shown, or logged. An Event's own message is kept
+//! to be shown, but it may quote a container, so `ObjectEvent` keeps it out of Debug.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -10,8 +11,12 @@ use tokio::time::Instant;
 use ::kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams, ObjectList};
 use ::kube::core::ObjectMeta;
 use ::kube::{Client, Error};
+use k8s_openapi::api::core::v1::Event;
+use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde_json::Value;
 use kybernetra::catalog::Resource;
+use kybernetra::events::{Events, ObjectEvent};
+use kybernetra::logs::clean;
 use kybernetra::session::Failure;
 use kybernetra::topology::{
     ContainerKind, Facts, Input, IssueKind, Kind, Mount, ObjectRef, Owner, PodFacts, Relation,
@@ -89,26 +94,41 @@ where
     Fut: Future<Output = Result<ObjectList<T>, Error>>,
 {
     let mut items = Vec::new();
+    let failed = each_page(deadline, action, fetch, |page| {
+        items.extend(page.into_iter().map(&project));
+    })
+    .await;
+    (items, failed)
+}
+
+/// Gives `take` each page of a list as it arrives, until the last or a failure.
+async fn each_page<T, Fut>(
+    deadline: Instant,
+    action: &str,
+    fetch: impl Fn(ListParams) -> Fut,
+    mut take: impl FnMut(Vec<T>),
+) -> Option<Failed>
+where
+    T: Clone,
+    Fut: Future<Output = Result<ObjectList<T>, Error>>,
+{
     let mut token = None;
     for _ in 0..MAX_PAGES {
         let mut params = ListParams::default().limit(PAGE);
         params.continue_token = token.take();
         match call(deadline, REQUEST_TIMEOUT, action, || fetch(params.clone())).await {
             Ok(list) => {
-                items.extend(list.items.into_iter().map(&project));
-                token = list.metadata.continue_.filter(|t| !t.is_empty());
-                if token.is_none() {
-                    return (items, None);
-                }
+                take(list.items);
+                // Without a token this was the last page, and nothing failed.
+                token = Some(list.metadata.continue_.filter(|t| !t.is_empty())?);
             }
-            Err(failed) => return (items, Some(failed)),
+            Err(failed) => return Some(failed),
         }
     }
-    let failed = Failed {
+    Some(Failed {
         failure: Failure::Disconnected("too many pages".into()),
         not_found: false,
-    };
-    (items, Some(failed))
+    })
 }
 
 fn api(client: &Client, resource: &Resource, namespace: &str) -> Api<DynamicObject> {
@@ -350,6 +370,115 @@ async fn selected_by(
     Ok(input(Relation::SelectedBy, candidates, issues))
 }
 
+/// Of a message, in characters.
+const LONGEST_MESSAGE: usize = 1024;
+
+/// The UID that Events of the object carry. The kubelet reports on a static Pod
+/// under the UID it gave it, which the Pod in the API has only as an annotation.
+fn event_uid(kind: Kind, meta: &ObjectMeta) -> &str {
+    let plain = |uid: &&String| {
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        !uid.is_empty() && uid.chars().all(is_plain)
+    };
+    let annotations = meta.annotations.as_ref().filter(|_| kind == Kind::Pod);
+    annotations
+        .and_then(|all| all.get("kubernetes.io/config.mirror"))
+        .filter(plain)
+        .or(meta.uid.as_ref())
+        .map_or("", String::as_str)
+}
+
+/// The Events about `name` with `uid`, matched here again: a name can be reused,
+/// and the annotation of a static Pod could name another object.
+async fn events(
+    deadline: Instant,
+    client: &Client,
+    ns: &str,
+    name: &str,
+    uid: &str,
+) -> Result<Events, Failure> {
+    let api: Api<Event> = Api::namespaced(client.clone(), ns);
+    let selector = format!("involvedObject.uid={uid}");
+    let mut events = Events::default();
+    let failed = each_page(
+        deadline,
+        &format!("list events in {ns}"),
+        |lp| {
+            let (api, lp) = (&api, lp.fields(&selector));
+            async move { api.list(&lp).await }
+        },
+        |page| {
+            let own = page.into_iter().filter(|event| {
+                let about = &event.involved_object;
+                about.uid.as_deref() == Some(uid) && about.name.as_deref() == Some(name)
+            });
+            events.add(own.map(object_event).collect());
+        },
+    )
+    .await;
+    events.issue = failed.map(|failed| failed.issue()).transpose()?;
+    Ok(events)
+}
+
+/// Times and count as kubectl takes them.
+fn object_event(event: Event) -> ObjectEvent {
+    let name = event.metadata.name.unwrap_or_default();
+    let exact = event.event_time.map(|at| at.0.as_microsecond());
+    let started = event.first_timestamp.map(|at| refined(at.0, &name));
+    let ended = event.last_timestamp.map(|at| refined(at.0, &name));
+    let (observed, repeated) = event.series.map_or((None, None), |series| {
+        (series.last_observed_time, series.count)
+    });
+    let observed = observed.map(|at| at.0.as_microsecond());
+    let count = repeated.or(event.count).unwrap_or(1).max(1);
+    let source = event.source.and_then(|source| source.component);
+    let container = event.involved_object.field_path.and_then(|path| {
+        let (field, name) = path.strip_suffix('}')?.split_once('{')?;
+        let named = matches!(
+            field,
+            "spec.containers" | "spec.initContainers" | "spec.ephemeralContainers"
+        );
+        (named && !name.is_empty()).then(|| name.to_owned())
+    });
+    ObjectEvent {
+        kind: event.type_.unwrap_or_default(),
+        reason: event.reason.unwrap_or_default(),
+        message: message(&event.message.unwrap_or_default()),
+        source: source
+            .filter(|source| !source.is_empty())
+            .or(event.reporting_component)
+            .unwrap_or_default(),
+        container,
+        first: exact.or(started),
+        last: observed.or(ended).or(exact).or(started),
+        count: count.unsigned_abs(),
+        name,
+    }
+}
+
+/// The microseconds of a time that came in whole seconds. client-go ends the name
+/// of an Event with the same moment in hexadecimal nanoseconds. That is used only
+/// within the very second: a repeated Event keeps the name of its first time.
+fn refined(at: Timestamp, name: &str) -> i64 {
+    const SECOND: i64 = 1_000_000;
+    let whole = at.as_microsecond();
+    name.rsplit_once('.')
+        .and_then(|(_, nanos)| i64::from_str_radix(nanos, 16).ok())
+        .map(|nanos| nanos / 1000)
+        .filter(|exact| whole % SECOND == 0 && exact - exact.rem_euclid(SECOND) == whole)
+        .unwrap_or(whole)
+}
+
+fn message(raw: &str) -> String {
+    let lines: Vec<_> = raw.trim().lines().map(clean).collect();
+    let mut text = lines.join("\n");
+    if let Some((end, _)) = text.char_indices().nth(LONGEST_MESSAGE) {
+        text.truncate(end);
+        text.push('\u{2026}');
+    }
+    text
+}
+
 /// The longest the source read may take, and then the longest its links may.
 /// The source read has all of it, because kube refreshes an expired token
 /// inside that request and a plugin gets 30 s. Each later request has its own
@@ -407,7 +536,7 @@ pub async fn read_within(
     let deadline = Instant::now() + limit;
     // `?` after each read: a 401 ends the request before the next one is sent.
     let inputs = async {
-        Ok::<_, Failure>(match kind {
+        Ok(match kind {
             Kind::Deployment | Kind::ReplicaSet => {
                 let child = kind.owned_child().expect("owner kinds have a child");
                 vec![owns(deadline, client, catalog, ns, child).await?]
@@ -425,11 +554,12 @@ pub async fn read_within(
             }
             Kind::Service | Kind::ConfigMap => vec![],
         })
-    }
-    .await
-    .map_err(TopologyError::Failure)?;
+    };
+    let events = events(deadline, client, ns, &source.name, event_uid(kind, &meta));
+    let (inputs, events) = tokio::try_join!(inputs, events).map_err(TopologyError::Failure)?;
     Ok(Snapshot {
         source: facts,
         inputs,
+        events,
     })
 }

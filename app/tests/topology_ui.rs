@@ -847,6 +847,7 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
             service_selector: None,
         },
         inputs: vec![],
+        events: Default::default(),
     };
     let owner = Owner {
         uid: deployment.uid.clone(),

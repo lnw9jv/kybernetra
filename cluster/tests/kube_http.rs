@@ -627,6 +627,7 @@ const REPLICASETS: &str = "/apis/apps/v1/namespaces/payments/replicasets";
 const PODS: &str = "/api/v1/namespaces/payments/pods";
 const CONFIGMAPS: &str = "/api/v1/namespaces/payments/configmaps";
 const SERVICES: &str = "/api/v1/namespaces/payments/services";
+const EVENTS: &str = "/api/v1/namespaces/payments/events";
 const POD_UID: &str = "uid-t-pod-abcde";
 
 async fn connect_topology(fixture: &Fixture, io: &Io) -> Topo {
@@ -718,7 +719,14 @@ fn checkout_topology_is_read_only() {
             let branches = read(&topo, replica_set).await.expect("replicaset");
             let pod = first_link(&branches, Relation::Owns);
             assert_eq!(pod.name, "checkout-7d9f-abcde");
-            let branches = read(&topo, pod).await.expect("pod");
+            let snapshot = topo.0.topology(pod, topo.1.clone()).await.expect("pod");
+            let events: Vec<_> = snapshot.events.newest.iter().map(|e| &*e.name).collect();
+            assert_eq!(
+                events,
+                [format!("checkout-7d9f-abcde.{POD_UID}")],
+                "its own, not those of the Pod before it"
+            );
+            let branches = resolve(&snapshot);
             let config_map = first_link(&branches, Relation::Mounts);
             let service = first_link(&branches, Relation::SelectedBy);
             assert_eq!(
@@ -742,7 +750,12 @@ fn checkout_topology_is_read_only() {
                 format!("GET {CONFIGMAPS}/checkout-config [metadata]"),
                 format!("GET {SERVICES}/checkout [metadata]"),
             ];
-            assert_eq!(trace, expected, "every hop, in order");
+            // Events are read at the same time, so where they come among the
+            // others is left open.
+            let (events, relations): (Vec<_>, Vec<_>) =
+                trace.iter().cloned().partition(|l| l.contains("/events"));
+            assert_eq!(relations, expected, "every hop, in order");
+            assert_eq!(events, vec![format!("LIST {EVENTS}"); 5], "once each");
             assert!(
                 trace
                     .iter()
