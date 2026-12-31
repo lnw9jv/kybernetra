@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use kybernetra::catalog::Resource;
 use kybernetra::session::{CatalogState, ListState};
-use kybernetra::topology::{Kind, ObjectRef};
+use kybernetra::topology::{Kind, ObjectRef, Relation};
 use kybernetra_app::shell::Shell;
 use kybernetra_app::topology::{Item, panel};
 use kybernetra_cluster::mock::{MockCluster, MockConnector};
@@ -264,11 +264,18 @@ async fn refresh_brings_the_highlighted_link_back_into_view(cx: &mut TestAppCont
             .into_iter()
             .rev()
             .find_map(|item| match item {
-                Item::Link { label, .. } => Some(label),
+                Item::Link {
+                    relation, label, ..
+                } => Some((relation, label)),
                 _ => None,
             })
     });
-    let last: &'static str = Box::leak(format!("link-{}", last.expect("a link")).into_boxed_str());
+    let (relation, label) = last.expect("a link");
+    let prefix = match relation {
+        Relation::OwnedBy => "owner",
+        _ => "link",
+    };
+    let last: &'static str = Box::leak(format!("{prefix}-{label}").into_boxed_str());
     assert!(
         inside(&mut cx, last, "details-items"),
         "the arrows scrolled to it"
@@ -558,7 +565,7 @@ async fn another_object_starts_at_the_top_of_the_details(cx: &mut TestAppContext
         let snapshot = shell.session().shown_detail().expect("snapshot");
         let links = kybernetra_app::topology::links(shell.session().detail().expect("panel"));
         scrolled(shell);
-        shell.follow_link(origin, snapshot, links[0].clone(), cx);
+        shell.follow_link(origin, snapshot, links[0].1.clone(), cx);
         assert_eq!(shell.details_scroll().offset().y, px(0.), "followed");
     });
     cx.run_until_parked();

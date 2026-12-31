@@ -2,6 +2,7 @@
 //! cluster is reached. `mock` is scripted and offline; `kube` reaches a real
 //! cluster through kube-rs.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -9,7 +10,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt as _, channel::mpsc};
 use kybernetra::catalog::Resource;
 use kybernetra::exec::{ExecEvent, ExecInput, ExecRequest};
-use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
+use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest, clean};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Received, Skipped, WatchUpdate};
 use kybernetra::topology::{
@@ -99,6 +100,40 @@ fn is_subdomain(name: &str) -> bool {
                 && label.ends_with(alnum)
                 && label.chars().all(|c| alnum(c) || c == '-')
         })
+}
+
+/// What owns `source`, from its own metadata: nothing is read for it.
+fn owned_by(source: &Facts, catalog: &[Resource]) -> Option<Input> {
+    let mut seen = BTreeSet::new();
+    let (mut candidates, mut issues) = (vec![], vec![]);
+    // Without a UID nothing says that two are the same; `input` reports each.
+    for owner in &source.owners {
+        if !owner.uid.is_empty() && !seen.insert(&owner.uid) {
+            continue;
+        }
+        let mut kinds = catalog.iter().filter(|r| r.namespaced);
+        let resource = kinds.find(|r| r.group == owner.group && r.kind == owner.kind);
+        match resource {
+            // As in `mount_targets`: the name goes into a URL.
+            Some(resource) if is_subdomain(&owner.name) => candidates.push(Facts {
+                object: ObjectRef {
+                    resource: resource.clone(),
+                    namespace: source.object.namespace.clone(),
+                    name: owner.name.clone(),
+                    uid: owner.uid.clone(),
+                },
+                labels: Default::default(),
+                owners: vec![],
+                pod: None,
+                service_selector: None,
+            }),
+            _ => {
+                let target = clean(&format!("{} {}", owner.kind, owner.name));
+                issues.push(issue(Some(target), IssueKind::NotLinked));
+            }
+        }
+    }
+    (!source.owners.is_empty()).then(|| input(Relation::OwnedBy, candidates, issues))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

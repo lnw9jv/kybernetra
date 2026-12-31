@@ -22,6 +22,7 @@ pub enum Item {
     Heading(String),
     Note(Level, String),
     Link {
+        relation: Relation,
         // Boxed: an object identity is far larger than the other variants.
         target: Box<ObjectRef>,
         label: String,
@@ -136,12 +137,17 @@ pub fn panel(session: &Session) -> Option<Panel> {
 }
 
 /// The links on screen, in the order the arrows visit them.
-pub fn links(detail: &DetailState) -> Vec<ObjectRef> {
+pub fn links(detail: &DetailState) -> Vec<(Relation, ObjectRef)> {
     let DetailState::Ready { branches, .. } = detail else {
         return Vec::new();
     };
-    let links = branches.iter().flat_map(|branch| &branch.links);
-    links.map(|link| link.target.clone()).collect()
+    let links = branches.iter().flat_map(|branch| {
+        branch
+            .links
+            .iter()
+            .map(|link| (branch.relation, link.target.clone()))
+    });
+    links.collect()
 }
 
 /// Why an object could not be read.
@@ -169,7 +175,9 @@ fn error_level(error: &TopologyError) -> Level {
 fn issue_level(kind: IssueKind) -> Level {
     match kind {
         IssueKind::Forbidden => Level::Bad,
-        IssueKind::MissingOptional | IssueKind::UnavailableKind => Level::Neutral,
+        IssueKind::MissingOptional | IssueKind::UnavailableKind | IssueKind::NotLinked => {
+            Level::Neutral
+        }
         IssueKind::MissingTarget
         | IssueKind::InvalidName
         | IssueKind::MissingName
@@ -196,11 +204,12 @@ fn before_events(state: &DetailState) -> Vec<Item> {
         DetailState::Failed(_, error) => note(error_level(error), error_text(error)),
         DetailState::Ready { snapshot, branches } => {
             let kind = Kind::of(&snapshot.source.object.resource);
-            if branches.is_empty() {
-                return note(Level::Neutral, NO_RELATIONSHIPS.into());
-            }
+            let own = |b: &Branch| b.relation != Relation::OwnedBy;
+            let unread = (!branches.iter().any(own))
+                .then(|| Item::Note(Level::Neutral, NO_RELATIONSHIPS.into()));
             let pod = snapshot.source.pod.iter();
             pod.flat_map(|pod| pod_state(pod.state.as_ref()))
+                .chain(unread)
                 .chain(branches.iter().flat_map(|b| branch(kind, b)))
                 .collect()
         }
@@ -216,6 +225,7 @@ fn heading(relation: Relation, source: Option<Kind>) -> &'static str {
         (Relation::Owns, _) => "Owns",
         (Relation::Mounts, _) => "Mounts ConfigMaps",
         (Relation::SelectedBy, _) => "Selected by Services",
+        (Relation::OwnedBy, _) => "Owned by",
     }
 }
 
@@ -228,6 +238,7 @@ fn branch(source: Option<Kind>, branch: &Branch) -> Vec<Item> {
             .map(|i| Item::Note(issue_level(i.kind), issue(i))),
     );
     items.extend(branch.links.iter().map(|link| Item::Link {
+        relation: branch.relation,
         target: Box::new(link.target.clone()),
         label: format!("{} {}", link.target.resource.kind, link.target.name),
         evidence: evidence(&link.evidence),
@@ -560,6 +571,8 @@ fn issue(issue: &Issue) -> String {
         (IssueKind::MissingUid, Some(name)) => format!("Incomplete: missing UID for {name}"),
         (IssueKind::MissingUid, None) => "Incomplete: missing object UID".into(),
         (IssueKind::Transient, _) => "Incomplete: some objects could not be read".into(),
+        (IssueKind::NotLinked, Some(name)) => format!("{name} cannot be opened from here"),
+        (IssueKind::NotLinked, None) => "The owner cannot be opened from here".into(),
     }
 }
 

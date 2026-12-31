@@ -30,7 +30,7 @@ use kybernetra::health::has_health;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, WatchUpdate};
-use kybernetra::topology::{Kind, ObjectRef, Snapshot, TopologyError};
+use kybernetra::topology::{ObjectRef, Snapshot, TopologyError};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -328,9 +328,6 @@ impl Backend for KubeBackend {
         source: ObjectRef,
         catalog: Arc<[Resource]>,
     ) -> BoxFuture<'static, Result<Snapshot, TopologyError>> {
-        if Kind::of(&source.resource).is_none() {
-            return future::ready(Err(TopologyError::Unsupported)).boxed();
-        }
         let client = self.client.clone();
         let expires = *client.valid_until();
         let active = Active::new(&self.active);

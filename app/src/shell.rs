@@ -32,7 +32,7 @@ use kybernetra::session::{
     Back, CatalogState, DetailState, DetailTicket, Failure, ListState, Row, Session, Skipped,
     Ticket, Trouble, WatchUpdate, Why,
 };
-use kybernetra::topology::{Kind, ObjectRef};
+use kybernetra::topology::{Kind, ObjectRef, Relation};
 use kybernetra_cluster::{
     Backend, Connector, ContextEntry, ContextId, Discovery, Source, watch_together,
 };
@@ -496,7 +496,7 @@ pub struct Shell {
     /// The highlighted row key, including display-only rows without a UID.
     row_highlight: Option<String>,
     /// The link Enter would follow in the details panel.
-    link_highlight: Option<ObjectRef>,
+    link_highlight: Option<(Relation, ObjectRef)>,
     /// Only the rows in view are built, so a large table stays cheap.
     table_scroll: UniformListScrollHandle,
     details_scroll: ScrollHandle,
@@ -611,9 +611,10 @@ fn entry(
 }
 
 /// Where `target` sits among the panel's items.
-fn link_index(body: &[Item], target: &ObjectRef) -> Option<usize> {
-    body.iter()
-        .position(|i| matches!(i, Item::Link { target: t, .. } if **t == *target))
+fn link_index(body: &[Item], target: &(Relation, ObjectRef)) -> Option<usize> {
+    body.iter().position(
+        |i| matches!(i, Item::Link { relation, target: t, .. } if (*relation, &**t) == (target.0, &target.1)),
+    )
 }
 
 impl Shell {
@@ -1743,11 +1744,15 @@ impl Shell {
 
     /// The link Enter would follow, if the snapshot on screen still has it.
     pub fn highlighted_link(&self) -> Option<&ObjectRef> {
-        let target = self.link_highlight.as_ref()?;
-        self.current_links().contains(target).then_some(target)
+        self.highlighted_pair().map(|(_, target)| target)
     }
 
-    fn current_links(&self) -> Vec<ObjectRef> {
+    fn highlighted_pair(&self) -> Option<&(Relation, ObjectRef)> {
+        let pair = self.link_highlight.as_ref()?;
+        self.current_links().contains(pair).then_some(pair)
+    }
+
+    fn current_links(&self) -> Vec<(Relation, ObjectRef)> {
         self.session.detail().map(view::links).unwrap_or_default()
     }
 
@@ -1809,7 +1814,7 @@ impl Shell {
     fn link_step(&mut self, down: bool, cx: &mut Context<Self>) {
         let links = self.current_links();
         let current = self
-            .highlighted_link()
+            .highlighted_pair()
             .and_then(|link| links.iter().position(|l| l == link));
         let Some(next) = Self::step(current, links.len(), down) else {
             return;
@@ -3521,7 +3526,7 @@ impl Shell {
             )
             .collect();
         let snapshot = self.session.shown_detail();
-        let highlighted = self.highlighted_link();
+        let highlighted = self.highlighted_pair();
         // While loading there is no link yet to scroll to.
         if self.scroll_link.get() && !matches!(self.session.detail(), Some(DetailState::Loading(_)))
         {
@@ -3575,14 +3580,21 @@ impl Shell {
                 entry(kind, name, *level, view::state_title(item), lines, cx)
             }
             Item::Link {
+                relation,
                 target,
                 label,
                 evidence,
             } => {
-                let (click_target, selector) = ((**target).clone(), format!("link-{label}"));
+                let prefix = match relation {
+                    Relation::OwnedBy => "owner",
+                    _ => "link",
+                };
+                let click_target = (**target).clone();
+                let is_highlighted =
+                    highlighted.is_some_and(|(r, t)| r == relation && t == &**target);
                 div()
                     .id(("link", ix))
-                    .debug_selector(move || selector.clone())
+                    .debug_selector(move || format!("{prefix}-{label}"))
                     .pl(px(12.))
                     .pr(px(14.))
                     .py(px(5.))
@@ -3590,12 +3602,8 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .border_l_2()
-                    .when(highlighted == Some(&**target), |link| {
-                        mark(link, has_keys, cx)
-                    })
-                    .when(highlighted != Some(&**target), |link| {
-                        link.hover(|link| link.bg(hover))
-                    })
+                    .when(is_highlighted, |link| mark(link, has_keys, cx))
+                    .when(!is_highlighted, |link| link.hover(|link| link.bg(hover)))
                     .child(
                         div()
                             .font_family(mono.clone())

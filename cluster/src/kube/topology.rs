@@ -160,6 +160,7 @@ fn facts(resource: &Resource, namespace: &str, meta: &ObjectMeta) -> Facts {
                 uid: o.uid.clone(),
                 group: o.api_version.split_once('/').map_or("", |(g, _)| g).into(),
                 kind: o.kind.clone(),
+                name: o.name.clone(),
             })
             .collect(),
         pod: None,
@@ -535,12 +536,15 @@ const LONGEST_REASON: usize = 128;
 
 /// The UID that Events of the object carry. The kubelet reports on a static Pod
 /// under the UID it gave it, which the Pod in the API has only as an annotation.
-fn event_uid(kind: Kind, meta: &ObjectMeta) -> &str {
+fn event_uid(kind: Option<Kind>, meta: &ObjectMeta) -> &str {
     let plain = |uid: &&String| {
         let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
         !uid.is_empty() && uid.chars().all(is_plain)
     };
-    let annotations = meta.annotations.as_ref().filter(|_| kind == Kind::Pod);
+    let annotations = meta
+        .annotations
+        .as_ref()
+        .filter(|_| kind == Some(Kind::Pod));
     annotations
         .and_then(|all| all.get("kubernetes.io/config.mirror"))
         .filter(plain)
@@ -680,8 +684,11 @@ pub async fn read_within(
 ) -> Result<Snapshot, TopologyError> {
     let source_deadline = Instant::now() + limit;
     crate::validate_source(&source)?;
-    let kind = Kind::of(&source.resource).ok_or(TopologyError::Unsupported)?;
-    let resource = kind.find(catalog).ok_or(TopologyError::Unsupported)?;
+    let kind = Kind::of(&source.resource);
+    let resource = catalog
+        .iter()
+        .find(|r| r.namespaced && r.same_kind(&source.resource))
+        .ok_or(TopologyError::Unsupported)?;
     let ns = source.namespace.as_str();
     let api_ = api(client, resource, ns);
     let action = format!("read {} in {ns}", resource.plural);
@@ -689,7 +696,7 @@ pub async fn read_within(
 
     // Only a Pod needs its spec; it is projected here and the raw object is
     // dropped before any further request.
-    let (meta, pod) = if kind == Kind::Pod {
+    let (meta, pod) = if kind == Some(Kind::Pod) {
         let get = || api_.get_opt(&source.name);
         let found = call(source_deadline, limit, &action, get)
             .await
@@ -719,12 +726,12 @@ pub async fn read_within(
     let deadline = Instant::now() + limit;
     // `?` after each read: a 401 ends the request before the next one is sent.
     let inputs = async {
-        Ok(match kind {
-            Kind::Deployment | Kind::ReplicaSet => {
+        let mut inputs = match kind {
+            Some(kind @ (Kind::Deployment | Kind::ReplicaSet)) => {
                 let child = kind.owned_child().expect("owner kinds have a child");
                 vec![owns(deadline, client, catalog, ns, child).await?]
             }
-            Kind::Pod => {
+            Some(Kind::Pod) => {
                 let none = PodFacts::default();
                 let pod = facts.pod.as_ref().unwrap_or(&none);
                 vec![
@@ -732,8 +739,10 @@ pub async fn read_within(
                     selected_by(deadline, client, catalog, ns).await?,
                 ]
             }
-            Kind::Service | Kind::ConfigMap => vec![],
-        })
+            _ => vec![],
+        };
+        inputs.extend(crate::owned_by(&facts, catalog));
+        Ok(inputs)
     };
     let events = events(deadline, client, ns, &source.name, event_uid(kind, &meta));
     let (inputs, events) = tokio::try_join!(inputs, events).map_err(TopologyError::Failure)?;
