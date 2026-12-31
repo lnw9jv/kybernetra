@@ -155,6 +155,8 @@ impl NamespaceMenu {
                 self.listed = Some(names.filter(|name| !name.is_empty()).collect());
                 self.trouble = None;
             }
+            // Only several watches read together tell this.
+            WatchUpdate::Refused(_) => {}
             WatchUpdate::Failed(failure) => self.trouble = Some(failure_message(&failure)),
             WatchUpdate::WatchDenied(reason) => {
                 self.trouble = Some(failure_message(&Failure::Forbidden(reason)));

@@ -525,7 +525,7 @@ async fn a_refused_namespace_is_named_and_the_others_are_shown(cx: &mut TestAppC
     cluster.forbid_in("apps", "deployments", "orders");
     keys(&mut cx, "n up space enter");
     assert_eq!(shown(&shell, &cx), ["payments"]);
-    let refused = "orders: Access denied. Choose the kind again to retry.";
+    let refused = "orders: Access denied. Press r in the table to retry.";
     let expected = |message: Option<&str>| {
         let message = message.map(str::to_owned);
         ("2 namespaces".to_string(), Some(refused.into()), message)
@@ -666,6 +666,7 @@ fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
     let trouble = |namespace: &str, failure| Trouble {
         namespace: namespace.into(),
         why: Why::Failed(failure),
+        known: false,
     };
     let troubles = vec![
         trouble("orders", Failure::Forbidden("no".into())),
@@ -685,6 +686,24 @@ fn each_namespace_that_gave_up_is_said_with_its_own_reason() {
     );
     // Nothing was read, so nothing is said to be empty.
     assert_eq!(kybernetra_app::shell::list_message(&session), None);
+
+    // Only what was read before is said to have rows.
+    let down = |namespace: &str, known| Trouble {
+        known,
+        ..trouble(namespace, Failure::Disconnected("reset".into()))
+    };
+    let update = WatchUpdate::Partial {
+        rows: vec![],
+        troubles: vec![down("orders", true), down("payments", false)],
+    };
+    assert!(session.apply_list(list.unwrap(), update));
+    assert_eq!(
+        kybernetra_app::shell::stale_banner(&session).as_deref(),
+        Some(
+            "orders: Disconnected (reset), last known rows, reconnecting\u{2026}; \
+             payments: Disconnected (reset), reconnecting\u{2026}"
+        )
+    );
 }
 
 /// `a` and `all` can be namespaces too, and what is ticked is not lost to them.

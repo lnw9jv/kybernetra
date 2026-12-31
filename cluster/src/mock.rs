@@ -53,8 +53,9 @@ struct State {
     forbidden_in_all: HashSet<Key>,
     /// Kinds that may not be listed in this one namespace.
     forbidden_in: HashSet<(Key, String)>,
-    /// Kinds whose next watch starts disconnected, with the reason, or silent.
-    offline: HashMap<Key, Option<String>>,
+    /// Kinds whose next watch, of any namespace or of the one named, starts
+    /// disconnected, with the reason, or silent.
+    offline: HashMap<(Key, Option<String>), Option<String>>,
     /// The namespace the next connections report, as an edited kubeconfig would.
     namespace: Option<String>,
     watchers: Vec<Watcher>,
@@ -217,14 +218,54 @@ impl MockCluster {
     /// The next watch of this kind reports a dropped connection before its
     /// first rows; [`set_rows`](Self::set_rows) then delivers them.
     pub fn disconnect_next_watch(&self, group: &str, plural: &str, reason: &str) {
-        let key = key(group, plural);
-        self.state().offline.insert(key, Some(reason.into()));
+        let at = (key(group, plural), None);
+        self.state().offline.insert(at, Some(reason.into()));
+    }
+
+    /// [`disconnect_next_watch`](Self::disconnect_next_watch), for the next
+    /// watch of one namespace.
+    pub fn disconnect_next_watch_in(
+        &self,
+        group: &str,
+        plural: &str,
+        namespace: &str,
+        reason: &str,
+    ) {
+        let at = (key(group, plural), Some(namespace.into()));
+        self.state().offline.insert(at, Some(reason.into()));
     }
 
     /// The next watch of this kind says nothing, as a slow cluster does, until
     /// [`set_rows`](Self::set_rows).
     pub fn silence_next_watch(&self, group: &str, plural: &str) {
-        self.state().offline.insert(key(group, plural), None);
+        let at = (key(group, plural), None);
+        self.state().offline.insert(at, None);
+    }
+
+    /// [`silence_next_watch`](Self::silence_next_watch), for the next watch of
+    /// one namespace.
+    pub fn silence_next_watch_in(&self, group: &str, plural: &str, namespace: &str) {
+        let at = (key(group, plural), Some(namespace.into()));
+        self.state().offline.insert(at, None);
+    }
+
+    /// The list is refused on the open watches of one namespace, which end.
+    pub fn refuse_in(&self, group: &str, plural: &str, namespace: &str) {
+        let key = key(group, plural);
+        let failed = WatchUpdate::Failed(Failure::Forbidden(format!("cannot watch {plural}")));
+        self.state().watchers.retain(|w| {
+            if w.key != key || w.namespace.as_deref() != Some(namespace) {
+                return true;
+            }
+            let _ = w.tx.unbounded_send(failed.clone());
+            false // dropping `tx` ends the stream
+        });
+    }
+
+    /// Open watches of this kind end without a word.
+    pub fn end_watches(&self, group: &str, plural: &str) {
+        let key = key(group, plural);
+        self.state().watchers.retain(|w| w.key != key);
     }
 
     /// Connections report `namespace` from now on, as a kubeconfig whose
@@ -683,7 +724,11 @@ impl Backend for MockCluster {
         } else {
             // A cluster-scoped kind has no namespace to filter by.
             let namespace = namespace.filter(|_| resource.namespaced).map(str::to_owned);
-            let first = match state.offline.remove(&key) {
+            let this = namespace
+                .clone()
+                .map(|namespace| (key.clone(), Some(namespace)));
+            let offline = this.and_then(|at| state.offline.remove(&at));
+            let first = match offline.or_else(|| state.offline.remove(&(key.clone(), None))) {
                 Some(reason) => {
                     reason.map(|reason| WatchUpdate::Failed(Failure::Disconnected(reason)))
                 }

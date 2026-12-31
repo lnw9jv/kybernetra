@@ -1901,7 +1901,7 @@ async fn several_namespaces_are_read_one_by_one_and_closed_together() {
     let paths = serve_namespaces(handle);
     let backend = backend(client);
     let scope = [Some("a"), Some("b"), Some("closed")];
-    let mut together = watch_together(&*backend, &configmaps(), &scope);
+    let mut together = watch_together(&*backend, &configmaps(), &scope, Default::default());
 
     let Some(WatchUpdate::Partial { rows, troubles }) = next(&mut together).await else {
         panic!("expected the rows of two and the refusal of one");
@@ -1915,6 +1915,7 @@ async fn several_namespaces_are_read_one_by_one_and_closed_together() {
     let refused = Trouble {
         namespace: "closed".into(),
         why: Why::Failed(refused),
+        known: false,
     };
     assert_eq!(troubles, [refused]);
 
@@ -1924,12 +1925,27 @@ async fn several_namespaces_are_read_one_by_one_and_closed_together() {
     assert_eq!(sorted(&seen[1]), [path("a"), path("b")]);
     becomes("the refused one ended", || backend.active_requests() == 2).await;
 
+    // The same scope again, with the rows shown, as a refresh does: the old
+    // watches close and there is one for each that may be read.
+    let known = rows
+        .iter()
+        .map(|row| (row.namespace.clone().unwrap(), vec![row.clone()]))
+        .collect();
+    drop(together);
+    becomes_zero(&backend).await;
+    let mut together = watch_together(&*backend, &configmaps(), &scope, known);
+    assert!(matches!(
+        next(&mut together).await,
+        Some(WatchUpdate::Partial { .. })
+    ));
+    becomes("two again", || backend.active_requests() == 2).await;
+
     // Another scope: the app drops the old stream, then opens the new one.
     drop(together);
     becomes_zero(&backend).await;
     let before = paths.lock().unwrap()[0].len();
     let scope = [Some("b"), Some("c")];
-    let mut together = watch_together(&*backend, &configmaps(), &scope);
+    let mut together = watch_together(&*backend, &configmaps(), &scope, Default::default());
     let Some(WatchUpdate::Snapshot(rows)) = next(&mut together).await else {
         panic!("expected the rows of both");
     };

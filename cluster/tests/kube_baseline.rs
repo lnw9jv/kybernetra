@@ -227,6 +227,50 @@ async fn baseline_rejects_a_missing_page_and_a_repeated_uid() {
 }
 
 #[tokio::test]
+async fn baseline_renewed_pods_come_only_with_a_new_list() {
+    let case = BaselineCase::Refresh;
+    let fixture = BaselineFixture::start(case).await.unwrap();
+    let client = Client::connect(&fixture).await;
+    let mut updates = client.pods(case);
+    validate_pods(case, &snapshot(&mut updates).await).unwrap();
+    becomes("a watch", || fixture.active_watches("pods") == 1).await;
+    let served = || {
+        let requests: usize = fixture.requests().values().sum();
+        (fixture.pages_served(), requests)
+    };
+    let (pages, requests) = served();
+
+    fixture.renew(1).unwrap();
+    let told = tokio::time::timeout(Duration::from_millis(500), updates.next()).await;
+    assert!(told.is_err(), "the open watch told of it");
+    drop(updates);
+    becomes("no watch", || fixture.active_watches("pods") == 0).await;
+    let mut updates = client.pods(case);
+    let rows = snapshot(&mut updates).await;
+    validate_pods(case, &rows).unwrap();
+    let health = rows[0].health.as_ref().unwrap();
+    assert_eq!(health.status, refreshed_status(case, 1).unwrap());
+    becomes("a watch again", || fixture.active_watches("pods") == 1).await;
+    // The pages and one watch, so no discovery.
+    assert_eq!(served(), (pages + 100, requests + 101));
+    assert!(fixture.unexpected_routes().is_empty());
+    drop(updates);
+    client.close();
+}
+
+#[tokio::test]
+async fn baseline_renews_only_the_rounds_of_a_refresh() {
+    let refresh = BaselineFixture::start(BaselineCase::Refresh).await.unwrap();
+    for (round, there_is) in [(0, false), (1, true), (25, true), (26, false)] {
+        assert_eq!(refresh.renew(round).is_ok(), there_is, "round {round}");
+    }
+    for case in [BaselineCase::One, BaselineCase::Discovery] {
+        let other = BaselineFixture::start(case).await.unwrap();
+        assert!(other.renew(1).is_err(), "{case:?}");
+    }
+}
+
+#[tokio::test]
 async fn baseline_discovery() {
     let sizes: Vec<_> = (0..GROUPS).map(group_size).collect();
     let of = |size| sizes.iter().filter(|s| **s == size).count();

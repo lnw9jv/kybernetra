@@ -125,11 +125,16 @@ pub fn place(session: &Session) -> Place {
 
 /// Whether the table is up to date.
 pub fn list_state(session: &Session) -> (&'static str, Level) {
+    if session.is_refreshing() {
+        return ("Refreshing", Level::Neutral);
+    }
     match (session.catalog(), session.list()) {
         (CatalogState::Failed(_), _) | (_, ListState::Failed(_)) => ("Failed", Level::Bad),
         (_, ListState::Ready(_)) => ("Live", Level::Good),
         (_, ListState::Disconnected { .. }) => ("Reconnecting", Level::Warning),
-        (_, ListState::WatchDenied { .. }) => ("Not updating", Level::Warning),
+        (_, ListState::WatchDenied { .. } | ListState::Ended { .. }) => {
+            ("Not updating", Level::Warning)
+        }
         (_, ListState::Partial { troubles, .. }) => {
             let state = if troubles.iter().any(|trouble| trouble.is_retried()) {
                 "Reconnecting"

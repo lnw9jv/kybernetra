@@ -59,7 +59,7 @@ alone. Its check box or Space ticks it and changes nothing until Enter or the bu
 is open. A cluster-scoped kind has no such field. When the namespaces cannot be
 listed, and only then, a typed name is taken as it is. In Namespaces, a click on a
 row or Enter returns to a namespaced table in that namespace. The scope outlives a
-change of kind and Cmd-R, not a change of context. All namespaces are one
+change of kind, Cmd-R and `r`, not a change of context. All namespaces are one
 cluster-wide list and watch; its refusal says so and is never shown as an empty
 table. Several are a watch each, which `cluster::watch_together` makes one table, first
 shown when each has answered and then updated at most once per 100 ms. The banner
@@ -67,6 +67,14 @@ names those in trouble (`ListState::Partial`); a row missing from one of them ne
 means that its object is gone. With several or all, the table has a Namespace column, which outlasts Age and Ready in a
 narrow window. Whatever acts on an object takes the namespace from its row, never
 from the navigation.
+
+`r` in the table, or the button over it, reads that list again on the same
+connection (`Session::refresh_list`); Cmd-R reconnects. The rows stay until an answer
+replaces them, and filters, sort, highlight, scroll and the panel stay. It does
+nothing while a list is loading or being read again. Rows whose namespace is now
+refused go at once, without waiting for the others, and stay gone. A list that
+ends without an answer is `ListState::Ended`: "Not updating", with what was read
+before.
 
 The start screen is shown only at launch. Its demo contexts come
 first, so that a stray Enter reaches no real cluster.
@@ -98,7 +106,7 @@ column widths use all rows, not the visible ones. Rows keep labels, and no annot
 (`docs/decisions/row-labels.md`). A row's element is named by `Row::key`, not its place,
 or a click cut in two by an update opens another row. A column whose text would sort
 wrongly, a time or a size, is not `Column::sortable`. Filters go with another kind,
-scope or context, a sort with another kind or context; Cmd-R keeps both.
+scope or context, a sort with another kind or context; Cmd-R and `r` keep both.
 
 ## Look
 
@@ -127,7 +135,7 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   - Table: `/` searches: words are parts of a name or namespace, `key=value` is an
     exact label, and all must match. In the field letters, `:` and `?` are text; Enter
     goes to the table, Escape clears all filters, then leaves. Escape in the table
-    clears them too. `f` filters by status, `s` sorts, as a click on a heading does, and
+    clears them too. `r` reads the list again. `f` filters by status, `s` sorts, as a click on a heading does, and
     `c` copies the name, namespace or UID of the highlighted row. Clearing a filter and
     opening a row take a key pressed anew (`Shell::key_repeats`), whatever it closed.
   - Details: Up/Down highlight a link; Enter or a click follows it; Escape

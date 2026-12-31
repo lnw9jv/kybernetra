@@ -5,7 +5,8 @@
 //! --example baseline_run -- [--self-check | --preliminary] [<client>/<case>..]`
 //!
 //! Without a series it runs all of [`SERIES`]. `app/one-varied` and `app/all-varied`,
-//! which type into the search field, have to be named.
+//! which type into the search field, and `app/refresh`, which reads the list again and
+//! again, have to be named.
 //! `--preliminary` takes one sample of each, from uncommitted sources too, and says
 //! so. `--self-check` breaks samples on purpose. Metrics and results are in
 //! `docs/decisions/performance-baseline.md`.
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use baseline_data::{BaselineCase, REVISION};
+use baseline_data::{BaselineCase, REFRESHES, REVISION};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -43,6 +44,12 @@ const CLIENT_LIMIT: Duration = Duration::from_secs(120);
 const CPU_WINDOW: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(2);
 const CYCLES: usize = 10;
+/// Refreshes that are timed, and after them ones whose memory is looked at, which
+/// disturbs their time.
+const TIMED: usize = 20;
+const LOOKED_AT: usize = REFRESHES - TIMED;
+/// The fewest looks that say anything of one refresh.
+const LOOKS: usize = 5;
 const PROXIES: [&str; 6] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -84,7 +91,8 @@ impl Series {
         match parts {
             None => Err(format!("no series {name}")),
             Some((Client::Backend, case))
-                if case == BaselineCase::Discovery || case.is_varied() =>
+                if matches!(case, BaselineCase::Discovery | BaselineCase::Refresh)
+                    || case.is_varied() =>
             {
                 Err(format!("no series {name}"))
             }
@@ -326,6 +334,80 @@ async fn churned(api: &mut Proc, step: &mut String) -> Result<f64, String> {
     Ok(rate)
 }
 
+/// One refresh is every page once and one watch, in place of the one before, and
+/// nothing more while the client rests after it. `first` is from before the first of
+/// them, so that no request falls between two rounds.
+async fn refreshed(api: &mut Proc, first: &Value, round: usize) -> Result<(), String> {
+    let pages = number(first, "pages")? + 100. * round as f64;
+    let requests = number(first, "requests")? + 101. * round as f64;
+    let as_wanted = |now: &Value| {
+        now["pods"] == 1
+            && now["deployments"] == 0
+            && now["pages"].as_f64() == Some(pages)
+            && now["requests"].as_f64() == Some(requests)
+    };
+    let mut last = Value::Null;
+    for _ in 0..40 {
+        last = api.status().await?;
+        if as_wanted(&last) {
+            sleep(IDLE).await;
+            let rested = api.status().await?;
+            return as_wanted(&rested)
+                .then_some(())
+                .ok_or(format!("at rest after a refresh: {rested}"));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    Err(format!("after a refresh: {last}"))
+}
+
+/// One refresh, what the client had before it, and what it had at every look until
+/// it answered.
+async fn looked_at(client: &mut Proc, pid: &str, round: usize) -> Result<(f64, Vec<f64>), String> {
+    let before = rss_kib(pid).await?;
+    client.send(&format!("refresh-{round:02}")).await?;
+    let mut looks = Vec::new();
+    let answer = client.expect("refreshed");
+    tokio::pin!(answer);
+    loop {
+        match timeout(Duration::from_millis(20), &mut answer).await {
+            Ok(answer) => break answer?,
+            Err(_) => looks.push(rss_kib(pid).await?),
+        }
+    }
+    Ok((before, looks))
+}
+
+/// Of the refreshes that were looked at, the one with the median rise: what there was
+/// before it, the most that was seen, and the difference.
+fn median_rise(rounds: &[(f64, Vec<f64>)]) -> Result<(f64, f64, f64), String> {
+    let mut rises = Vec::new();
+    for (before, looks) in rounds {
+        if looks.len() < LOOKS {
+            return Err(format!("only {} looks at a refresh", looks.len()));
+        }
+        let peak = looks.iter().copied().fold(0., f64::max);
+        rises.push((*before, peak, peak - before));
+    }
+    rises.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let middle = rises.get(rises.len() / 2).copied();
+    middle.ok_or("no refresh was looked at".into())
+}
+
+/// The times the client took of the timed refreshes.
+fn refresh_times(done: &Value) -> Result<Metrics, String> {
+    let times = done["refresh_ms"].as_array();
+    let times = times.filter(|times| times.len() == TIMED + LOOKED_AT);
+    let times = times.ok_or("not every refresh was timed")?;
+    let timed = times.iter().take(TIMED).enumerate();
+    timed
+        .map(|(ix, ms)| {
+            let ms = ms.as_f64().ok_or("malformed refresh_ms")?;
+            Ok((format!("refresh_{:02}_ms", ix + 1), ms))
+        })
+        .collect()
+}
+
 /// Waits for a killed group to go. Only the answer that there is none is one: a
 /// `pgrep` that failed has not looked.
 async fn nothing_left(group: u32) -> Result<(), String> {
@@ -482,6 +564,9 @@ impl Runner {
         metrics.push(("rss_loaded_kib".into(), rss_kib(&pid).await?));
         if series.case.is_varied() {
             self.typing(api, client, &pid, &mut metrics, step).await?;
+        } else if series.case == BaselineCase::Refresh {
+            self.refreshes(api, client, &pid, &mut metrics, step)
+                .await?;
         } else if series.case != BaselineCase::Discovery {
             self.changes(api, client, &pid, &mut metrics, step).await?;
         }
@@ -495,7 +580,9 @@ impl Runner {
         let (done, times) = times(series, &client.line().await?)?;
         client.ended().await?;
         metrics.splice(0..0, times);
-        if series.case != BaselineCase::Discovery {
+        if series.case == BaselineCase::Refresh {
+            metrics.extend(refresh_times(&done)?);
+        } else if series.case != BaselineCase::Discovery {
             let mut seen = vec!["snapshots"];
             if series.client == Client::App {
                 seen.push("frames");
@@ -549,6 +636,44 @@ impl Runner {
             sleep(IDLE).await;
             metrics.push((format!("rss_cycle_{cycle:02}_kib"), rss_kib(pid).await?));
         }
+        Ok(())
+    }
+
+    /// Reads the list of Pods again and again, each time after one of them changed
+    /// without a word of the watch.
+    async fn refreshes(
+        &self,
+        api: &mut Proc,
+        client: &mut Proc,
+        pid: &str,
+        metrics: &mut Metrics,
+        step: &mut String,
+    ) -> Result<(), String> {
+        watches(api, 1, 0).await?;
+        sleep(IDLE).await; // the end of loading is not idle
+        let first = api.status().await?;
+        let mut looked = Vec::new();
+        for round in 1..=TIMED + LOOKED_AT {
+            *step = format!("in refresh {round}");
+            api.ask(&format!("renew-{round:02}"), "renewed").await?;
+            if round <= TIMED {
+                let command = format!("refresh-{round:02}");
+                client.ask(&command, "refreshed").await?;
+            } else {
+                looked.push(looked_at(client, pid, round).await?);
+            }
+            refreshed(api, &first, round).await?;
+            if round <= TIMED {
+                let name = format!("rss_refresh_{round:02}_kib");
+                metrics.push((name, rss_kib(pid).await?));
+            }
+        }
+        let (before, peak, rise) = median_rise(&looked)?;
+        metrics.extend([
+            ("rss_refresh_before_kib".into(), before),
+            ("rss_refresh_peak_kib".into(), peak),
+            ("rss_refresh_rise_kib".into(), rise),
+        ]);
         Ok(())
     }
 
@@ -997,6 +1122,47 @@ mod tests {
             "it has no search"
         );
         assert!(SERIES.iter().all(|name| Series::parse(name).is_ok()));
+        assert!(Series::parse("app/refresh").is_ok());
+        assert!(
+            Series::parse("backend/refresh").is_err(),
+            "it has no key to press"
+        );
+        assert!(!SERIES.contains(&"app/refresh"), "only when named");
+    }
+
+    #[tokio::test]
+    async fn baseline_run_sees_a_request_of_the_rest_after_a_refresh() {
+        let status = |requests: usize| serde_json::json!({"pods": 1, "deployments": 0, "pages": 300, "requests": requests});
+        let first = serde_json::json!({"pages": 100, "requests": 104});
+        // Two refreshes make 306. The second answer is the one after the rest.
+        let after = async |rested: usize| {
+            let mut command = Command::new("/bin/sh");
+            let script = r#"for line; do read -r _; echo "$line"; done"#;
+            command.args(["-c", script, "sh"]);
+            command.args([306, rested].map(|requests| status(requests).to_string()));
+            let mut api = Proc::start(&mut command, &std::env::temp_dir()).unwrap();
+            refreshed(&mut api, &first, 2).await
+        };
+        let (fine, one_more) = tokio::join!(after(306), after(307));
+        assert_eq!(fine, Ok(()));
+        let why = one_more.expect_err("a discovery while it rested");
+        assert!(why.starts_with("at rest"), "{why}");
+    }
+
+    #[test]
+    fn baseline_run_takes_the_rise_of_the_median_round() {
+        let round = |before: f64, peak: f64| (before, vec![before, before, peak, before, before]);
+        // Rises of 50, 10, 90, 30 and 40.
+        let mut rounds = [
+            round(100., 150.),
+            round(110., 120.),
+            round(100., 190.),
+            round(200., 230.),
+            round(100., 140.),
+        ];
+        assert_eq!(median_rise(&rounds), Ok((100., 140., 40.)));
+        rounds[3].1.pop();
+        assert!(median_rise(&rounds).is_err(), "four looks");
     }
 
     #[test]

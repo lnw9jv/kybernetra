@@ -29,7 +29,7 @@ use kybernetra::picker::{Event as PickerEvent, Picker};
 use kybernetra::sections::Group;
 use kybernetra::session::{
     Back, CatalogState, DetailState, DetailTicket, Failure, ListState, Row, Session, Skipped,
-    Ticket, Trouble, Why,
+    Ticket, Trouble, WatchUpdate, Why,
 };
 use kybernetra::topology::{Kind, ObjectRef};
 use kybernetra_cluster::{
@@ -62,6 +62,7 @@ actions!(
         PickerConfirm,
         PickerCancel,
         Retry,
+        ListRefresh,
         SwitchContext,
         ChooseNamespace,
         ToggleKeyHints,
@@ -152,6 +153,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", MenuCancel, Some("ContextMenu")),
         KeyBinding::new("n", ChooseNamespace, Some("ResourceTable")),
         KeyBinding::new("n", ChooseNamespace, Some("Details")),
+        KeyBinding::new("r", ListRefresh, Some("ResourceTable")),
         KeyBinding::new("up", MenuUp, Some("NamespaceMenu > Input")),
         KeyBinding::new("down", MenuDown, Some("NamespaceMenu > Input")),
         KeyBinding::new("enter", MenuConfirm, Some("NamespaceMenu > Input")),
@@ -284,6 +286,12 @@ pub fn list_message(session: &Session) -> Option<String> {
             Some(failure_message(failure))
         }
         (CatalogState::Ready(items), _) if items.is_empty() => Some("No resource kinds".into()),
+        // Others have yet to answer, so nothing is known to be empty.
+        (CatalogState::Ready(_), ListState::Partial { rows, .. })
+            if rows.is_empty() && session.is_refreshing() =>
+        {
+            Some("Loading\u{2026}".into())
+        }
         (CatalogState::Ready(_), ListState::Ready(rows) | ListState::WatchDenied { rows, .. })
             if rows.is_empty() =>
         {
@@ -302,7 +310,8 @@ pub fn list_message(session: &Session) -> Option<String> {
             ListState::Ready(_)
             | ListState::Disconnected { .. }
             | ListState::WatchDenied { .. }
-            | ListState::Partial { .. },
+            | ListState::Partial { .. }
+            | ListState::Ended { .. },
         ) => None,
         _ => Some("Loading\u{2026}".into()),
     }
@@ -311,6 +320,13 @@ pub fn list_message(session: &Session) -> Option<String> {
 /// Shown while the rows are not being watched. A dropped watch mentions last
 /// known rows only when there are some: it can drop before its first snapshot.
 pub fn stale_banner(session: &Session) -> Option<String> {
+    // While the list is read again, `r` does nothing and is not offered. In the panel
+    // it reads the panel again, so the table is named.
+    let again = if session.is_refreshing() {
+        ""
+    } else {
+        " Press r in the table to retry."
+    };
     match session.list() {
         ListState::Disconnected { rows, reason } if rows.is_empty() => {
             Some(format!("Disconnected: {reason}. Reconnecting\u{2026}"))
@@ -319,25 +335,41 @@ pub fn stale_banner(session: &Session) -> Option<String> {
             "Disconnected: {reason}. Showing last known rows; reconnecting\u{2026}"
         )),
         ListState::WatchDenied { reason, .. } => Some(format!(
-            "Live updates are off (access denied: {reason}). Choose the kind again to reload."
+            "Live updates are off (access denied: {reason}).{again}"
         )),
-        ListState::Partial { troubles, .. } => Some(partial_banner(troubles)),
+        ListState::Ended { rows } => {
+            let kept = if rows.is_empty() {
+                "It was empty when last read."
+            } else {
+                "Showing last known rows."
+            };
+            Some(format!("The list stopped answering. {kept}{again}"))
+        }
+        ListState::Partial { troubles, .. } => {
+            Some(partial_banner(troubles, session.is_refreshing()))
+        }
         _ => None,
     }
 }
 
 /// Names each namespace in trouble, those with the same one together.
-fn partial_banner(troubles: &[Trouble]) -> String {
+fn partial_banner(troubles: &[Trouble], refreshing: bool) -> String {
     let mut parts: Vec<(String, Vec<&str>)> = Vec::new();
     for trouble in troubles {
         let what = match &trouble.why {
             // Its text names the one namespace, which would keep them apart.
             Why::Failed(Failure::Forbidden(_)) => "Access denied".into(),
             Why::Failed(Failure::Disconnected(reason)) => {
-                format!("Disconnected ({reason}), last known rows, reconnecting\u{2026}")
+                let kept = if trouble.known {
+                    ", last known rows"
+                } else {
+                    ""
+                };
+                format!("Disconnected ({reason}){kept}, reconnecting\u{2026}")
             }
             Why::Failed(failure) => failure_message(failure),
             Why::NotWatched => "Live updates are off (access denied)".into(),
+            Why::Ended => "Stopped answering, last known rows".into(),
         };
         match parts.iter_mut().find(|(said, _)| *said == what) {
             Some((_, names)) => names.push(&trouble.namespace),
@@ -353,8 +385,8 @@ fn partial_banner(troubles: &[Trouble]) -> String {
     if troubles.iter().any(rejected) {
         // Only a new connection reads the credentials again.
         text += ". Reconnect (\u{2318}R) to retry.";
-    } else if troubles.iter().any(|trouble| !trouble.is_retried()) {
-        text += ". Choose the kind again to retry.";
+    } else if !refreshing && troubles.iter().any(|trouble| !trouble.is_retried()) {
+        text += ". Press r in the table to retry.";
     }
     text
 }
@@ -835,6 +867,9 @@ impl Shell {
                 keys.extend(self.has_status().then_some(("f", "Status")));
                 keys.push(("s", "Sort"));
                 keys.extend(row.map(|_| ("c", "Copy")));
+                let reading = self.session.is_refreshing()
+                    || matches!(self.session.list(), ListState::Loading);
+                keys.extend((!reading).then_some(("r", "Refresh")));
             }
             if self.session.detail().is_some() {
                 keys.extend([("\u{21e5}", "Details"), ("\u{2318}W", "Close details")]);
@@ -1386,8 +1421,11 @@ impl Shell {
     fn start_list(&mut self, ticket: Ticket, cx: &mut Context<Self>) {
         self.list_task = None; // release the old watch first
         // A new list starts at its top. A list that arrives within one frame
-        // draws no empty table to reset the offset.
-        self.table_scroll().set_offset(point(px(0.), px(0.)));
+        // draws no empty table to reset the offset. The same list read again
+        // stays where it is.
+        if !self.session.is_refreshing() {
+            self.table_scroll().set_offset(point(px(0.), px(0.)));
+        }
         self.prepare_tools(cx);
         let (Some(backend), Some(nav)) = (self.backend.clone(), self.session.navigation()) else {
             return;
@@ -1396,9 +1434,12 @@ impl Shell {
         self.baseline.list_starts(ticket, &nav.selected);
         let namespaces = nav.request_namespaces();
         let several = namespaces.len() > 1;
-        let mut updates = watch_together(&*backend, &nav.selected, &namespaces);
+        let known = self.session.known_rows();
+        let mut updates = watch_together(&*backend, &nav.selected, &namespaces, known);
         self.list_task = Some(cx.spawn(async move |this, cx| {
             while let Some(update) = updates.next().await {
+                // Rows that may no longer be read never wait to go.
+                let is_refused = matches!(update, WatchUpdate::Refused(_));
                 let applied = this.update(cx, |this, cx| {
                     this.session.apply_list(ticket, update);
                     #[cfg(feature = "baseline")]
@@ -1410,12 +1451,27 @@ impl Shell {
                 if applied.is_err() {
                     break;
                 }
-                if several {
+                if several && !is_refused {
                     // Each watch is paced, but not all of them together.
                     cx.background_executor().timer(SEVERAL_PAUSE).await;
                 }
             }
+            let _ = this.update(cx, |this, cx| {
+                if this.session.end_list(ticket) {
+                    cx.notify();
+                }
+            });
         }));
+    }
+
+    /// Reads the list on screen again, keeping what was asked of the table and
+    /// what is open beside it.
+    pub(crate) fn refresh_table(&mut self, cx: &mut Context<Self>) {
+        let origin = self.origin();
+        if let Some(ticket) = origin.and_then(|origin| self.session.refresh_list(origin)) {
+            self.start_list(ticket, cx);
+            cx.notify();
+        }
     }
 
     pub fn picker(&self) -> Option<&Picker> {
@@ -2756,6 +2812,13 @@ impl Shell {
         }
     }
 
+    fn list_refresh(&mut self, _: &ListRefresh, _: &mut Window, cx: &mut Context<Self>) {
+        // Held down, it would read the list again at each answer.
+        if !self.key_repeats() {
+            self.refresh_table(cx);
+        }
+    }
+
     fn switch_context_action(
         &mut self,
         _: &SwitchContext,
@@ -3075,9 +3138,9 @@ impl Shell {
         // A disconnect before the first list has read nothing yet.
         let read = match self.session.list() {
             ListState::Ready(_) | ListState::WatchDenied { .. } => true,
-            ListState::Disconnected { rows, .. } | ListState::Partial { rows, .. } => {
-                !rows.is_empty()
-            }
+            ListState::Disconnected { rows, .. }
+            | ListState::Partial { rows, .. }
+            | ListState::Ended { rows } => !rows.is_empty(),
             _ => false,
         };
         let highlight_at = self.highlight_at();
@@ -3154,6 +3217,7 @@ impl Shell {
             .on_action(cx.listener(Self::status_menu))
             .on_action(cx.listener(Self::sort_menu))
             .on_action(cx.listener(Self::copy_menu))
+            .on_action(cx.listener(Self::list_refresh))
             .flex_1()
             .min_h_0()
             .child(table::head(&layout, rows, sort.as_ref(), cx))
@@ -3282,6 +3346,8 @@ impl Shell {
                 };
                 let key = row.key().into_owned();
                 let said = cells(row, kind, opens, now);
+                #[cfg(feature = "baseline")]
+                let status = row.health.as_ref().map(|health| health.status.clone());
                 h_flex()
                     // By what it is: a click that ends on another row is none.
                     .id(SharedString::from(format!("row-{key}")))
@@ -3313,7 +3379,7 @@ impl Shell {
                     .map(|row| {
                         #[cfg(feature = "baseline")]
                         if _ix == first {
-                            return row.children(self.baseline.over_row());
+                            return row.children(self.baseline.over_row(status));
                         }
                         row
                     })
@@ -3700,6 +3766,7 @@ impl Render for Shell {
             self.table_focus.focus(window, cx);
         }
         self.sync_search(window, cx);
+        self.sync_copy_menu(window, cx);
         let theme = cx.theme();
         let foreground = theme.foreground;
         let background = surface(self.opaque, palette(cx));

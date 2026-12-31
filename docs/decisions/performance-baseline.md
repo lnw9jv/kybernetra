@@ -30,6 +30,7 @@ runner looks, and a new file anywhere else makes the tree unclean.
 | none | Runs `app/one`, `backend/all`, `app/all` and `app/discovery`, on `620df67` without `app/all`: one discarded warm-up, then five fresh clients each. About 15 minutes |
 | `app/one ..` | Runs only the series named |
 | `app/one-varied`, `app/all-varied` | Type into the search field. Only when named; about 5 minutes each |
+| `app/refresh` | Reads the list again and again with `r`. Only when named |
 | `--preliminary` | One sample each, without a warm-up, from uncommitted sources too. Says that it is no evidence |
 | `--self-check` | Kills the fixture in the middle of a list, stalls a list, stalls the changes and sends a broken result. Each must be rejected and leave nothing running. About a minute |
 
@@ -63,6 +64,7 @@ Fixture revision 1, in `cluster/tests/support/baseline_fixture.rs`.
 | `one` | 10,000 Pods in one namespace |
 | `all` | 10,000 Pods, 100 in each of 100 namespaces, with the same names in each |
 | `one-varied`, `all-varied` | As `one` and `all`, but the Pods differ in app name, age, status and one label |
+| `refresh` | As `one`. Before each refresh the first Pod gets another status, which no watch is told |
 | `discovery` | 500 kinds: Pods, Deployments, and 498 in 50 groups, 48 of 10 and 2 of 9. 54 requests |
 
 A Pod is about 8.3 KiB of JSON, shaped like a real one. A list is 100 pages of 100,
@@ -109,6 +111,22 @@ and without a sort by age, idle and during the 100 changes a second.
   sample.
 - Percentiles are of the painted keys of all samples together, 300 in a batch.
 
+### Refresh
+
+After the load `r` is pressed 25 times, 2 s apart, each time once the answer to the one
+before was painted.
+
+- `refresh_01_ms` to `refresh_20_ms`: from just before the key until the first row of the
+  new list is painted. The rows of before, which stay on screen, do not count.
+- `rss_refresh_01_kib` to `rss_refresh_20_kib`: resident memory 2 s after each of those.
+- Five more refreshes are not timed, as looking disturbs them: the memory is read before
+  each and then every 20 ms until it is done. `rss_refresh_before_kib`, `_peak_kib` and
+  `_rise_kib` are of the one with the median rise. A look can miss a short peak, so the
+  rise is a lower bound.
+- A refresh that does not show the new status, or is not every page once and one watch,
+  voids the sample. So does any other request between the first refresh and the end of
+  the rest after the last.
+
 Compare a series only with itself. `backend/all` has no window, so it says nothing about
 the app, and proves nothing about one watch per namespace.
 
@@ -139,9 +157,9 @@ room for the variation seen between runs, and not what to aim for. CI checks non
   after 50.4 ms.
 - **Memory over time:** the median of cycles 8 to 10 at most 1 MiB over that of 2 to 4.
   A client above it asks for a longer run; it proves no leak.
-- **Refresh:** no target yet. The slice that adds it measures the time from the key to
-  the fresh rows, the peak of memory while old and new rows are both held, and memory
-  after many of them.
+- **Refresh:** no target yet; it awaits two measured batches. The one for memory will be
+  on `rss_refresh_20_kib`. `rss_refresh_rise_kib` will have none: what the first
+  refreshes took is kept, so it was 16 and 0 KiB in two preliminary runs.
 
 b018965 is within all of them, so nothing has to be made faster for M6.3 as it stands.
 

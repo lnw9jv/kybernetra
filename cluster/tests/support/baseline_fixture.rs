@@ -29,7 +29,7 @@ use tokio::task::JoinSet;
 
 use data::{
     BaselineCase, CHURNED, FINAL_STATUS, GROUPS, KINDS, PODS, created_minute, pod_identity,
-    waits_for,
+    refreshed_status, waits_for,
 };
 
 pub const PAGE: usize = 100;
@@ -195,6 +195,19 @@ impl BaselineFixture {
 
     pub fn churn(&self) -> Churn {
         self.shared.state().churn.clone()
+    }
+
+    /// Gives the first Pod the status of the `round`th refresh and tells no watch,
+    /// so that only a new list shows it. Fails as [`refreshed_status`] does.
+    pub fn renew(&self, round: usize) -> Result<(), String> {
+        let case = self.shared.case;
+        let status = refreshed_status(case, round)?;
+        let mut state = self.shared.state();
+        state.version += 1;
+        let first = pod(case, 0, 0, Some(&status), state.version);
+        let untouched = (1..PAGE).map(|ix| pod(case, ix, 0, None, 1));
+        state.pages[0] = join(std::iter::once(first).chain(untouched));
+        Ok(())
     }
 
     /// Changes one of the first rows [`EVENTS_PER_SECOND`] times a second. Fails
@@ -578,7 +591,10 @@ async fn answer(
     };
     // Each case is listed in one way, so that no client measures another by mistake.
     let resource = match (shared.case, path.as_str()) {
-        (BaselineCase::One | BaselineCase::OneVaried, "/api/v1/namespaces/ns-000/pods")
+        (
+            BaselineCase::One | BaselineCase::OneVaried | BaselineCase::Refresh,
+            "/api/v1/namespaces/ns-000/pods",
+        )
         | (BaselineCase::All | BaselineCase::AllVaried, "/api/v1/pods") => PODS_RESOURCE,
         (_, "/apis/apps/v1/namespaces/ns-000/deployments" | "/apis/apps/v1/deployments") => {
             DEPLOYMENTS

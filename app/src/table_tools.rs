@@ -457,6 +457,22 @@ impl Shell {
         cx.notify();
     }
 
+    /// Once a frame: closes the menu of what to copy once its row left the table,
+    /// so that it names nothing that may no longer be read.
+    pub(crate) fn sync_copy_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entry = self
+            .tools
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.entries.first());
+        let Some(Choice::Copy(_, key)) = entry.map(|entry| &entry.choice) else {
+            return;
+        };
+        if self.highlighted_row().is_none_or(|row| *row.key() != **key) {
+            self.close_tool(window, cx);
+        }
+    }
+
     pub(crate) fn close_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.tools.menu.take() else {
             return;
@@ -585,6 +601,20 @@ impl Shell {
                 })))
         });
         let buttons: Vec<_> = buttons.collect();
+        let refresh = self.navigation().map(|_| {
+            icon_button(
+                "table-refresh",
+                IconName::RefreshCw,
+                "Refresh",
+                Some("r"),
+                cx,
+            )
+            .on_click(cx.listener(once(|this, _, cx| {
+                if !this.swallowed_click() {
+                    this.refresh_table(cx);
+                }
+            })))
+        });
         h_flex()
             .debug_selector(|| "table-tools".into())
             .flex_none()
@@ -601,7 +631,8 @@ impl Shell {
                     .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         this.table_focus().clone().focus(window, cx);
                     }))
-                    .children(buttons),
+                    .children(buttons)
+                    .children(refresh),
             )
     }
 

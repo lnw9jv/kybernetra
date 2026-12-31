@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use baseline_data::{KINDS, validate_kinds};
 use gpui_kit::{Entity, Focusable as _, Keystroke, TestAppContext, VisualTestContext};
 use kybernetra::catalog::Resource;
+use kybernetra::health::{Health, Level};
 use kybernetra::session::{CatalogState, Failure, Row, Skipped};
 use kybernetra_app::shell::Shell;
 use kybernetra_cluster::kube::baseline::{Point::*, RECORDER};
@@ -134,6 +135,43 @@ async fn baseline_visible_row(cx: &mut TestAppContext) {
     select(&shell, cx, kind("", "Pod")); // without a run, as in the switch cycles
     cx.run_until_parked();
     assert_eq!(frames(&shell, cx), left);
+}
+
+/// While a list is read again, the rows of before are still painted.
+#[gpui_kit::test]
+#[allow(clippy::await_holding_lock)]
+async fn baseline_refresh_is_not_painted_by_old_rows(cx: &mut TestAppContext) {
+    let _alone = alone();
+    let cluster = cluster(2);
+    let (shell, mut cx) = open(cx, &cluster).await;
+    let cx = &mut cx;
+    choose(&shell, cx);
+    cx.run_until_parked();
+    select(&shell, cx, kind("", "Pod"));
+    cx.run_until_parked();
+
+    let run = RECORDER.begin();
+    cluster.silence_next_watch("", "pods");
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(!RECORDER.has(run, FirstRender));
+    let renewed = Row {
+        health: Some(Health {
+            ready: 1,
+            desired: 1,
+            status: "RefreshedA".into(),
+            level: Level::Neutral,
+        }),
+        ..rows(&["a"]).remove(0)
+    };
+    cluster.set_rows("", "pods", vec![renewed]);
+    cx.run_until_parked();
+    assert!(RECORDER.has(run, FirstRender));
+    let status = shell.read_with(cx, |shell, _| shell.baseline().painted_status());
+    assert_eq!(status.as_deref(), Some("RefreshedA"));
+    RECORDER.finish(run, &[FirstRender]).unwrap();
 }
 
 /// A key counts once the table was painted with what it asked for, also when that is

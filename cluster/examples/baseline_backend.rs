@@ -47,7 +47,9 @@ async fn measure() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let path = args.next().ok_or("which kubeconfig?")?;
     let case = args.next().and_then(|name| BaselineCase::parse(&name));
-    let case = case.filter(|case| *case != BaselineCase::Discovery);
+    // A refresh is a key pressed in the app.
+    let skip = [BaselineCase::Discovery, BaselineCase::Refresh];
+    let case = case.filter(|case| !skip.contains(case));
     let case = case.ok_or("the case is one or all")?;
 
     let io = Io::new().map_err(|error| error.to_string())?;
