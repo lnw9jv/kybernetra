@@ -23,8 +23,8 @@ use kybernetra::logs::clean;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
-    ContainerKind, Facts, Input, IssueKind, Kind, Mount, ObjectRef, Owner, PodFacts, Relation,
-    Snapshot, TopologyError,
+    ContainerKind, Endpoint, EndpointTarget, Facts, Input, IssueKind, Kind, Mount, ObjectRef,
+    Owner, PodFacts, Relation, Snapshot, TopologyError,
 };
 
 use super::discovery::retried;
@@ -165,6 +165,7 @@ fn facts(resource: &Resource, namespace: &str, meta: &ObjectMeta) -> Facts {
             .collect(),
         pod: None,
         service_selector: None,
+        endpoint: None,
     }
 }
 
@@ -530,6 +531,124 @@ async fn selected_by(
     Ok(input(Relation::SelectedBy, candidates, issues))
 }
 
+/// EndpointSlices labelled for one Service, projected to endpoints.
+async fn endpoints(
+    deadline: Instant,
+    client: &Client,
+    catalog: &[Resource],
+    ns: &str,
+    service: &str,
+) -> Result<Input, Failure> {
+    let Some(resource) = crate::endpoint_slice_resource(catalog) else {
+        return Ok(input(
+            Relation::Endpoints,
+            vec![],
+            vec![issue(None, IssueKind::UnavailableKind)],
+        ));
+    };
+    let api = api(client, resource, ns);
+    let action = format!("list {} in {ns}", resource.plural);
+    let selector = format!("kubernetes.io/service-name={service}");
+    let (found, failed) = pages(
+        deadline,
+        &action,
+        |lp| {
+            let api = &api;
+            let selector = selector.clone();
+            async move { api.list(&lp.labels(&selector)).await }
+        },
+        |slice| {
+            let slice_ns = slice.metadata.namespace.as_deref().unwrap_or(ns);
+            endpoints_of(&slice.data, slice_ns)
+        },
+    )
+    .await;
+    let mut endpoints = Vec::new();
+    let mut malformed = false;
+    for page in found {
+        match page {
+            Ok(page) => endpoints.extend(page),
+            Err(()) => malformed = true,
+        }
+    }
+    let mut branch = crate::endpoints(ns, catalog, endpoints);
+    let failed = failed.map(|failed| failed.issue()).transpose()?;
+    if malformed {
+        branch.issues.push(issue(None, IssueKind::Transient));
+    }
+    if let Some(kind) = failed
+        && !(malformed && kind == IssueKind::Transient)
+    {
+        branch.issues.push(issue(None, kind));
+    }
+    Ok(branch)
+}
+
+/// A raw target field: absent is empty, a non-string is marked malformed.
+fn raw_string(target: &Value, field: &str) -> (String, bool) {
+    match target.get(field) {
+        None => (String::new(), false),
+        Some(Value::String(value)) => (value.clone(), false),
+        Some(_) => (String::new(), true),
+    }
+}
+
+/// Raw endpoint values. Identity is validated before any `clean`, in
+/// `crate::endpoints`; an absent `apiVersion` stays empty, as the controller
+/// writes it. `Err(())` means `endpoints` was present with a non-list value.
+fn endpoints_of(data: &Value, slice_namespace: &str) -> Result<Vec<Endpoint>, ()> {
+    let items = match data.get("endpoints") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(()),
+    };
+    Ok(items
+        .iter()
+        .map(|endpoint| {
+            let addresses = endpoint["addresses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let ready = endpoint
+                .pointer("/conditions/ready")
+                .and_then(Value::as_bool);
+            let target = endpoint
+                .get("targetRef")
+                .filter(|target| target.is_object())
+                .map(|target| {
+                    let (api_version, bad_api) = raw_string(target, "apiVersion");
+                    let (kind, bad_kind) = raw_string(target, "kind");
+                    let (name, bad_name) = raw_string(target, "name");
+                    let (uid, bad_uid) = raw_string(target, "uid");
+                    let (namespace, bad_namespace) = match target.get("namespace") {
+                        None => (slice_namespace.to_owned(), false),
+                        Some(Value::String(value)) if value.is_empty() => {
+                            (slice_namespace.to_owned(), false)
+                        }
+                        Some(Value::String(value)) => (value.clone(), false),
+                        Some(_) => (String::new(), true),
+                    };
+                    EndpointTarget {
+                        api_version,
+                        kind,
+                        namespace,
+                        name,
+                        uid,
+                        malformed: bad_api || bad_kind || bad_name || bad_uid || bad_namespace,
+                    }
+                });
+            Endpoint {
+                addresses,
+                ready,
+                target,
+            }
+        })
+        .collect())
+}
+
 /// Of a message, in characters.
 const LONGEST_MESSAGE: usize = 1024;
 const LONGEST_REASON: usize = 128;
@@ -738,6 +857,9 @@ pub async fn read_within(
                     mounts(deadline, client, catalog, ns, pod).await?,
                     selected_by(deadline, client, catalog, ns).await?,
                 ]
+            }
+            Some(Kind::Service) => {
+                vec![endpoints(deadline, client, catalog, ns, &source.name).await?]
             }
             _ => vec![],
         };

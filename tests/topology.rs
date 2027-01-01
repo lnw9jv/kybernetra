@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use kybernetra::catalog::Resource;
 use kybernetra::topology::{
-    Branch, ContainerKind, Evidence, Facts, Input, Issue, IssueKind, Mount, ObjectRef, Owner,
-    PodFacts, Relation, Snapshot, mounted_config_maps, resolve,
+    Branch, ContainerKind, EndpointLink, Evidence, Facts, Input, Issue, IssueKind, Mount,
+    ObjectRef, Owner, PodFacts, Relation, Snapshot, mounted_config_maps, resolve,
 };
 
 fn kind(group: &str, kind: &str, plural: &str) -> Resource {
@@ -48,6 +48,7 @@ fn facts(object: ObjectRef) -> Facts {
         owners: vec![],
         pod: None,
         service_selector: None,
+        endpoint: None,
     }
 }
 fn owner(name: &str, uid: &str, group: &str, kind: &str) -> Owner {
@@ -539,5 +540,71 @@ fn a_source_that_owns_nothing_links_no_unknown_kinds() {
         "Service",
     );
     let branches = owns(service, vec![unknown]);
+    assert!(branches[0].links.is_empty());
+}
+
+#[test]
+fn an_endpoint_links_its_pod_and_carries_its_readiness() {
+    let service = facts(obj(services(), "payments", "checkout", "s1"));
+    let link = EndpointLink {
+        addresses: vec!["10.1.2.11".into()],
+        ready: Some(true),
+    };
+    let pod = Facts {
+        endpoint: Some(link.clone()),
+        ..facts(obj(pods(), "payments", "checkout-7d9f-abcde", "p1"))
+    };
+    let branches = resolve(&Snapshot {
+        source: service,
+        inputs: vec![input(Relation::Endpoints, vec![pod])],
+        events: Default::default(),
+    });
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(names(&branches[0]), vec![("checkout-7d9f-abcde", "p1")]);
+    assert_eq!(branches[0].links[0].evidence, Evidence::Endpoint(link));
+}
+
+#[test]
+fn endpoint_evidence_says_ready_not_ready_or_unknown() {
+    let link = |addresses: &[&str], ready| EndpointLink {
+        addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        ready,
+    };
+    assert_eq!(link(&["10.1.2.11"], Some(true)).text(), "10.1.2.11, ready");
+    assert_eq!(
+        link(&["10.1.2.11"], Some(false)).text(),
+        "10.1.2.11, not ready"
+    );
+    assert_eq!(
+        link(&["10.1.2.11"], None).text(),
+        "10.1.2.11, readiness unknown"
+    );
+    assert_eq!(link(&[], Some(true)).text(), "no address, ready");
+    assert_eq!(
+        link(&["10.1.2.11", "fd00::11"], Some(true)).text(),
+        "10.1.2.11, fd00::11, ready"
+    );
+}
+
+#[test]
+fn an_endpoint_branch_links_only_pods() {
+    let service = facts(obj(services(), "payments", "checkout", "s1"));
+    let link = EndpointLink {
+        addresses: vec!["10.1.2.11".into()],
+        ready: Some(true),
+    };
+    let config_map = Facts {
+        endpoint: Some(link),
+        ..facts(obj(configmaps(), "payments", "checkout-config", "c1"))
+    };
+    let pod_without_endpoint = facts(obj(pods(), "payments", "checkout-7d9f-abcde", "p1"));
+    let branches = resolve(&Snapshot {
+        source: service,
+        inputs: vec![input(
+            Relation::Endpoints,
+            vec![config_map, pod_without_endpoint],
+        )],
+        events: Default::default(),
+    });
     assert!(branches[0].links.is_empty());
 }

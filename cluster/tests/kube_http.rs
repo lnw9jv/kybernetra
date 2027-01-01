@@ -627,6 +627,7 @@ const REPLICASETS: &str = "/apis/apps/v1/namespaces/payments/replicasets";
 const PODS: &str = "/api/v1/namespaces/payments/pods";
 const CONFIGMAPS: &str = "/api/v1/namespaces/payments/configmaps";
 const SERVICES: &str = "/api/v1/namespaces/payments/services";
+const ENDPOINTSLICES: &str = "/apis/discovery.k8s.io/v1/namespaces/payments/endpointslices";
 const EVENTS: &str = "/api/v1/namespaces/payments/events";
 const POD_UID: &str = "uid-t-pod-abcde";
 
@@ -736,7 +737,11 @@ fn checkout_topology_is_read_only() {
             let branches = read(&topo, config_map).await.expect("configmap");
             assert!(branches.is_empty(), "a ConfigMap links to nothing yet");
             let branches = read(&topo, service).await.expect("service");
-            assert!(branches.is_empty(), "a Service links to nothing yet");
+            let endpoint = first_link(&branches, Relation::Endpoints);
+            assert_eq!(
+                (&*endpoint.name, &*endpoint.uid),
+                ("checkout-7d9f-abcde", POD_UID)
+            );
 
             let trace = since(&fixture, mark);
             let expected = [
@@ -749,6 +754,7 @@ fn checkout_topology_is_read_only() {
                 format!("LIST {SERVICES}"), // selectors need the spec
                 format!("GET {CONFIGMAPS}/checkout-config [metadata]"),
                 format!("GET {SERVICES}/checkout [metadata]"),
+                format!("LIST {ENDPOINTSLICES}"),
             ];
             // Events are read at the same time, so where they come among the
             // others is left open.

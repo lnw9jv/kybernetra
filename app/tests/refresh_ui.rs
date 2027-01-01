@@ -738,6 +738,7 @@ async fn a_pod_of_a_namespace_in_trouble_has_its_place_from_the_snapshot(cx: &mu
                 ..Default::default()
             }),
             service_selector: None,
+            endpoint: None,
         });
         facts.collect()
     });

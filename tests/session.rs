@@ -591,6 +591,7 @@ mod detail {
             owners: vec![],
             pod: None,
             service_selector: None,
+            endpoint: None,
         }
     }
     /// `snapshot` with one Event of that reason.

@@ -12,8 +12,8 @@ use kybernetra::health::Level;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
 use kybernetra::topology::{
-    ContainerKind, Facts, IssueKind, Kind, ObjectRef, Owner, PodFacts, Snapshot, TopologyError,
-    resolve,
+    ContainerKind, Endpoint, EndpointTarget, Evidence, Facts, IssueKind, Kind, ObjectRef, Owner,
+    PodFacts, Relation, Snapshot, TopologyError, resolve,
 };
 use kybernetra_app::shell::Shell;
 use kybernetra_app::topology::{
@@ -651,6 +651,65 @@ fn open_pod(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn open_service(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+    shell.update(cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let services = items
+            .iter()
+            .find(|r| r.plural == "services")
+            .expect("services kind")
+            .clone();
+        shell.select(services, cx);
+    });
+    cx.run_until_parked();
+    let source: ObjectRef = shell.read_with(cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no rows")
+        };
+        let row = rows
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap_or_else(|| panic!("service {name}"));
+        s.session().object_ref(row).expect("service ref")
+    });
+    shell.update(cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.open_object(origin, source, cx);
+    });
+    cx.run_until_parked();
+    focus(shell, cx, |s| s.details_focus());
+}
+
+fn endpoint_target(
+    api_version: &str,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+    uid: &str,
+) -> EndpointTarget {
+    EndpointTarget {
+        api_version: api_version.into(),
+        kind: kind.into(),
+        namespace: namespace.into(),
+        name: name.into(),
+        uid: uid.into(),
+        malformed: false,
+    }
+}
+
+fn endpoint(addresses: &[&str], ready: Option<bool>, target: Option<EndpointTarget>) -> Endpoint {
+    Endpoint {
+        addresses: addresses
+            .iter()
+            .map(|address| address.to_string())
+            .collect(),
+        ready,
+        target,
+    }
+}
+
 #[gpui_kit::test]
 async fn a_forbidden_branch_says_so_and_keeps_the_other_links(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster) = common::open_staging(cx).await;
@@ -752,8 +811,8 @@ async fn configmaps_and_services_get_an_overview_with_back(cx: &mut TestAppConte
     cx.run_until_parked();
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
-    let name = detail_name(&shell, &cx).expect("a ConfigMap or Service");
-    assert!(name == "checkout-config" || name == "checkout", "{name}");
+    let name = detail_name(&shell, &cx).expect("a ConfigMap");
+    assert_eq!(name, "checkout-config");
     assert_eq!(history(&shell, &cx).len(), 3);
 
     let panel = shell.read_with(&cx, |s, _| panel(s.session()).expect("panel"));
@@ -781,6 +840,327 @@ async fn configmaps_and_services_get_an_overview_with_back(cx: &mut TestAppConte
         detail_name(&shell, &cx).as_deref(),
         Some("checkout-7d9f-abcde")
     );
+}
+
+#[gpui_kit::test]
+async fn service_endpoints_show_which_is_ready_and_which_is_not(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    open_service(&shell, &mut cx, "refunds");
+    let links: Vec<(String, String)> = shell.read_with(&cx, |s, _| {
+        panel(s.session())
+            .expect("panel")
+            .body
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Link {
+                    label, evidence, ..
+                } => Some((label, evidence)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(
+        links,
+        [
+            (
+                "Pod refunds-9c6f-h2kqp".to_string(),
+                "10.1.2.14, ready".to_string()
+            ),
+            (
+                "Pod refunds-9c6f-x8vzt".to_string(),
+                "10.1.2.15, not ready".to_string()
+            ),
+        ]
+    );
+
+    cx.simulate_keystrokes("down down");
+    cx.run_until_parked();
+    assert_eq!(
+        link_highlight(&shell, &cx).as_deref(),
+        Some("refunds-9c6f-x8vzt")
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("refunds-9c6f-x8vzt")
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("refunds"));
+}
+
+#[gpui_kit::test]
+async fn a_service_that_selects_no_pod_says_no_endpoints(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    open_service(&shell, &mut cx, "reconciler");
+    let body = texts(&shell, &cx);
+    let first: Vec<&str> = body.iter().take(3).map(String::as_str).collect();
+    assert_eq!(first, ["Endpoints", "No endpoints", "Events"]);
+    assert!(!body.contains(&"No matches".to_string()), "{body:?}");
+    assert!(
+        !body.contains(&"Relationships from this kind are not read yet".to_string()),
+        "{body:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn endpoints_that_cannot_be_read_are_not_no_endpoints(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.forbid("discovery.k8s.io", "endpointslices");
+    open_service(&shell, &mut cx, "checkout");
+    let body = texts(&shell, &cx);
+    assert_eq!(body.first().map(String::as_str), Some("Endpoints"));
+    assert!(
+        body.iter().any(|text| text.starts_with("Access denied")),
+        "{body:?}"
+    );
+    assert!(!body.contains(&"No endpoints".to_string()), "{body:?}");
+    assert!(body.contains(&"Events".to_string()), "{body:?}");
+}
+
+#[gpui_kit::test]
+async fn a_non_pod_endpoint_is_a_neutral_note(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_endpoints(
+        "payments",
+        "checkout",
+        vec![
+            endpoint(&["10.1.2.99"], Some(true), None),
+            endpoint(
+                &["10.0.0.4"],
+                None,
+                Some(endpoint_target("", "Node", "", "node-a", "n1")),
+            ),
+        ],
+    );
+    open_service(&shell, &mut cx, "checkout");
+    let notes: Vec<(Level, String)> = shell.read_with(&cx, |s, _| {
+        panel(s.session())
+            .expect("panel")
+            .body
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Note(level, text) => Some((level, text)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(notes.contains(&(Level::Neutral, "10.1.2.99, ready".into())));
+    assert!(notes.contains(&(
+        Level::Neutral,
+        "Node node-a: 10.0.0.4, readiness unknown".into()
+    )));
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(link_highlight(&shell, &cx), None);
+}
+
+#[gpui_kit::test]
+async fn an_endpoint_without_identity_keeps_its_address(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_endpoints(
+        "payments",
+        "checkout",
+        vec![
+            endpoint(
+                &["10.1.2.11"],
+                Some(true),
+                Some(endpoint_target(
+                    "",
+                    "Pod",
+                    "payments",
+                    "checkout-7d9f-abcde",
+                    "",
+                )),
+            ),
+            endpoint(
+                &["10.1.2.12"],
+                Some(false),
+                Some(endpoint_target("", "Pod", "payments", "", "p10")),
+            ),
+        ],
+    );
+    open_service(&shell, &mut cx, "checkout");
+    let notes: Vec<(Level, String)> = shell.read_with(&cx, |s, _| {
+        panel(s.session())
+            .expect("panel")
+            .body
+            .into_iter()
+            .filter_map(|item| match item {
+                Item::Note(level, text) => Some((level, text)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert!(notes.contains(&(
+        Level::Neutral,
+        "Pod checkout-7d9f-abcde: 10.1.2.11, ready".into()
+    )));
+    assert!(notes.contains(&(Level::Neutral, "Pod: 10.1.2.12, not ready".into())));
+    assert!(notes.contains(&(
+        Level::Warning,
+        "Incomplete: missing UID for checkout-7d9f-abcde".into()
+    )));
+    assert!(notes.contains(&(Level::Warning, "Incomplete: missing object name".into())));
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(link_highlight(&shell, &cx), None);
+}
+
+#[gpui_kit::test]
+async fn a_forbidden_endpoint_branch_keeps_owner_and_events(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let deployment_uid = shell.read_with(&cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no deployment rows")
+        };
+        rows.iter()
+            .find(|row| row.name == "checkout" && row.namespace.as_deref() == Some("payments"))
+            .expect("deployment checkout")
+            .uid
+            .clone()
+    });
+    let service = shell.read_with(&cx, |s, _| {
+        let CatalogState::Ready(items) = s.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        items
+            .iter()
+            .find(|resource| resource.plural == "services")
+            .expect("services kind")
+            .clone()
+    });
+    shell.update(&mut cx, |shell, cx| shell.select(service.clone(), cx));
+    cx.run_until_parked();
+    let service_uid = shell.read_with(&cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no service rows")
+        };
+        rows.iter()
+            .find(|row| row.name == "checkout" && row.namespace.as_deref() == Some("payments"))
+            .expect("service checkout")
+            .uid
+            .clone()
+    });
+    cluster.set_facts(
+        Kind::Service,
+        vec![Facts {
+            object: ObjectRef {
+                resource: service,
+                namespace: "payments".into(),
+                name: "checkout".into(),
+                uid: service_uid.clone(),
+            },
+            labels: Default::default(),
+            owners: vec![Owner {
+                uid: deployment_uid,
+                group: "apps".into(),
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            }],
+            pod: None,
+            service_selector: Some(BTreeMap::from([("app".into(), "checkout".into())])),
+            endpoint: None,
+        }],
+    );
+    cluster.set_events(&service_uid, vec![event("e", "BackOff")]);
+    cluster.forbid("discovery.k8s.io", "endpointslices");
+
+    open_service(&shell, &mut cx, "checkout");
+    let body = texts(&shell, &cx);
+    assert!(body.contains(&"Endpoints".to_string()), "{body:?}");
+    assert!(
+        body.iter().any(|text| text.starts_with("Access denied")),
+        "{body:?}"
+    );
+    assert!(body.contains(&"Owned by".to_string()), "{body:?}");
+    assert!(
+        body.contains(&"link Deployment checkout".to_string()),
+        "{body:?}"
+    );
+    assert!(body.contains(&"Events".to_string()), "{body:?}");
+    assert!(body.contains(&"Warning: BackOff".to_string()), "{body:?}");
+    assert!(!body.contains(&"No endpoints".to_string()), "{body:?}");
+}
+
+#[gpui_kit::test]
+async fn refresh_keeps_endpoint_link_highlight(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    open_service(&shell, &mut cx, "refunds");
+    cx.simulate_keystrokes("down down");
+    cx.run_until_parked();
+    assert_eq!(
+        link_highlight(&shell, &cx).as_deref(),
+        Some("refunds-9c6f-x8vzt")
+    );
+
+    let endpoints: Vec<Endpoint> = shell.read_with(&cx, |s, _| {
+        let Some(DetailState::Ready { snapshot, .. }) = s.session().detail() else {
+            panic!("detail not ready")
+        };
+        resolve(snapshot)
+            .into_iter()
+            .filter(|branch| branch.relation == Relation::Endpoints)
+            .flat_map(|branch| branch.links)
+            .map(|link| {
+                let Evidence::Endpoint(evidence) = link.evidence else {
+                    panic!("endpoint evidence")
+                };
+                let ready = if link.target.name == "refunds-9c6f-x8vzt" {
+                    Some(true)
+                } else {
+                    evidence.ready
+                };
+                Endpoint {
+                    addresses: evidence.addresses,
+                    ready,
+                    target: Some(endpoint_target(
+                        "",
+                        "Pod",
+                        &link.target.namespace,
+                        &link.target.name,
+                        &link.target.uid,
+                    )),
+                }
+            })
+            .collect()
+    });
+    cluster.set_endpoints("payments", "refunds", endpoints);
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert_eq!(
+        link_highlight(&shell, &cx).as_deref(),
+        Some("refunds-9c6f-x8vzt")
+    );
+    let evidence = shell.read_with(&cx, |s, _| {
+        panel(s.session())
+            .expect("panel")
+            .body
+            .into_iter()
+            .find_map(|item| match item {
+                Item::Link {
+                    target, evidence, ..
+                } if target.name == "refunds-9c6f-x8vzt" => Some(evidence),
+                _ => None,
+            })
+            .expect("endpoint link")
+    });
+    assert_eq!(evidence, "10.1.2.15, ready");
+}
+
+#[gpui_kit::test]
+async fn a_service_no_longer_says_relationships_are_not_read(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    open_service(&shell, &mut cx, "checkout");
+    let body = texts(&shell, &cx);
+    assert!(
+        !body.contains(&"Relationships from this kind are not read yet".to_string()),
+        "{body:?}"
+    );
+    assert!(!body.contains(&"Owned by".to_string()), "{body:?}");
 }
 
 /// The Pods table, the Pod opened by keys: the details' last link is its owner.
@@ -926,6 +1306,7 @@ async fn an_owner_without_topology_opens(cx: &mut TestAppContext) {
                 ..Default::default()
             }),
             service_selector: None,
+            endpoint: None,
         }],
     );
     cluster.set_others(vec![Facts {
@@ -934,6 +1315,7 @@ async fn an_owner_without_topology_opens(cx: &mut TestAppContext) {
         owners: vec![],
         pod: None,
         service_selector: None,
+        endpoint: None,
     }]);
     let context = ContextEntry {
         name: "owned".into(),
@@ -1157,6 +1539,7 @@ async fn an_owned_config_map_keeps_its_note(cx: &mut TestAppContext) {
             }],
             pod: None,
             service_selector: None,
+            endpoint: None,
         }],
     );
     cx.simulate_keystrokes("down enter");
@@ -1287,6 +1670,7 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
             owners: vec![],
             pod: None,
             service_selector: None,
+            endpoint: None,
         },
         inputs: vec![],
         events: Default::default(),
@@ -1370,6 +1754,7 @@ fn an_owner_that_cannot_be_opened_is_a_neutral_note() {
             owners: vec![],
             pod: None,
             service_selector: None,
+            endpoint: None,
         },
         inputs: vec![],
         events: Default::default(),

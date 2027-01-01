@@ -24,8 +24,8 @@ use std::collections::BTreeMap;
 
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::topology::{
-    ContainerKind, Facts, IssueKind, Kind, Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot,
-    TopologyError,
+    ContainerKind, Endpoint, EndpointTarget, Facts, Input, IssueKind, Kind, Mount, ObjectRef,
+    Owner, PodFacts, Relation, Snapshot, TopologyError,
 };
 
 use crate::manifest::{check, notes, render, whole};
@@ -68,6 +68,10 @@ struct State {
     hold: Option<oneshot::Receiver<()>>,
     topology_hold: Option<oneshot::Receiver<()>>,
     facts: HashMap<Kind, Vec<Facts>>,
+    /// Endpoints by `(namespace, Service name)`, when a test replaces what
+    /// the Pod facts would derive.
+    endpoints: HashMap<(String, String), Vec<Endpoint>>,
+    endpoint_slice_reads: usize,
     /// Objects of kinds outside the five topology kinds, for tests of owners
     /// such as a Job, a StatefulSet or a Secret.
     others: Vec<Facts>,
@@ -337,6 +341,18 @@ impl MockCluster {
     /// Replaces the objects of kinds outside the five topology kinds.
     pub fn set_others(&self, others: Vec<Facts>) {
         self.state().others = others;
+    }
+
+    /// Replaces the EndpointSlices of one Service in one namespace.
+    pub fn set_endpoints(&self, namespace: &str, service: &str, endpoints: Vec<Endpoint>) {
+        self.state()
+            .endpoints
+            .insert((namespace.into(), service.into()), endpoints);
+    }
+
+    /// How many EndpointSlice reads topology has issued.
+    pub fn endpoint_slice_reads(&self) -> usize {
+        self.state().endpoint_slice_reads
     }
 
     /// Replaces the Events about the object with this UID. `forbid("", "events")`
@@ -621,6 +637,101 @@ fn check_pod(state: &State, pod: &ObjectRef) -> Result<(), LogEnd> {
     Ok(())
 }
 
+fn candidate_facts(
+    state: &mut State,
+    catalog: &[Resource],
+    namespace: &str,
+    kind: Kind,
+) -> Result<Vec<Facts>, IssueKind> {
+    let mut found = list(state, catalog, kind)?;
+    found.retain(|candidate| candidate.object.namespace == namespace);
+    Ok(found)
+}
+
+fn derived_endpoints(state: &State, service: &Facts, namespace: &str) -> Vec<Endpoint> {
+    let Some(selector) = service
+        .service_selector
+        .as_ref()
+        .filter(|selector| !selector.is_empty())
+    else {
+        return vec![];
+    };
+    let Some(pods) = state.facts.get(&Kind::Pod) else {
+        return vec![];
+    };
+    pods.iter()
+        .filter(|pod| pod.object.namespace == namespace)
+        .filter(|pod| {
+            selector
+                .iter()
+                .all(|(key, value)| pod.labels.get(key) == Some(value))
+        })
+        .filter_map(|pod| {
+            let pod_facts = pod.pod.as_ref()?;
+            let state = pod_facts.state.as_ref()?;
+            if state.ip.is_empty() {
+                return None;
+            }
+            let ready = state
+                .conditions
+                .iter()
+                .find(|condition| condition.kind == "Ready")
+                .and_then(|condition| match condition.status.as_str() {
+                    "True" => Some(true),
+                    "False" => Some(false),
+                    _ => None,
+                });
+            Some(Endpoint {
+                addresses: vec![state.ip.clone()],
+                ready,
+                target: Some(EndpointTarget {
+                    api_version: String::new(),
+                    kind: "Pod".into(),
+                    namespace: pod.object.namespace.clone(),
+                    name: pod.object.name.clone(),
+                    uid: pod.object.uid.clone(),
+                    malformed: false,
+                }),
+            })
+        })
+        .collect()
+}
+
+fn service_endpoints(
+    state: &mut State,
+    catalog: &[Resource],
+    source: &Facts,
+    namespace: &str,
+    name: &str,
+) -> Input {
+    if crate::endpoint_slice_resource(catalog).is_none() {
+        return crate::input(
+            Relation::Endpoints,
+            vec![],
+            vec![crate::issue(None, IssueKind::UnavailableKind)],
+        );
+    }
+    state.endpoint_slice_reads += 1;
+    if state
+        .forbidden
+        .contains(&key("discovery.k8s.io", "endpointslices"))
+    {
+        return crate::input(
+            Relation::Endpoints,
+            vec![],
+            vec![crate::issue(None, IssueKind::Forbidden)],
+        );
+    }
+    let endpoints = match state
+        .endpoints
+        .get(&(namespace.to_owned(), name.to_owned()))
+    {
+        Some(endpoints) => endpoints.clone(),
+        None => derived_endpoints(state, source, namespace),
+    };
+    crate::endpoints(namespace, catalog, endpoints)
+}
+
 impl MockCluster {
     fn read_topology(
         &self,
@@ -675,11 +786,6 @@ impl MockCluster {
             return Err(TopologyError::Replaced);
         }
 
-        let mut candidates = |kind| {
-            let mut found = list(&mut state, catalog, kind)?;
-            found.retain(|c| c.object.namespace == source.namespace);
-            Ok(found)
-        };
         let input = |relation, found: Result<Vec<Facts>, IssueKind>| match found {
             Ok(found) => crate::input(relation, found, vec![]),
             Err(kind) => crate::input(relation, vec![], vec![crate::issue(None, kind)]),
@@ -687,7 +793,10 @@ impl MockCluster {
         let mut inputs = match kind {
             Some(kind @ (Kind::Deployment | Kind::ReplicaSet)) => {
                 let child = kind.owned_child().expect("owner kinds have a child");
-                vec![input(Relation::Owns, candidates(child))]
+                vec![input(
+                    Relation::Owns,
+                    candidate_facts(&mut state, catalog, &source.namespace, child),
+                )]
             }
             Some(Kind::Pod) => {
                 let (wanted, mut issues) = facts
@@ -697,7 +806,7 @@ impl MockCluster {
                     .unwrap_or_default();
                 let mut found = vec![];
                 if !wanted.is_empty() {
-                    match candidates(Kind::ConfigMap) {
+                    match candidate_facts(&mut state, catalog, &source.namespace, Kind::ConfigMap) {
                         Ok(mut maps) => {
                             maps.retain(|c| wanted.contains(&c.object.name));
                             for name in wanted {
@@ -714,9 +823,19 @@ impl MockCluster {
                 }
                 vec![
                     crate::input(Relation::Mounts, found, issues),
-                    input(Relation::SelectedBy, candidates(Kind::Service)),
+                    input(
+                        Relation::SelectedBy,
+                        candidate_facts(&mut state, catalog, &source.namespace, Kind::Service),
+                    ),
                 ]
             }
+            Some(Kind::Service) => vec![service_endpoints(
+                &mut state,
+                catalog,
+                &facts,
+                &source.namespace,
+                &source.name,
+            )],
             _ => vec![],
         };
         inputs.extend(crate::owned_by(&facts, catalog));
@@ -1274,6 +1393,55 @@ fn kind(group: &str, kind: &str, plural: &str, short: &str, namespaced: bool) ->
     }
 }
 
+/// One table row per workload with Pods, with the addresses of its Pods.
+fn demo_endpoint_slices(cluster: &MockCluster, catalog: &[Resource], workloads: &[Workload]) {
+    let Some(resource) = catalog
+        .iter()
+        .find(|r| r.group == "discovery.k8s.io" && r.plural == "endpointslices")
+    else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut ix = 0;
+    let mut rows = Vec::new();
+    for work in workloads {
+        if work.pods.is_empty() {
+            continue;
+        }
+        let addresses: Vec<String> = work
+            .pods
+            .iter()
+            .map(|_| {
+                let ip = demo_ip(ix);
+                ix += 1;
+                ip
+            })
+            .collect();
+        let name = format!("{}-{}", work.app, work.hash);
+        let endpoints = addresses.join(",");
+        rows.push(Row {
+            name: name.clone(),
+            namespace: Some(work.namespace.into()),
+            uid: uid(resource, work.namespace, &name),
+            created: i64::try_from(now.saturating_sub(work.age).as_secs()).ok(),
+            health: None,
+            extra: extra(&[
+                ("AddressType", "IPv4"),
+                ("Ports", "8080"),
+                ("Endpoints", endpoints.as_str()),
+            ]),
+            labels: Some(Arc::new(BTreeMap::from([(
+                "kubernetes.io/service-name".to_string(),
+                work.app.to_string(),
+            )]))),
+        });
+    }
+    rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+    cluster.set_rows(&resource.group, &resource.plural, rows);
+}
+
 /// The table row's UID. Topology facts reuse it, so a link and a row agree.
 fn uid(resource: &Resource, namespace: &str, name: &str) -> String {
     let group = if resource.group.is_empty() {
@@ -1370,6 +1538,13 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     let staging_catalog = vec![
         kind("", "ConfigMap", "configmaps", "cm", true),
         kind("", "Event", "events", "ev", true),
+        kind(
+            "discovery.k8s.io",
+            "EndpointSlice",
+            "endpointslices",
+            "eps",
+            true,
+        ),
         kind("apps", "Deployment", "deployments", "deploy", true),
         kind("apps", "ReplicaSet", "replicasets", "rs", true),
         kind("", "Pod", "pods", "po", true),
@@ -1468,6 +1643,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     demo_nodes(&staging, &staging_catalog);
     let workloads = STAGING;
     seed(&staging, &staging_catalog, &workloads);
+    demo_endpoint_slices(&staging, &staging_catalog, &workloads);
     demo_logs(&staging, &workloads);
     demo_events(&staging, &staging_catalog, &workloads);
     // What the log of checkout's previous run complains about.
@@ -1490,6 +1666,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     // ReplicaSet, Pod, ConfigMap and Service.
     let workloads = [SLOW];
     seed(&slow, &slow_catalog, &workloads);
+    demo_endpoint_slices(&slow, &slow_catalog, &workloads);
     demo_logs(&slow, &workloads);
     demo_events(&slow, &slow_catalog, &workloads);
     fill(
@@ -1619,6 +1796,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
         owners: vec![],
         pod: None,
         service_selector: None,
+        endpoint: None,
     };
     let owned = |ns: &str, kind: Kind, name: &str, app: &str, owner: (Kind, &str)| {
         let o = object(ns, owner.0, owner.1);

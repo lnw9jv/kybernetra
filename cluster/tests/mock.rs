@@ -330,6 +330,54 @@ fn demo_widget_groups_have_distinct_rows() {
 }
 
 #[test]
+fn demo_endpoint_slices_are_listed_for_workloads_with_pods() {
+    let (_, backend) = demo_backend(0);
+    let catalog = block_on(backend.discover()).unwrap().resources;
+    let slices = catalog
+        .iter()
+        .find(|r| r.group == "discovery.k8s.io" && r.plural == "endpointslices")
+        .expect("endpoint slices");
+    let Some(WatchUpdate::Snapshot(rows)) =
+        block_on(backend.watch(slices, Some("payments")).next())
+    else {
+        panic!("expected a snapshot");
+    };
+    let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "checkout-7d9f",
+            "ledger-5c4b",
+            "notifier-58cc",
+            "refunds-9c6f"
+        ]
+    );
+    assert!(!names.contains(&"reconciler-7b5d"));
+    let titles: Vec<_> = rows[0]
+        .extra
+        .columns
+        .iter()
+        .map(|column| column.title.as_str())
+        .collect();
+    assert_eq!(titles, ["AddressType", "Ports", "Endpoints"]);
+    let refunds = rows
+        .iter()
+        .find(|row| row.name == "refunds-9c6f")
+        .expect("refunds slice");
+    assert_eq!(refunds.extra.cells[0], "IPv4");
+    assert_eq!(refunds.extra.cells[1], "8080");
+    assert_eq!(refunds.extra.cells[2], "10.1.2.14,10.1.2.15");
+    assert_eq!(
+        refunds
+            .labels
+            .as_deref()
+            .and_then(|labels| labels.get("kubernetes.io/service-name"))
+            .map(String::as_str),
+        Some("refunds")
+    );
+}
+
+#[test]
 fn demo_staging_deployments_match_the_m1_rows() {
     let (_, backend) = demo_backend(0);
     let deployments = block_on(backend.discover())

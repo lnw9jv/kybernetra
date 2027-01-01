@@ -16,8 +16,8 @@ use kybernetra::events::ObjectEvent;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
-    Branch, ContainerKind, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot, TopologyError,
-    resolve,
+    Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot,
+    TopologyError, resolve,
 };
 use kybernetra_cluster::Backend;
 use kybernetra_cluster::kube::KubeBackend;
@@ -162,6 +162,7 @@ fn catalog() -> Vec<Resource> {
         res("", "Pod", "pods"),
         res("", "Service", "services"),
         res("", "ConfigMap", "configmaps"),
+        res("discovery.k8s.io", "EndpointSlice", "endpointslices"),
     ]
 }
 
@@ -248,7 +249,9 @@ fn meta_list(items: Vec<Value>, next: Option<&str>) -> Value {
 const DEPLOY: &str = "/apis/apps/v1/namespaces/payments/deployments/checkout";
 const RS_LIST: &str = "/apis/apps/v1/namespaces/payments/replicasets";
 const POD: &str = "/api/v1/namespaces/payments/pods/checkout-7d9f-abcde";
+const SVC: &str = "/api/v1/namespaces/payments/services/checkout";
 const SVC_LIST: &str = "/api/v1/namespaces/payments/services";
+const EPS_LIST: &str = "/apis/discovery.k8s.io/v1/namespaces/payments/endpointslices";
 const EVENTS: &str = "/api/v1/namespaces/payments/events";
 const CM: &str = "/api/v1/namespaces/payments/configmaps/checkout-config";
 
@@ -295,6 +298,63 @@ fn services_reply() -> Reply {
             {"metadata": meta("ledger", "s2", None), "spec": {"selector": {"app": "ledger"}}},
         ]}),
     )
+}
+
+fn service_reply() -> Reply {
+    ok(meta_one(meta("checkout", "s1", None)))
+}
+
+fn empty_events() -> Reply {
+    ok(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": []}))
+}
+
+fn target(
+    api_version: Option<&str>,
+    kind: &str,
+    namespace: Option<&str>,
+    name: &str,
+    uid: &str,
+) -> Value {
+    let mut target = json!({"kind": kind, "name": name, "uid": uid});
+    if let Some(api_version) = api_version {
+        target["apiVersion"] = json!(api_version);
+    }
+    if let Some(namespace) = namespace {
+        target["namespace"] = json!(namespace);
+    }
+    target
+}
+
+fn endpoint(addresses: &[&str], ready: Option<bool>, target: Option<Value>) -> Value {
+    let mut endpoint = json!({"addresses": addresses});
+    if let Some(ready) = ready {
+        endpoint["conditions"] = json!({"ready": ready});
+    }
+    if let Some(target) = target {
+        endpoint["targetRef"] = target;
+    }
+    endpoint
+}
+
+fn slice(name: &str, endpoints: Vec<Value>) -> Value {
+    let mut metadata = meta(name, &format!("{name}-uid"), None);
+    metadata["labels"] = json!({"kubernetes.io/service-name": "checkout"});
+    json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": metadata,
+        "addressType": "IPv4",
+        "endpoints": endpoints,
+    })
+}
+
+fn slices(items: Vec<Value>, next: Option<&str>) -> Reply {
+    ok(json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSliceList",
+        "metadata": next.map_or(json!({}), |token| json!({"continue": token})),
+        "items": items,
+    }))
 }
 
 fn backend(client: Client) -> KubeBackend {
@@ -1374,6 +1434,713 @@ async fn service_page_failure_retains_earlier_pages() {
     let branches = resolve(&snapshot);
     assert_eq!(names(&branches[1]), ["checkout"]);
     assert_eq!(branches[1].issues, [issue(None, IssueKind::Transient)]);
+}
+
+#[tokio::test]
+async fn a_service_reads_its_endpoint_slices() {
+    let (client, trace) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(
+            vec![slice(
+                "checkout-7d9f",
+                vec![
+                    endpoint(
+                        &["10.1.2.11"],
+                        Some(true),
+                        Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                    ),
+                    endpoint(
+                        &["10.1.2.12"],
+                        Some(false),
+                        Some(target(
+                            Some("v1"),
+                            "Pod",
+                            Some(NS),
+                            "checkout-7d9f-abcdf",
+                            "p2",
+                        )),
+                    ),
+                ],
+            )],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(
+        names(&branches[0]),
+        ["checkout-7d9f-abcde", "checkout-7d9f-abcdf"]
+    );
+    assert_eq!(branches[0].links[0].target.uid, "p1");
+    assert_eq!(branches[0].links[1].target.uid, "p2");
+    assert!(matches!(
+        &branches[0].links[0].evidence,
+        Evidence::Endpoint(link)
+            if link.addresses == vec!["10.1.2.11".to_string()] && link.ready == Some(true)
+    ));
+    assert!(matches!(
+        &branches[0].links[1].evidence,
+        Evidence::Endpoint(link)
+            if link.addresses == vec!["10.1.2.12".to_string()] && link.ready == Some(false)
+    ));
+    assert!(branches[0].issues.is_empty());
+
+    let seen = lines(&trace);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], format!("GET {SVC}"));
+    assert!(
+        seen[1].starts_with(&format!("GET {EPS_LIST}?")),
+        "{}",
+        seen[1]
+    );
+    assert!(
+        seen[1].contains("labelSelector=kubernetes.io%2Fservice-name%3Dcheckout"),
+        "{}",
+        seen[1]
+    );
+    let eps = relation_requests(&trace)
+        .into_iter()
+        .find(|request| request.path == EPS_LIST)
+        .expect("EndpointSlice list");
+    assert!(!eps.metadata_only);
+    assert_eq!(event_lines(&trace).len(), 1);
+}
+
+#[tokio::test]
+async fn a_controller_target_ref_without_api_version_links_its_pod() {
+    let (client, trace) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(
+            vec![slice(
+                "checkout-7d9f",
+                vec![
+                    endpoint(
+                        &["10.1.2.11"],
+                        Some(true),
+                        Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                    ),
+                    endpoint(
+                        &["10.1.2.12"],
+                        Some(true),
+                        Some(target(
+                            Some("v1"),
+                            "Pod",
+                            Some(NS),
+                            "checkout-7d9f-abcdf",
+                            "p2",
+                        )),
+                    ),
+                    endpoint(
+                        &["10.1.2.13"],
+                        Some(false),
+                        Some(target(
+                            Some("apps/v1"),
+                            "Pod",
+                            Some(NS),
+                            "checkout-7d9f-abcdeg",
+                            "p3",
+                        )),
+                    ),
+                ],
+            )],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(
+        names(&branches[0]),
+        ["checkout-7d9f-abcde", "checkout-7d9f-abcdf"]
+    );
+    assert_eq!(
+        branches[0].issues,
+        [issue(
+            Some("Pod checkout-7d9f-abcdeg: 10.1.2.13, not ready"),
+            IssueKind::NotLinked
+        )]
+    );
+    assert_eq!(lines(&trace).len(), 2, "no request for any target");
+}
+
+#[tokio::test]
+async fn a_service_without_endpoints_is_empty() {
+    let (client, _) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(vec![], None),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert!(branches[0].links.is_empty());
+    assert!(branches[0].issues.is_empty());
+
+    for (code, reason, expected) in [
+        (403u16, "Forbidden", IssueKind::Forbidden),
+        (404, "NotFound", IssueKind::UnavailableKind),
+        (500, "InternalError", IssueKind::Transient),
+    ] {
+        let (client, _) = serve_with(move |path, _| match path {
+            SVC => service_reply(),
+            EPS_LIST => err(code, reason),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        });
+        let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+            .await
+            .unwrap();
+        let branches = resolve(&snapshot);
+        assert!(branches[0].links.is_empty());
+        assert_eq!(branches[0].issues, [issue(None, expected)]);
+    }
+
+    let (client, trace) = serve_with(|path, query| match (path, query.contains("continue=t1")) {
+        (SVC, _) => service_reply(),
+        (EPS_LIST, false) => slices(
+            vec![slice(
+                "checkout-7d9f",
+                vec![endpoint(
+                    &["10.1.2.11"],
+                    Some(true),
+                    Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                )],
+            )],
+            Some("t1"),
+        ),
+        (EPS_LIST, true) => err(500, "InternalError"),
+        (EVENTS, _) => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f-abcde"]);
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::Transient)]);
+    assert_eq!(lines(&trace).len(), 3);
+
+    let (client, _) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => err(401, "Unauthorized"),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let result = run(client, source(Kind::Service, "checkout", "s1"), catalog()).await;
+    assert!(matches!(
+        result,
+        Err(TopologyError::Failure(Failure::Unauthorized(_)))
+    ));
+}
+
+#[tokio::test]
+async fn endpoint_slices_of_a_missing_kind_are_not_listed() {
+    let no_slices: Vec<_> = catalog()
+        .into_iter()
+        .filter(|resource| resource.plural != "endpointslices")
+        .collect();
+    let (client, trace) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), no_slices)
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [issue(None, IssueKind::UnavailableKind)]
+    );
+    assert_eq!(lines(&trace), [format!("GET {SVC}")]);
+    assert_eq!(event_lines(&trace).len(), 1);
+}
+
+#[tokio::test]
+async fn endpoint_slices_without_pods_in_the_catalog_are_still_shown() {
+    let no_pods: Vec<_> = catalog()
+        .into_iter()
+        .filter(|resource| resource.plural != "pods")
+        .collect();
+    let (client, trace) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(
+            vec![slice(
+                "checkout-7d9f",
+                vec![
+                    endpoint(
+                        &["10.1.2.11"],
+                        Some(true),
+                        Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                    ),
+                    endpoint(
+                        &["10.1.2.12"],
+                        Some(false),
+                        Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcdf", "")),
+                    ),
+                ],
+            )],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), no_pods)
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.11, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod checkout-7d9f-abcdf: 10.1.2.12, not ready"),
+                IssueKind::NotLinked
+            ),
+        ]
+    );
+    let seen = lines(&trace);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], format!("GET {SVC}"));
+    assert!(seen[1].starts_with(&format!("GET {EPS_LIST}?")));
+    assert!(
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| !request.path.contains("/pods")),
+        "Pods are never read for endpoints"
+    );
+}
+
+#[tokio::test]
+async fn endpoints_without_a_pod_target_stay_notes_and_merge_dual_stack() {
+    let (client, trace) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(
+            vec![
+                slice(
+                    "checkout-7d9f-a",
+                    vec![
+                        endpoint(&["10.1.2.99"], Some(true), None),
+                        endpoint(
+                            &["10.0.0.4"],
+                            None,
+                            Some(target(None, "Node", None, "node-a", "n1")),
+                        ),
+                        endpoint(
+                            &["10.1.2.20"],
+                            Some(true),
+                            Some(target(None, "Pod", Some("other"), "name", "p20")),
+                        ),
+                        endpoint(
+                            &["10.1.2.21"],
+                            Some(false),
+                            Some(target(None, "Pod", Some(NS), "../../secrets/x", "p21")),
+                        ),
+                        endpoint(
+                            &["10.1.2.22"],
+                            Some(true),
+                            Some(target(
+                                Some("/v1"),
+                                "Pod",
+                                Some(NS),
+                                "checkout-7d9f-abcde",
+                                "p22",
+                            )),
+                        ),
+                        endpoint(
+                            &["10.1.2.24"],
+                            Some(true),
+                            Some(target(
+                                Some("apps/v1"),
+                                "Pod",
+                                Some(NS),
+                                "checkout-7d9f-abcdd",
+                                "p24",
+                            )),
+                        ),
+                        endpoint(
+                            &["10.1.2.23"],
+                            Some(true),
+                            Some(target(None, "Pod", Some(NS), "checkout\u{0007}", "p23")),
+                        ),
+                        endpoint(
+                            &["10.1.2.25"],
+                            Some(true),
+                            Some(target(None, "Pod", Some(NS), "checkout-7d9f-nouid", "")),
+                        ),
+                        endpoint(
+                            &["10.1.2.26"],
+                            Some(false),
+                            Some(target(None, "Pod", Some(NS), "", "p26")),
+                        ),
+                        endpoint(
+                            &["10.1.2.11"],
+                            Some(true),
+                            Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                        ),
+                        endpoint(
+                            &["10.1.2.30"],
+                            Some(true),
+                            Some(target(None, "Pod", Some(NS), "ledger-5c4b-fghij", "p30")),
+                        ),
+                        endpoint(
+                            &["10.1.2.31"],
+                            None,
+                            Some(target(None, "Pod", Some(NS), "refunds-9c6f-h2kqp", "p31")),
+                        ),
+                    ],
+                ),
+                slice(
+                    "checkout-7d9f-b",
+                    vec![
+                        endpoint(
+                            &["fd00::11"],
+                            Some(true),
+                            Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                        ),
+                        endpoint(
+                            &["10.1.2.32"],
+                            Some(false),
+                            Some(target(None, "Pod", Some(NS), "ledger-5c4b-fghij", "p30")),
+                        ),
+                        endpoint(
+                            &["10.1.2.40"],
+                            Some(true),
+                            Some(target(None, "Pod", None, "checkout-7d9f-abcdf", "p40")),
+                        ),
+                    ],
+                ),
+            ],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(
+        names(&branches[0]),
+        [
+            "checkout-7d9f-abcde",
+            "checkout-7d9f-abcdf",
+            "ledger-5c4b-fghij",
+            "refunds-9c6f-h2kqp",
+        ]
+    );
+    let links: Vec<_> = branches[0]
+        .links
+        .iter()
+        .map(|link| match &link.evidence {
+            Evidence::Endpoint(link) => link.clone(),
+            other => panic!("unexpected evidence: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        links[0].addresses,
+        vec!["10.1.2.11".to_string(), "fd00::11".to_string()]
+    );
+    assert_eq!(links[0].ready, Some(true));
+    assert_eq!(links[1].addresses, vec!["10.1.2.40".to_string()]);
+    assert_eq!(links[1].ready, Some(true));
+    assert_eq!(
+        links[2].addresses,
+        vec!["10.1.2.30".to_string(), "10.1.2.32".to_string()]
+    );
+    assert_eq!(links[2].ready, None);
+    assert_eq!(links[3].ready, None);
+    assert_eq!(
+        branches[0].issues,
+        [
+            issue(Some("10.1.2.99, ready"), IssueKind::NotLinked),
+            issue(
+                Some("Node node-a: 10.0.0.4, readiness unknown"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod other/name: 10.1.2.20, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod ../../secrets/x: 10.1.2.21, not ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.22, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod checkout-7d9f-abcdd: 10.1.2.24, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(Some("Pod checkout: 10.1.2.23, ready"), IssueKind::NotLinked),
+            issue(
+                Some("Pod checkout-7d9f-nouid: 10.1.2.25, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(Some("checkout-7d9f-nouid"), IssueKind::MissingUid),
+            issue(Some("Pod: 10.1.2.26, not ready"), IssueKind::NotLinked),
+            issue(None, IssueKind::MissingName),
+        ]
+    );
+    assert_eq!(lines(&trace).len(), 2, "no request for any target");
+}
+
+#[tokio::test]
+async fn wrong_typed_target_fields_stay_neutral_notes() {
+    let (client, trace) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(
+            vec![slice(
+                "checkout-7d9f",
+                vec![
+                    endpoint(
+                        &["10.1.2.11"],
+                        Some(true),
+                        Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                    ),
+                    endpoint(
+                        &["10.1.2.12"],
+                        Some(true),
+                        Some(json!({
+                            "apiVersion": 123,
+                            "kind": "Pod",
+                            "namespace": NS,
+                            "name": "checkout-7d9f-abcde",
+                            "uid": "p1",
+                        })),
+                    ),
+                    endpoint(
+                        &["10.1.2.13"],
+                        Some(false),
+                        Some(json!({
+                            "kind": "Pod",
+                            "namespace": false,
+                            "name": "checkout-7d9f-abcde",
+                            "uid": "p1",
+                        })),
+                    ),
+                    endpoint(
+                        &["10.1.2.14"],
+                        Some(true),
+                        Some(json!({
+                            "kind": 5,
+                            "namespace": NS,
+                            "name": "checkout-7d9f-abcde",
+                            "uid": "p1",
+                        })),
+                    ),
+                    endpoint(
+                        &["10.1.2.15"],
+                        Some(true),
+                        Some(json!({
+                            "kind": "Pod",
+                            "namespace": NS,
+                            "name": 7,
+                            "uid": "p1",
+                        })),
+                    ),
+                    endpoint(
+                        &["10.1.2.16"],
+                        Some(true),
+                        Some(json!({
+                            "kind": "Pod",
+                            "namespace": NS,
+                            "name": "checkout-7d9f-abcde",
+                            "uid": 9,
+                        })),
+                    ),
+                ],
+            )],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f-abcde"]);
+    assert_eq!(branches[0].links.len(), 1);
+    assert!(matches!(
+        &branches[0].links[0].evidence,
+        Evidence::Endpoint(link)
+            if link.addresses == vec!["10.1.2.11".to_string()] && link.ready == Some(true)
+    ));
+    assert_eq!(
+        branches[0].issues,
+        [
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.12, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.13, not ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("checkout-7d9f-abcde: 10.1.2.14, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(Some("Pod: 10.1.2.15, ready"), IssueKind::NotLinked),
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.16, ready"),
+                IssueKind::NotLinked
+            ),
+        ]
+    );
+    assert_eq!(lines(&trace).len(), 2, "no request for any target");
+}
+
+#[tokio::test]
+async fn wrong_typed_endpoints_are_incomplete_and_keep_other_slices() {
+    let mut bad = slice("checkout-7d9f-bad", vec![]);
+    bad["endpoints"] = json!({});
+    let good = slice(
+        "checkout-7d9f-good",
+        vec![endpoint(
+            &["10.1.2.11"],
+            Some(true),
+            Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+        )],
+    );
+    let (client, trace) = serve_with(move |path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(vec![bad.clone(), good.clone()], None),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f-abcde"]);
+    assert_eq!(branches[0].links.len(), 1);
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::Transient)]);
+    assert_eq!(lines(&trace).len(), 2, "no request for any target");
+
+    let mut only_bad = slice("checkout-7d9f-bad", vec![]);
+    only_bad["endpoints"] = json!("not a list");
+    let (client, _) = serve_with(move |path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(vec![only_bad.clone()], None),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::Transient)]);
+}
+
+#[tokio::test]
+async fn duplicate_transient_issues_are_merged_but_other_failures_stay() {
+    let mut bad = slice("checkout-7d9f-bad", vec![]);
+    bad["endpoints"] = json!({});
+
+    // First page malformed, next page fails with 500: one Incomplete, not two.
+    let (client, _) = serve_with(
+        move |path, query| match (path, query.contains("continue=t1")) {
+            (SVC, _) => service_reply(),
+            (EPS_LIST, false) => slices(vec![bad.clone()], Some("t1")),
+            (EPS_LIST, true) => err(500, "InternalError"),
+            (EVENTS, _) => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    );
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::Transient)]);
+
+    // First page malformed, next page forbidden: both kinds stay.
+    let mut bad = slice("checkout-7d9f-bad", vec![]);
+    bad["endpoints"] = json!({});
+    let (client, _) = serve_with(
+        move |path, query| match (path, query.contains("continue=t1")) {
+            (SVC, _) => service_reply(),
+            (EPS_LIST, false) => slices(vec![bad.clone()], Some("t1")),
+            (EPS_LIST, true) => err(403, "Forbidden"),
+            (EVENTS, _) => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    );
+    let snapshot = run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [
+            issue(None, IssueKind::Transient),
+            issue(None, IssueKind::Forbidden),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn service_endpoint_reads_stay_in_namespace_and_read_only() {
+    let (client, trace) = serve_with(|path, _| match path {
+        SVC => service_reply(),
+        EPS_LIST => slices(
+            vec![slice(
+                "checkout-7d9f",
+                vec![endpoint(
+                    &["10.1.2.11"],
+                    Some(true),
+                    Some(target(None, "Pod", Some(NS), "checkout-7d9f-abcde", "p1")),
+                )],
+            )],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    run(client, source(Kind::Service, "checkout", "s1"), catalog())
+        .await
+        .unwrap();
+    let seen = trace.lock().unwrap();
+    assert!(!seen.is_empty());
+    for request in seen.iter() {
+        assert_eq!(request.method, "GET");
+        assert!(
+            request.path.contains("/namespaces/payments/"),
+            "{}",
+            request.path
+        );
+        assert!(!request.path.contains("/pods") && !request.path.contains("secrets"));
+    }
 }
 
 #[tokio::test]

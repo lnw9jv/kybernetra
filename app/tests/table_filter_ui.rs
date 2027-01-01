@@ -785,6 +785,24 @@ fn type_menu(titles: &[&str], at: usize) -> Option<(Tool, Vec<String>, usize)> {
 }
 
 #[gpui_kit::test]
+async fn demo_endpoint_slices_are_searched_by_service_label(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    keys(&mut cx, ": e p s enter");
+    assert_eq!(
+        shown(&shell, &cx),
+        [
+            "checkout-7d9f",
+            "ledger-5c4b",
+            "notifier-58cc",
+            "refunds-9c6f"
+        ]
+    );
+    keys(&mut cx, "/");
+    type_in(&mut cx, "kubernetes.io/service-name=refunds");
+    assert_eq!(shown(&shell, &cx), ["refunds-9c6f"]);
+}
+
+#[gpui_kit::test]
 async fn events_are_filtered_by_type(cx: &mut TestAppContext) {
     let rows = vec![
         common::event("cart.1", "payments", Some("Warning")),
