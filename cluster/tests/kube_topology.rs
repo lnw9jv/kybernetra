@@ -2992,11 +2992,10 @@ async fn an_ephemeral_claim_belongs_to_its_pod() {
             assert_eq!(names(claims), [claim_name]);
             assert!(claims.issues.is_empty());
         } else {
-            assert!(claims.links.is_empty(), "{owner_uid:?} {controller:?}");
+            assert!(claims.links.is_empty());
             assert_eq!(
                 claims.issues,
-                [issue(Some(claim_name), IssueKind::NotOwned)],
-                "{owner_uid:?} {controller:?}"
+                [issue(Some(claim_name), IssueKind::NotOwned)]
             );
         }
         assert!(!format!("{snapshot:?}").contains(SENTINEL));
