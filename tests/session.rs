@@ -621,6 +621,7 @@ mod detail {
             uid: source.uid.clone(),
             group: source.resource.group.clone(),
             kind: source.resource.kind.clone(),
+            name: source.name.clone(),
         };
         let candidates = children
             .iter()

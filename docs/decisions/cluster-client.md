@@ -309,9 +309,21 @@ type comes from `k8s_openapi::serde_json`, which the crate already depends on.
 - **Cancellation.** The request runs on the Tokio runtime behind
   `AbortOnDrop`; dropping the future aborts the worker and releases the
   `active_requests` count.
-- **Owner references.** Matched by UID, group (the part of `apiVersion`
-  before `/`) and kind. Service selectors must be non-empty and every pair must
-  match the Pod's labels. Direct and projected ConfigMap volumes are followed.
+- **Owner references.** An owner reference carries UID, group (the part of
+  `apiVersion` before `/`), kind and name. `OwnedBy` matches all four against
+  the object's own owner references and becomes a branch without a request; a
+  link is made only for a namespaced kind in the catalog whose name is a DNS
+  subdomain (`is_subdomain`), since the name goes into a URL unencoded. `Owns`
+  matches a child's owner reference by UID, group and kind, as before. The
+  owner is not read to check it first: following compares its UID, so a
+  deleted owner says Missing, a recreated one Replaced and a refused one
+  Access denied, without a request or permission per panel.
+  A source of any namespaced kind in the catalog is read: a Pod as its whole
+  object, everything else as `PartialObjectMetadata` plus Events, so a Secret
+  owner is never read. A Deployment or ReplicaSet still lists what it owns, as
+  before; a kind outside the topology kinds has no relationships of its own.
+  Service selectors must be non-empty and every pair must match the Pod's
+  labels. Direct and projected ConfigMap volumes are followed.
 - **Object identity.** A row without a UID uses namespace/name only for table
   display. An Apply replaces the previous row at the same namespace and name
   even if its key changes. Delete matches only the event key so an old UID

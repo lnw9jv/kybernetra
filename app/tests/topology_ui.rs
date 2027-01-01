@@ -12,7 +12,8 @@ use kybernetra::health::Level;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
 use kybernetra::topology::{
-    ContainerKind, Facts, IssueKind, Kind, ObjectRef, Snapshot, TopologyError, resolve,
+    ContainerKind, Facts, IssueKind, Kind, ObjectRef, Owner, PodFacts, Snapshot, TopologyError,
+    resolve,
 };
 use kybernetra_app::shell::Shell;
 use kybernetra_app::topology::{
@@ -280,11 +281,16 @@ async fn pod_links_are_reached_with_the_arrows(cx: &mut TestAppContext) {
     let second = link_highlight(&shell, &cx).expect("second link");
     assert_ne!(first, second);
     cx.simulate_keystrokes("down");
+    let third = link_highlight(&shell, &cx).expect("third link");
+    assert_ne!(second, third);
+    cx.simulate_keystrokes("down");
     assert_eq!(
         link_highlight(&shell, &cx),
-        Some(second),
+        Some(third),
         "stops at the last"
     );
+    cx.simulate_keystrokes("up");
+    assert_eq!(link_highlight(&shell, &cx), Some(second));
     cx.simulate_keystrokes("up");
     assert_eq!(link_highlight(&shell, &cx), Some(first));
 }
@@ -777,6 +783,425 @@ async fn configmaps_and_services_get_an_overview_with_back(cx: &mut TestAppConte
     );
 }
 
+/// The Pods table, the Pod opened by keys: the details' last link is its owner.
+async fn at_pod_from_table(
+    cx: &mut TestAppContext,
+) -> (Entity<Shell>, VisualTestContext, MockCluster) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    shell.update(&mut cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let pods = items
+            .iter()
+            .find(|r| r.plural == "pods")
+            .expect("pods kind")
+            .clone();
+        shell.select(pods, cx);
+    });
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout-7d9f-abcde")
+    );
+    assert!(details_focused(&shell, &mut cx));
+    (shell, cx, cluster)
+}
+
+#[gpui_kit::test]
+async fn a_pod_from_its_table_leads_to_its_deployment(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = at_pod_from_table(cx).await;
+
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+    assert_eq!(selected(&shell, &cx), "replicasets");
+
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    assert_eq!(selected(&shell, &cx), "deployments");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("checkout"));
+    assert!(details_focused(&shell, &mut cx));
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout-7d9f-abcde")
+    );
+    assert_eq!(selected(&shell, &cx), "pods");
+}
+
+#[gpui_kit::test]
+async fn an_owner_without_topology_opens(cx: &mut TestAppContext) {
+    use kybernetra::catalog::Resource;
+    use kybernetra::health::Health;
+    use kybernetra_cluster::mock::MockConnector;
+    use kybernetra_cluster::{ContextEntry, Source};
+
+    let resource = |group: &str, kind: &str, plural: &str| Resource {
+        group: group.into(),
+        version: "v1".into(),
+        kind: kind.into(),
+        singular: kind.to_lowercase(),
+        plural: plural.into(),
+        short_names: vec![],
+        namespaced: true,
+    };
+    let catalog = vec![
+        resource("apps", "Deployment", "deployments"),
+        resource("apps", "ReplicaSet", "replicasets"),
+        resource("", "Pod", "pods"),
+        resource("", "Service", "services"),
+        resource("", "ConfigMap", "configmaps"),
+        resource("apps", "StatefulSet", "statefulsets"),
+    ];
+    let cluster = MockCluster::new(catalog.clone());
+    cluster.set_clock(common::RECEIVED);
+    let find = |kind: &str| {
+        catalog
+            .iter()
+            .find(|r| r.kind == kind)
+            .unwrap_or_else(|| panic!("{kind}"))
+            .clone()
+    };
+    let pod = ObjectRef {
+        resource: find("Pod"),
+        namespace: "payments".into(),
+        name: "web-0".into(),
+        uid: "p1".into(),
+    };
+    let statefulset = ObjectRef {
+        resource: find("StatefulSet"),
+        namespace: "payments".into(),
+        name: "web".into(),
+        uid: "s1".into(),
+    };
+    cluster.set_rows(
+        "",
+        "pods",
+        vec![Row {
+            name: "web-0".into(),
+            namespace: Some("payments".into()),
+            uid: "p1".into(),
+            ..Default::default()
+        }],
+    );
+    cluster.set_rows(
+        "apps",
+        "statefulsets",
+        vec![Row {
+            name: "web".into(),
+            namespace: Some("payments".into()),
+            uid: "s1".into(),
+            health: Some(Health {
+                ready: 1,
+                desired: 1,
+                status: "1/1".into(),
+                level: Level::Good,
+            }),
+            ..Default::default()
+        }],
+    );
+    cluster.set_facts(
+        Kind::Pod,
+        vec![Facts {
+            object: pod,
+            labels: Default::default(),
+            owners: vec![Owner {
+                uid: "s1".into(),
+                group: "apps".into(),
+                kind: "StatefulSet".into(),
+                name: "web".into(),
+            }],
+            pod: Some(PodFacts {
+                state: Some(PodState::default()),
+                ..Default::default()
+            }),
+            service_selector: None,
+        }],
+    );
+    cluster.set_others(vec![Facts {
+        object: statefulset,
+        labels: Default::default(),
+        owners: vec![],
+        pod: None,
+        service_selector: None,
+    }]);
+    let context = ContextEntry {
+        name: "owned".into(),
+        cluster: "owned".into(),
+        namespace: "payments".into(),
+        source: Source::Demo,
+        current: false,
+    };
+    let mut connector = MockConnector::new();
+    connector.add(&context, cluster);
+    let (shell, mut cx) =
+        common::open_with(cx, vec![context], std::sync::Arc::new(connector)).await;
+    shell.update_in(&mut cx, |shell, window, cx| {
+        shell.choose_context(0, window, cx)
+    });
+    cx.run_until_parked();
+    shell.update(&mut cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let pods = items
+            .iter()
+            .find(|r| r.plural == "pods")
+            .expect("pods kind")
+            .clone();
+        shell.select(pods, cx);
+    });
+    cx.run_until_parked();
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("web-0"));
+
+    // The owner is the only link: no mounts, no Service selects it.
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("web"));
+    assert_eq!(selected(&shell, &cx), "statefulsets");
+    assert_eq!(row_highlight(&shell, &cx).as_deref(), Some("web"));
+    let panel = shell.read_with(&cx, |s, _| panel(s.session()).expect("panel"));
+    let row = panel.row.expect("the StatefulSet row");
+    assert_eq!(row.name, "web");
+    assert_eq!(row.health.map(|h| (h.ready, h.desired)), Some((1, 1)));
+    assert_eq!(
+        texts(&shell, &cx),
+        [
+            "Relationships from this kind are not read yet",
+            "Events",
+            "No events. Clusters keep them only for a while, by default one hour.",
+        ]
+    );
+
+    cx.simulate_keystrokes("y");
+    cx.run_until_parked();
+    assert!(
+        shell.read_with(&cx, |s, cx| s.yaml_summary(cx).is_some()),
+        "y opens the YAML of an owner without topology"
+    );
+}
+
+#[gpui_kit::test]
+async fn an_owner_that_went_says_missing(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    cluster.set_facts(Kind::ReplicaSet, vec![]);
+    cx.simulate_keystrokes("up enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-7d9f"));
+    assert_eq!(selected(&shell, &cx), "replicasets");
+    let body = texts(&shell, &cx);
+    assert!(
+        body.contains(&"Missing: this object no longer exists".to_string()),
+        "{body:?}"
+    );
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn one_object_in_two_relationships_is_two_links(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let cm_uid = shell.read_with(&cx, |s, _| {
+        let DetailState::Ready { snapshot, .. } = s.session().detail().expect("detail") else {
+            panic!("not ready")
+        };
+        resolve(snapshot)
+            .into_iter()
+            .flat_map(|b| b.links)
+            .find(|l| l.target.name == "checkout-config")
+            .expect("the mounted ConfigMap")
+            .target
+            .uid
+    });
+    let DetailState::Ready { snapshot, .. } = with_source(&shell, &cx, |source| {
+        source.owners = vec![Owner {
+            uid: cm_uid,
+            group: "".into(),
+            kind: "ConfigMap".into(),
+            name: "checkout-config".into(),
+        }];
+    }) else {
+        unreachable!()
+    };
+    cluster.set_facts(Kind::Pod, vec![snapshot.source]);
+    cx.simulate_resize(gpui_kit::size(px(640.), px(480.)));
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+
+    let mounted = "link-ConfigMap checkout-config";
+    let service = "link-Service checkout";
+    let owned = "owner-ConfigMap checkout-config";
+    let (active, edge) = cx.update(|_, cx| {
+        let theme = cx.theme();
+        (
+            kybernetra_app::theme::selected(cx),
+            theme.list_active_border,
+        )
+    });
+    let accented = vec![Background::from(active), Background::from(edge)];
+    let highlighted = |cx: &mut VisualTestContext| {
+        [mounted, service, owned]
+            .into_iter()
+            .filter(|selector| fills(cx, selector) == accented)
+            .collect::<Vec<_>>()
+    };
+    let inside = |cx: &mut VisualTestContext, inner: &'static str| {
+        let list = cx.debug_bounds("details-items").expect("details list");
+        let Some(item) = cx.debug_bounds(inner) else {
+            return false;
+        };
+        item.top() >= list.top() && item.bottom() <= list.bottom()
+    };
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(highlighted(&mut cx), [mounted]);
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(highlighted(&mut cx), [service]);
+    assert!(
+        !inside(&mut cx, owned),
+        "the owner link starts below the fold"
+    );
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(highlighted(&mut cx), [owned]);
+    assert!(inside(&mut cx, owned), "Down scrolls to the owner link");
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(highlighted(&mut cx), [service]);
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert_eq!(highlighted(&mut cx), [mounted]);
+
+    cx.simulate_keystrokes("down down down");
+    cx.run_until_parked();
+    assert_eq!(highlighted(&mut cx), [owned]);
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert_eq!(highlighted(&mut cx), [owned], "r keeps the highlight");
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-config"));
+    assert_eq!(selected(&shell, &cx), "configmaps");
+}
+
+#[gpui_kit::test]
+async fn an_owner_stands_after_the_relationships_and_before_events(cx: &mut TestAppContext) {
+    let (shell, cx, _) = at_pod(cx, vec![]).await;
+    let body = texts(&shell, &cx);
+    let at = |text: &str| {
+        body.iter()
+            .position(|item| item == text)
+            .unwrap_or_else(|| panic!("{text} missing: {body:?}"))
+    };
+    let owned = at("Owned by");
+    assert!(owned > at("Mounts ConfigMaps"));
+    assert!(owned > at("Selected by Services"));
+    assert!(owned < at("Events"));
+    assert_eq!(body[owned + 1], "link ReplicaSet checkout-7d9f");
+}
+
+#[gpui_kit::test]
+async fn no_owner_no_heading(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = common::open_staging(cx).await;
+    focus_table(&shell, &mut cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout"));
+    assert!(!texts(&shell, &cx).contains(&"Owned by".to_string()));
+}
+
+#[gpui_kit::test]
+async fn an_owned_config_map_keeps_its_note(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let cm = shell.read_with(&cx, |s, _| {
+        let DetailState::Ready { snapshot, .. } = s.session().detail().expect("detail") else {
+            panic!("not ready")
+        };
+        resolve(snapshot)
+            .into_iter()
+            .flat_map(|b| b.links)
+            .find(|l| l.target.name == "checkout-config")
+            .expect("the mounted ConfigMap")
+            .target
+    });
+    cluster.set_facts(
+        Kind::ConfigMap,
+        vec![Facts {
+            object: cm,
+            labels: Default::default(),
+            owners: vec![Owner {
+                uid: "d1".into(),
+                group: "apps".into(),
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            }],
+            pod: None,
+            service_selector: None,
+        }],
+    );
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-config"));
+    assert_eq!(
+        texts(&shell, &cx),
+        [
+            "Relationships from this kind are not read yet",
+            "Owned by",
+            "link Deployment checkout",
+            "Events",
+            "No events. Clusters keep them only for a while, by default one hour.",
+        ]
+    );
+}
+
+#[gpui_kit::test]
+async fn arrows_pass_an_owner_that_cannot_be_opened(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = at_pod(cx, vec![]).await;
+    let DetailState::Ready { snapshot, .. } = with_source(&shell, &cx, |source| {
+        source.owners = vec![Owner {
+            uid: "n1".into(),
+            group: "".into(),
+            kind: "Node".into(),
+            name: "node-a".into(),
+        }];
+    }) else {
+        unreachable!()
+    };
+    cluster.set_facts(Kind::Pod, vec![snapshot.source]);
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+
+    let items = shell.read_with(&cx, |s, _| body(s.session().detail().expect("detail")));
+    assert!(items.contains(&Item::Note(
+        Level::Neutral,
+        "Node node-a cannot be opened from here".into()
+    )));
+
+    cx.simulate_keystrokes("down down down");
+    cx.run_until_parked();
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("checkout"));
+}
+
 #[gpui_kit::test]
 #[cfg_attr(
     not(debug_assertions),
@@ -870,6 +1295,7 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
         uid: deployment.uid.clone(),
         group: "apps".into(),
         kind: "Deployment".into(),
+        name: deployment.name.clone(),
     };
     let issue = |kind| Issue { target: None, kind };
     let state = |issues: Vec<Issue>, links: Vec<Link>| DetailState::Ready {
@@ -916,6 +1342,79 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
             .any(|i| matches!(i, Item::Note(_, t) if t == "No matches")),
         "an unavailable kind is not an empty result"
     );
+}
+
+#[test]
+fn an_owner_that_cannot_be_opened_is_a_neutral_note() {
+    use kybernetra::topology::{Branch, Issue, Relation};
+
+    let resource = |group: &str, kind: &str, plural: &str| kybernetra::catalog::Resource {
+        group: group.into(),
+        version: "v1".into(),
+        kind: kind.into(),
+        singular: kind.to_lowercase(),
+        plural: plural.into(),
+        short_names: vec![],
+        namespaced: true,
+    };
+    let source = ObjectRef {
+        resource: resource("", "ConfigMap", "configmaps"),
+        namespace: "ns".into(),
+        name: "web-config".into(),
+        uid: "uid-web-config".into(),
+    };
+    let snapshot = Snapshot {
+        source: Facts {
+            object: source,
+            labels: BTreeMap::new(),
+            owners: vec![],
+            pod: None,
+            service_selector: None,
+        },
+        inputs: vec![],
+        events: Default::default(),
+    };
+    let state = DetailState::Ready {
+        snapshot: Box::new(snapshot),
+        branches: vec![Branch {
+            relation: Relation::OwnedBy,
+            links: vec![],
+            issues: vec![
+                Issue {
+                    target: Some("Node node-a".into()),
+                    kind: IssueKind::NotLinked,
+                },
+                Issue {
+                    target: None,
+                    kind: IssueKind::NotLinked,
+                },
+            ],
+        }],
+    };
+    let items = body(&state);
+    assert_eq!(
+        items[0],
+        Item::Note(
+            Level::Neutral,
+            "Relationships from this kind are not read yet".into()
+        )
+    );
+    assert_eq!(items[1], Item::Heading("Owned by".into()));
+    assert_eq!(
+        items[2],
+        Item::Note(
+            Level::Neutral,
+            "Node node-a cannot be opened from here".into()
+        )
+    );
+    assert_eq!(
+        items[3],
+        Item::Note(
+            Level::Neutral,
+            "The owner cannot be opened from here".into()
+        )
+    );
+    assert_eq!(items[4], Item::Heading("Events".into()));
 }
 
 #[gpui_kit::test]
@@ -1895,7 +2394,7 @@ async fn events_follow_the_relationships(cx: &mut TestAppContext) {
     let mut events = Events::default();
     events.add(vec![event("e.1", "First"), event("e.2", "Second")]);
     let with = with_events(&shell, &cx, events);
-    assert_eq!(links(&with).len(), 2);
+    assert_eq!(links(&with).len(), 3);
     assert_eq!(links(&with), links(&without));
     let in_order = links(&with);
 
@@ -1903,7 +2402,9 @@ async fn events_follow_the_relationships(cx: &mut TestAppContext) {
     let heading = Item::Heading("Events".into());
     let start = with.iter().position(|item| *item == heading).unwrap();
     let shown = with.iter().filter_map(|item| match item {
-        Item::Link { target, .. } => Some((**target).clone()),
+        Item::Link {
+            relation, target, ..
+        } => Some((*relation, (**target).clone())),
         _ => None,
     });
     assert_eq!(in_order, shown.collect::<Vec<_>>());
@@ -1994,7 +2495,7 @@ async fn refused_events_keep_the_links_on_screen(cx: &mut TestAppContext) {
     let (refused, after) = split(texts(&shell, &cx));
     assert_eq!(refused, "Access denied: cannot list events");
     assert_eq!(after, before);
-    assert_eq!(after.iter().filter(|t| t.starts_with("link ")).count(), 2);
+    assert_eq!(after.iter().filter(|t| t.starts_with("link ")).count(), 3);
     cx.simulate_keystrokes("down");
     assert_eq!(
         link_highlight(&shell, &cx).as_deref(),
@@ -2540,7 +3041,7 @@ async fn the_state_comes_before_the_links(cx: &mut TestAppContext) {
         ]
     );
     assert_eq!(links(&evicted), links(&with_state(&shell, &cx, None)));
-    assert_eq!(links(&evicted).len(), 2);
+    assert_eq!(links(&evicted).len(), 3);
 }
 
 #[gpui_kit::test]

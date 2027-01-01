@@ -188,6 +188,54 @@ fn meta_one(m: Value) -> Value {
     json!({"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadata", "metadata": m})
 }
 
+fn meta_with_owners(name: &str, uid: &str, owners: &[(&str, &str, &str, &str)]) -> Value {
+    let mut m = meta(name, uid, None);
+    if !owners.is_empty() {
+        m["ownerReferences"] = json!(
+            owners
+                .iter()
+                .map(|(api_version, kind, name, uid)| json!({
+                    "apiVersion": api_version, "kind": kind, "name": name, "uid": uid
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    m
+}
+
+/// A Pod with no volumes and no owner, unless `owners` says otherwise.
+fn bare_pod(owners: &[(&str, &str, &str, &str)]) -> Reply {
+    ok(json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": meta_with_owners("checkout-7d9f-abcde", "p1", owners),
+        "spec": {"containers": [{"name": "app"}]}
+    }))
+}
+
+fn empty_services() -> Reply {
+    ok(json!({"apiVersion": "v1", "kind": "ServiceList", "metadata": {}, "items": []}))
+}
+
+fn extended_catalog() -> Vec<Resource> {
+    let mut all = catalog();
+    all.extend([
+        res("apps", "StatefulSet", "statefulsets"),
+        res("batch", "Job", "jobs"),
+        res("batch", "CronJob", "cronjobs"),
+        res("", "Secret", "secrets"),
+    ]);
+    all
+}
+
+fn object(resource: &Resource, name: &str, uid: &str) -> ObjectRef {
+    ObjectRef {
+        resource: resource.clone(),
+        namespace: NS.into(),
+        name: name.into(),
+        uid: uid.into(),
+    }
+}
+
 fn meta_list(items: Vec<Value>, next: Option<&str>) -> Value {
     let items: Vec<_> = items
         .into_iter()
@@ -218,8 +266,8 @@ fn rs_item() -> Value {
 
 /// A Pod with one used ConfigMap volume, one unused, a Secret volume and an
 /// env value that must never reach the projected model.
-fn pod_reply() -> Reply {
-    ok(json!({"apiVersion": "v1", "kind": "Pod",
+fn pod_body() -> Value {
+    json!({"apiVersion": "v1", "kind": "Pod",
     "metadata": meta("checkout-7d9f-abcde", "p1", Some(("apps/v1", "ReplicaSet", "rs1"))),
     "spec": {
         "volumes": [
@@ -233,7 +281,11 @@ fn pod_reply() -> Reply {
                              {"name": "tls", "mountPath": "/tls"}]}],
         "initContainers": [{"name": "seed",
             "volumeMounts": [{"name": "cfg", "mountPath": "/seed"}]}],
-    }}))
+    }})
+}
+
+fn pod_reply() -> Reply {
+    ok(pod_body())
 }
 
 fn services_reply() -> Reply {
@@ -545,6 +597,180 @@ async fn pod_reads_only_named_configmaps_and_services() {
 }
 
 #[tokio::test]
+async fn a_pod_names_its_owner_without_a_request() {
+    let (client, trace) = serve_with(|path, _| match path {
+        POD => pod_reply(),
+        CM => ok(meta_one(meta("checkout-config", "c1", None))),
+        SVC_LIST => services_reply(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches.len(), 3);
+    let last = branches.last().unwrap();
+    assert_eq!(last.relation, Relation::OwnedBy);
+    assert_eq!(names(last), ["o"]);
+    assert_eq!(last.links[0].target.uid, "rs1");
+    assert_eq!(
+        last.links[0].target.resource,
+        res("apps", "ReplicaSet", "replicasets")
+    );
+    assert!(last.issues.is_empty());
+    let with_owner = lines(&trace);
+
+    let mut no_owner = pod_body();
+    no_owner["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ownerReferences");
+    let (client, trace) = serve_with(move |path, _| match path {
+        POD => ok(no_owner.clone()),
+        CM => ok(meta_one(meta("checkout-config", "c1", None))),
+        SVC_LIST => services_reply(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches.len(), 2, "no owner, no branch");
+    assert_eq!(lines(&trace), with_owner, "naming the owner reads nothing");
+}
+
+#[tokio::test]
+async fn an_owner_that_cannot_be_opened_is_only_named() {
+    let mut catalog = catalog();
+    let mut node = res("", "Node", "nodes");
+    node.namespaced = false;
+    catalog.push(node);
+    let owners = [
+        ("v1", "Node", "node-a", "n1"),
+        ("example.io/v1", "Foo", "thing", "f1"),
+        ("v1", "ConfigMap", "../../secrets/x", "c1"),
+        ("extensions/v1beta1", "Deployment", "old", "d1"),
+    ];
+    let (client, trace) = serve_with(move |path, _| match path {
+        POD => bare_pod(&owners),
+        SVC_LIST => empty_services(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog,
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let owned = branches.last().unwrap();
+    assert_eq!(owned.relation, Relation::OwnedBy);
+    assert!(owned.links.is_empty());
+    assert_eq!(
+        owned.issues,
+        [
+            issue(Some("Node node-a"), IssueKind::NotLinked),
+            issue(Some("Foo thing"), IssueKind::NotLinked),
+            issue(Some("ConfigMap ../../secrets/x"), IssueKind::NotLinked),
+            issue(Some("Deployment old"), IssueKind::NotLinked),
+        ]
+    );
+    let paths: Vec<_> = relation_requests(&trace)
+        .into_iter()
+        .map(|s| s.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [POD.to_string(), SVC_LIST.to_string()],
+        "no request for an owner that cannot be opened"
+    );
+}
+
+#[tokio::test]
+async fn owners_are_listed_once_and_none_has_no_branch() {
+    let owners = [
+        ("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1"),
+        ("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1"),
+    ];
+    let (client, _) = serve_with(move |path, _| match path {
+        POD => bare_pod(&owners),
+        SVC_LIST => empty_services(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let owned: Vec<_> = branches
+        .iter()
+        .filter(|b| b.relation == Relation::OwnedBy)
+        .collect();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(names(owned[0]), ["checkout-7d9f"]);
+    assert_eq!(owned[0].links[0].target.uid, "rs1");
+
+    let (client, _) = serve_with(|path, _| match path {
+        POD => bare_pod(&[]),
+        SVC_LIST => empty_services(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    assert!(branches.iter().all(|b| b.relation != Relation::OwnedBy));
+}
+
+#[tokio::test]
+async fn owners_without_a_uid_are_each_reported() {
+    let owners = [
+        ("apps/v1", "ReplicaSet", "first", ""),
+        ("apps/v1", "ReplicaSet", "second", ""),
+        ("apps/v1", "ReplicaSet", "real", "rs1"),
+    ];
+    let (client, _) = serve_with(move |path, _| match path {
+        POD => bare_pod(&owners),
+        SVC_LIST => empty_services(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let owned = branches.last().unwrap();
+    assert_eq!(owned.relation, Relation::OwnedBy);
+    assert_eq!(names(owned), ["real"]);
+    assert_eq!(
+        owned.issues,
+        [
+            issue(Some("first"), IssueKind::MissingUid),
+            issue(Some("second"), IssueKind::MissingUid),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn requests_stay_in_namespace_and_read_only() {
     let (client, trace) = serve_with(|path, _| match path {
         DEPLOY => deployment_reply(),
@@ -696,14 +922,18 @@ async fn leaf_and_unsupported_sources() {
     assert_eq!(lines(&trace), [format!("GET {CM}")]);
     assert_eq!(event_lines(&trace).len(), 1);
 
-    let widget = ObjectRef {
-        resource: res("a.example", "Widget", "widgets"),
-        namespace: NS.into(),
-        name: "w".into(),
-        uid: "u".into(),
-    };
+    let widget = object(&res("a.example", "Widget", "widgets"), "w", "u");
     assert_eq!(
-        run(client, widget, catalog()).await,
+        run(client.clone(), widget, catalog()).await,
+        Err(TopologyError::Unsupported)
+    );
+    let mut cluster_scoped = res("", "Node", "nodes");
+    cluster_scoped.namespaced = false;
+    let mut scoped = catalog();
+    scoped.push(cluster_scoped.clone());
+    let node = object(&cluster_scoped, "node-a", "n1");
+    assert_eq!(
+        run(client, node, scoped).await,
         Err(TopologyError::Unsupported)
     );
     assert_eq!(
@@ -711,6 +941,90 @@ async fn leaf_and_unsupported_sources() {
         2,
         "unsupported kinds never reach the network"
     );
+}
+
+#[tokio::test]
+async fn an_owner_of_another_kind_is_read_as_metadata() {
+    const JOB: &str = "/apis/batch/v1/namespaces/payments/jobs/backup";
+    const SECRET: &str = "/api/v1/namespaces/payments/secrets/db";
+    let all = extended_catalog();
+    let job = all.iter().find(|r| r.kind == "Job").unwrap();
+    let secret = all.iter().find(|r| r.kind == "Secret").unwrap();
+
+    let (client, trace) = serve_with(|path, _| match path {
+        JOB => ok(meta_one(meta_with_owners(
+            "backup",
+            "j1",
+            &[("batch/v1", "CronJob", "nightly", "cj1")],
+        ))),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, object(job, "backup", "j1"), all.clone())
+        .await
+        .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::OwnedBy);
+    assert_eq!(names(&branches[0]), ["nightly"]);
+    assert_eq!(branches[0].links[0].target.uid, "cj1");
+    let seen = relation_requests(&trace);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "GET");
+    assert_eq!(seen[0].path, JOB);
+    assert!(seen[0].metadata_only, "metadata only");
+    assert_eq!(event_lines(&trace).len(), 1);
+
+    let (client, trace) = serve_with(|path, _| match path {
+        SECRET => ok(json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": meta_with_owners("db", "s1", &[("apps/v1", "ReplicaSet", "db-1", "rs1")]),
+            "data": {"password": SENTINEL},
+            "stringData": {"password": SENTINEL},
+        })),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(client, object(secret, "db", "s1"), all).await.unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::OwnedBy);
+    assert_eq!(names(&branches[0]), ["db-1"]);
+    let seen = relation_requests(&trace);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, SECRET);
+    assert!(seen[0].metadata_only, "metadata only");
+    assert!(
+        !format!("{snapshot:?}").contains(SENTINEL),
+        "the Secret's text stays out"
+    );
+    assert_eq!(event_lines(&trace).len(), 1);
+}
+
+#[tokio::test]
+async fn an_owner_that_went_or_was_replaced_says_so() {
+    const JOB: &str = "/apis/batch/v1/namespaces/payments/jobs/backup";
+    let all = extended_catalog();
+    let job = all.iter().find(|r| r.kind == "Job").unwrap();
+
+    let (client, _) = serve_with(|_, _| err(404, "NotFound"));
+    assert_eq!(
+        run(client, object(job, "backup", "j1"), all.clone()).await,
+        Err(TopologyError::Missing)
+    );
+
+    let (client, _) = serve_with(|path, _| match path {
+        JOB => ok(meta_one(meta_with_owners("backup", "j2", &[]))),
+        _ => err(404, "NotFound"),
+    });
+    assert_eq!(
+        run(client, object(job, "backup", "j1"), all.clone()).await,
+        Err(TopologyError::Replaced)
+    );
+
+    let (client, _) = serve_with(|_, _| err(403, "Forbidden"));
+    assert!(matches!(
+        run(client, object(job, "backup", "j1"), all).await,
+        Err(TopologyError::Failure(Failure::Forbidden(_)))
+    ));
 }
 
 #[tokio::test]

@@ -50,13 +50,17 @@ fn facts(object: ObjectRef) -> Facts {
         service_selector: None,
     }
 }
+fn owner(name: &str, uid: &str, group: &str, kind: &str) -> Owner {
+    Owner {
+        uid: uid.into(),
+        group: group.into(),
+        kind: kind.into(),
+        name: name.into(),
+    }
+}
 fn owned(object: ObjectRef, owner_uid: &str, group: &str, owner_kind: &str) -> Facts {
     Facts {
-        owners: vec![Owner {
-            uid: owner_uid.into(),
-            group: group.into(),
-            kind: owner_kind.into(),
-        }],
+        owners: vec![owner("o", owner_uid, group, owner_kind)],
         ..facts(object)
     }
 }
@@ -115,11 +119,44 @@ fn owner_uid_beats_matching_name() {
     assert_eq!(names(&branches[0]), vec![("checkout-7d9f", "rs-new")]);
     assert_eq!(
         branches[0].links[0].evidence,
-        Evidence::Owner(Owner {
-            uid: "d1".into(),
-            group: "apps".into(),
-            kind: "Deployment".into()
-        })
+        Evidence::Owner(owner("o", "d1", "apps", "Deployment"))
+    );
+}
+
+#[test]
+fn an_owner_is_linked_by_uid_group_and_kind() {
+    let source = Facts {
+        owners: vec![owner("checkout-7d9f", "rs1", "apps", "ReplicaSet")],
+        ..facts(obj(pods(), "payments", "checkout-7d9f-abcde", "p1"))
+    };
+    let candidate =
+        |resource: Resource, name: &str, uid: &str| facts(obj(resource, "payments", name, uid));
+    let branches = resolve(&Snapshot {
+        source,
+        inputs: vec![input(
+            Relation::OwnedBy,
+            vec![
+                candidate(replicasets(), "checkout-7d9f", "rs-old"),
+                candidate(
+                    kind("example.io", "ReplicaSet", "replicasets"),
+                    "checkout-7d9f",
+                    "rs1",
+                ),
+                candidate(
+                    kind("apps", "StatefulSet", "statefulsets"),
+                    "checkout-7d9f",
+                    "rs1",
+                ),
+                candidate(replicasets(), "other", "rs1"),
+                candidate(replicasets(), "checkout-7d9f", "rs1"),
+            ],
+        )],
+        events: Default::default(),
+    });
+    assert_eq!(names(&branches[0]), vec![("checkout-7d9f", "rs1")]);
+    assert_eq!(
+        branches[0].links[0].evidence,
+        Evidence::Owner(owner("checkout-7d9f", "rs1", "apps", "ReplicaSet"))
     );
 }
 

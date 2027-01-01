@@ -68,6 +68,9 @@ struct State {
     hold: Option<oneshot::Receiver<()>>,
     topology_hold: Option<oneshot::Receiver<()>>,
     facts: HashMap<Kind, Vec<Facts>>,
+    /// Objects of kinds outside the five topology kinds, for tests of owners
+    /// such as a Job, a StatefulSet or a Secret.
+    others: Vec<Facts>,
     /// By the UID of the object they are about.
     events: HashMap<String, Vec<ObjectEvent>>,
     reads: Vec<Kind>,
@@ -329,6 +332,11 @@ impl MockCluster {
     /// Replaces the objects topology reads for one kind.
     pub fn set_facts(&self, kind: Kind, facts: Vec<Facts>) {
         self.state().facts.insert(kind, facts);
+    }
+
+    /// Replaces the objects of kinds outside the five topology kinds.
+    pub fn set_others(&self, others: Vec<Facts>) {
+        self.state().others = others;
     }
 
     /// Replaces the Events about the object with this UID. `forbid("", "events")`
@@ -619,19 +627,49 @@ impl MockCluster {
         source: &ObjectRef,
         catalog: &[Resource],
     ) -> Result<Snapshot, TopologyError> {
-        let kind = Kind::of(&source.resource).ok_or(TopologyError::Unsupported)?;
+        let kind = Kind::of(&source.resource);
+        let resource = catalog
+            .iter()
+            .find(|r| r.namespaced && r.same_kind(&source.resource))
+            .ok_or(TopologyError::Unsupported)?;
         let mut state = self.state();
-        let found = list(&mut state, catalog, kind).map_err(|issue| match issue {
-            IssueKind::Forbidden => TopologyError::Failure(Failure::Forbidden(format!(
-                "cannot read {}",
-                source.resource.plural
-            ))),
-            _ => TopologyError::Unsupported,
-        })?;
-        let facts = found
-            .into_iter()
-            .find(|f| f.object.namespace == source.namespace && f.object.name == source.name)
-            .ok_or(TopologyError::Missing)?;
+        let forbidden = |plural: &str| {
+            TopologyError::Failure(Failure::Forbidden(format!("cannot read {plural}")))
+        };
+        let facts = match kind {
+            Some(kind) => {
+                let found = list(&mut state, catalog, kind).map_err(|issue| match issue {
+                    IssueKind::Forbidden => forbidden(&source.resource.plural),
+                    _ => TopologyError::Unsupported,
+                })?;
+                found
+                    .into_iter()
+                    .find(|f| {
+                        f.object.namespace == source.namespace && f.object.name == source.name
+                    })
+                    .ok_or(TopologyError::Missing)?
+            }
+            None => {
+                if state
+                    .forbidden
+                    .contains(&key(&resource.group, &resource.plural))
+                {
+                    return Err(forbidden(&resource.plural));
+                }
+                let mut found = state
+                    .others
+                    .iter()
+                    .find(|f| {
+                        f.object.resource.same_kind(&source.resource)
+                            && f.object.namespace == source.namespace
+                            && f.object.name == source.name
+                    })
+                    .cloned()
+                    .ok_or(TopologyError::Missing)?;
+                found.object.resource = resource.clone();
+                found
+            }
+        };
         crate::validate_source(&facts.object)?;
         if facts.object.uid != source.uid {
             return Err(TopologyError::Replaced);
@@ -646,12 +684,12 @@ impl MockCluster {
             Ok(found) => crate::input(relation, found, vec![]),
             Err(kind) => crate::input(relation, vec![], vec![crate::issue(None, kind)]),
         };
-        let inputs = match kind {
-            Kind::Deployment | Kind::ReplicaSet => {
+        let mut inputs = match kind {
+            Some(kind @ (Kind::Deployment | Kind::ReplicaSet)) => {
                 let child = kind.owned_child().expect("owner kinds have a child");
                 vec![input(Relation::Owns, candidates(child))]
             }
-            Kind::Pod => {
+            Some(Kind::Pod) => {
                 let (wanted, mut issues) = facts
                     .pod
                     .as_ref()
@@ -679,8 +717,9 @@ impl MockCluster {
                     input(Relation::SelectedBy, candidates(Kind::Service)),
                 ]
             }
-            Kind::Service | Kind::ConfigMap => vec![],
+            _ => vec![],
         };
+        inputs.extend(crate::owned_by(&facts, catalog));
         let mut events = Events::default();
         if state.forbidden.contains(&key("", "events")) {
             events.issue = Some(IssueKind::Forbidden);
@@ -786,9 +825,6 @@ impl Backend for MockCluster {
         source: ObjectRef,
         catalog: Arc<[Resource]>,
     ) -> BoxFuture<'static, Result<Snapshot, TopologyError>> {
-        if Kind::of(&source.resource).is_none() {
-            return future::ready(Err(TopologyError::Unsupported)).boxed();
-        }
         if let Err(error) = crate::validate_source(&source) {
             return future::ready(Err(error)).boxed();
         }
@@ -1556,6 +1592,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
                 uid: o.uid,
                 group: o.resource.group,
                 kind: o.resource.kind,
+                name: o.name,
             }],
             ..plain(ns, kind, name, app)
         }

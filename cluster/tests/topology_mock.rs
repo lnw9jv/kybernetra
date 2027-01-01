@@ -7,8 +7,8 @@ use kybernetra::events::ObjectEvent;
 use kybernetra::pod::{Now, Resources};
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{
-    Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot,
-    TopologyError, resolve,
+    Branch, ContainerKind, Evidence, Facts, Issue, IssueKind, Kind, ObjectRef, Owner, Relation,
+    Snapshot, TopologyError, resolve,
 };
 use kybernetra_cluster::mock::{MockCluster, demo};
 use kybernetra_cluster::{Backend, Connector};
@@ -120,14 +120,14 @@ fn checkout_links_reuse_table_uids() {
     );
     assert!(branches[0].issues.is_empty());
 
-    let branches = f.branches(rs);
+    let branches = f.branches(rs.clone());
     assert_eq!(
         link_names(&branches[0]),
         [("checkout-7d9f-abcde", pod.uid.as_str())]
     );
 
     let branches = f.branches(pod);
-    assert_eq!(branches.len(), 2);
+    assert_eq!(branches.len(), 3);
     assert_eq!(branches[0].relation, Relation::Mounts);
     assert_eq!(
         link_names(&branches[0]),
@@ -137,6 +137,32 @@ fn checkout_links_reuse_table_uids() {
     assert_eq!(branches[1].relation, Relation::SelectedBy);
     assert_eq!(link_names(&branches[1]), [("checkout", svc.uid.as_str())]);
     assert!(branches[1].issues.is_empty());
+    assert_eq!(branches[2].relation, Relation::OwnedBy);
+    assert_eq!(
+        link_names(&branches[2]),
+        [("checkout-7d9f", rs.uid.as_str())]
+    );
+    assert!(branches[2].issues.is_empty());
+}
+
+#[test]
+fn a_pod_leads_to_its_replicaset_and_that_to_its_deployment() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let rs = f.row(Kind::ReplicaSet, "checkout-7d9f");
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+
+    let branches = f.branches(pod);
+    let owned = branches.last().expect("owned branch");
+    assert_eq!(owned.relation, Relation::OwnedBy);
+    assert_eq!(link_names(owned), [("checkout-7d9f", rs.uid.as_str())]);
+    assert!(matches!(&owned.links[0].evidence, Evidence::Owner(o) if o.name == "checkout-7d9f"));
+
+    let branches = f.branches(rs);
+    let owned = branches.last().expect("owned branch");
+    assert_eq!(owned.relation, Relation::OwnedBy);
+    assert_eq!(link_names(owned), [("checkout", deployment.uid.as_str())]);
+    assert!(matches!(&owned.links[0].evidence, Evidence::Owner(o) if o.name == "checkout"));
 }
 
 #[test]
@@ -251,14 +277,23 @@ fn unsupported_source_fails_before_any_read() {
         .find(|r| r.group == "a.example")
         .unwrap()
         .clone();
-    let source = ObjectRef {
-        resource: widget,
+    let outside = Resource {
+        group: "a.example".into(),
+        version: "v1".into(),
+        kind: "Gadget".into(),
+        singular: "gadget".into(),
+        plural: "gadgets".into(),
+        short_names: vec![],
+        namespaced: true,
+    };
+    let source = |resource| ObjectRef {
+        resource,
         namespace: "payments".into(),
         name: "widget-alpha".into(),
         uid: "u".into(),
     };
     assert_eq!(
-        f.topology_with(source, &f.catalog),
+        f.topology_with(source(outside), &f.catalog),
         Err(TopologyError::Unsupported)
     );
     for kind in [
@@ -270,6 +305,65 @@ fn unsupported_source_fails_before_any_read() {
     ] {
         assert_eq!(f.cluster.topology_reads(kind), 0);
     }
+    assert_eq!(
+        f.topology_with(source(widget), &f.catalog),
+        Err(TopologyError::Missing),
+        "a namespaced kind in the catalog is now read"
+    );
+    for kind in [
+        Kind::Deployment,
+        Kind::ReplicaSet,
+        Kind::Pod,
+        Kind::Service,
+        Kind::ConfigMap,
+    ] {
+        assert_eq!(f.cluster.topology_reads(kind), 0);
+    }
+}
+
+#[test]
+fn another_namespaced_kind_is_read_from_others() {
+    let f = staging();
+    let widget = f
+        .catalog
+        .iter()
+        .find(|r| r.group == "a.example")
+        .unwrap()
+        .clone();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let other = ObjectRef {
+        resource: widget,
+        namespace: "payments".into(),
+        name: "widget-alpha".into(),
+        uid: "w1".into(),
+    };
+    let owners = vec![Owner {
+        uid: deployment.uid.clone(),
+        group: "apps".into(),
+        kind: "Deployment".into(),
+        name: deployment.name.clone(),
+    }];
+    f.cluster.set_others(vec![Facts {
+        object: other.clone(),
+        labels: Default::default(),
+        owners,
+        pod: None,
+        service_selector: None,
+    }]);
+
+    let branches = f.branches(other.clone());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::OwnedBy);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("checkout", deployment.uid.as_str())]
+    );
+
+    f.cluster.forbid("a.example", "widgets");
+    assert!(matches!(
+        f.topology_with(other, &f.catalog),
+        Err(TopologyError::Failure(Failure::Forbidden(_)))
+    ));
 }
 
 #[test]

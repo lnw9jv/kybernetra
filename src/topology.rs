@@ -27,6 +27,7 @@ pub struct Owner {
     /// API group parsed from `apiVersion`; empty for the core group.
     pub group: String,
     pub kind: String,
+    pub name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +73,7 @@ pub enum Relation {
     Owns,
     Mounts,
     SelectedBy,
+    OwnedBy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +87,8 @@ pub enum IssueKind {
     MissingOptional,
     UnavailableKind,
     Transient,
+    /// An owner that cannot be opened from here, named but not linked.
+    NotLinked,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +313,15 @@ fn link(
                 return None;
             }
             Evidence::Selector(selector.clone())
+        }
+        Relation::OwnedBy => {
+            let owner = source.owners.iter().find(|o| {
+                o.uid == c.object.uid
+                    && o.group == c.object.resource.group
+                    && o.kind == c.object.resource.kind
+                    && o.name == c.object.name
+            })?;
+            Evidence::Owner(owner.clone())
         }
     };
     Some(Link {
