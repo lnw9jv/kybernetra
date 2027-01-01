@@ -5,7 +5,7 @@ mod common;
 use gpui_kit::{
     Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use kybernetra::navigation::Scope;
 use kybernetra::session::{
     Failure, Received, Row, Session, Skipped, Ticket, Trouble, WatchUpdate, Why,
@@ -691,7 +691,8 @@ fn banner(session: &Session) -> Option<String> {
 #[test]
 fn a_time_has_its_date_only_on_another_day() {
     let now = common::now();
-    let at = |now: &Zoned, minutes: i64| clock(now.timestamp().as_second() + minutes * 60, now);
+    let at =
+        |now: &ZonedDateTime, minutes: i64| clock(now.timestamp().as_second() + minutes * 60, now);
     let is = |text: &str| Some(text.to_string());
     assert_eq!(at(&now, -25), is("14:05"));
     assert_eq!(at(&now, -(14 * 60 + 40)), is("2026-12-30 23:50"));
@@ -699,7 +700,7 @@ fn a_time_has_its_date_only_on_another_day() {
     assert_eq!(at(&now, 18 * 60 + 30), is("2027-01-01 09:00"));
     let midnight = now.start_of_day().unwrap();
     let early = Timestamp::from_second(midnight.timestamp().as_second() + 600).unwrap();
-    let early = early.to_zoned(now.time_zone().clone());
+    let early = early.to_zoned_datetime(now.time_zone().clone());
     assert_eq!(at(&early, -5), is("00:05"));
     assert_eq!(at(&early, -20), is("2026-12-30 23:50"));
     assert_eq!(clock(i64::MAX, &now), None);
@@ -761,7 +762,7 @@ fn a_live_table_says_no_time() {
     session.apply_list(list, WatchUpdate::Snapshot(vec![shared("orders")]));
     session.note_received(list, Received::from([(String::new(), common::RECEIVED)]));
     // Drawn at every frame, so it does not even ask for the time.
-    let unasked = || -> Zoned { panic!("asked for the time") };
+    let unasked = || -> ZonedDateTime { panic!("asked for the time") };
     assert_eq!(stale_banner(&session, unasked), None);
     session.refresh_list(session.origin().unwrap()).unwrap();
     assert_eq!(stale_banner(&session, unasked), None);

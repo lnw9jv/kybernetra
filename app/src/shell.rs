@@ -21,7 +21,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, WindowBackgroundAppearance, actions, canvas, div, point,
     prelude::FluentBuilder as _, px, relative, rgb, uniform_list,
 };
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use kybernetra::catalog::{Resource, suggestion_labels};
 use kybernetra::health::{Level, age};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
@@ -324,9 +324,9 @@ pub fn list_message(session: &Session) -> Option<String> {
 
 /// The local time of `at`, in Unix seconds, with its date unless that is today's.
 /// `now` has the time zone.
-pub fn clock(at: i64, now: &Zoned) -> Option<String> {
+pub fn clock(at: i64, now: &ZonedDateTime) -> Option<String> {
     let at = Timestamp::from_second(at).ok()?;
-    let at = at.to_zoned(now.time_zone().clone());
+    let at = at.to_zoned_datetime(now.time_zone().clone());
     let format = if at.date() == now.date() {
         "%H:%M"
     } else {
@@ -338,7 +338,7 @@ pub fn clock(at: i64, now: &Zoned) -> Option<String> {
 /// Shown while the rows are not being watched, with when their data last came. A
 /// dropped watch mentions last known rows only when there are some: it can drop
 /// before its first snapshot. `now` is asked only when there is a time to show.
-pub fn stale_banner(session: &Session, now: impl FnOnce() -> Zoned) -> Option<String> {
+pub fn stale_banner(session: &Session, now: impl FnOnce() -> ZonedDateTime) -> Option<String> {
     if let ListState::Partial { troubles, .. } = session.list() {
         return Some(partial_banner(session, troubles, &now()));
     }
@@ -383,7 +383,7 @@ pub fn stale_banner(session: &Session, now: impl FnOnce() -> Zoned) -> Option<St
 }
 
 /// Names each namespace in trouble, those with the same one and the same time together.
-fn partial_banner(session: &Session, troubles: &[Trouble], now: &Zoned) -> String {
+fn partial_banner(session: &Session, troubles: &[Trouble], now: &ZonedDateTime) -> String {
     let mut parts: Vec<(String, Vec<&str>)> = Vec::new();
     for trouble in troubles {
         let last = session.received(&trouble.namespace);
@@ -3290,7 +3290,7 @@ impl Shell {
         });
         let failed = matches!(self.session.catalog(), CatalogState::Failed(_))
             || matches!(self.session.list(), ListState::Failed(_));
-        let banner = stale_banner(&self.session, Zoned::now);
+        let banner = stale_banner(&self.session, ZonedDateTime::now);
         let selected = chosen.as_ref();
         let width = self.table_width(window);
         let nav = self.session.navigation();

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use jiff::tz::{TimeZone, offset};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use kybernetra::columns::{Column, Extra};
 use kybernetra::session::Row;
 use kybernetra_app::shell::Shell;
@@ -16,9 +16,9 @@ use kybernetra_cluster::{Connector, ContextEntry};
 pub const RECEIVED: i64 = 1_798_700_700;
 
 /// 2026-12-31 14:30 at +07:00.
-pub fn now() -> Zoned {
+pub fn now() -> ZonedDateTime {
     let at = Timestamp::from_second(RECEIVED + 25 * 60).expect("a time");
-    at.to_zoned(TimeZone::fixed(offset(7)))
+    at.to_zoned_datetime(TimeZone::fixed(offset(7)))
 }
 
 /// Opens the shell the way `main.rs` does, without choosing a context.
