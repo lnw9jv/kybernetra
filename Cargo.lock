@@ -4400,7 +4400,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "gpui-kit",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "kybernetra",
  "kybernetra-cluster",
  "kybernetra-terminal",
