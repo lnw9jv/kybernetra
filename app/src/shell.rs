@@ -497,6 +497,8 @@ pub struct Shell {
     row_highlight: Option<String>,
     /// The link Enter would follow in the details panel.
     link_highlight: Option<(Relation, ObjectRef)>,
+    /// Links followed to reach each earlier object, newest last.
+    link_trail: Vec<(Relation, ObjectRef)>,
     /// Only the rows in view are built, so a large table stays cheap.
     table_scroll: UniformListScrollHandle,
     details_scroll: ScrollHandle,
@@ -736,6 +738,7 @@ impl Shell {
             details_focus,
             row_highlight: None,
             link_highlight: None,
+            link_trail: Vec::new(),
             table_scroll: UniformListScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             selector_scroll: ScrollHandle::new(),
@@ -1271,10 +1274,14 @@ impl Shell {
     /// Shows the kind on screen in `scope`.
     pub fn choose_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.close_namespace_menu(window, cx);
+        let changed = self
+            .session
+            .navigation()
+            .is_some_and(|nav| nav.scope != scope);
         let origin = self.origin();
         let ticket = origin.and_then(|origin| self.session.choose_scope(origin, scope));
         if ticket.is_some() {
-            self.finish_selection(ticket, true, cx);
+            self.finish_selection(ticket, changed, cx);
             self.table_focus.focus(window, cx);
         }
     }
@@ -1444,6 +1451,7 @@ impl Shell {
     fn clear_highlights(&mut self) {
         self.row_highlight = None;
         self.link_highlight = None;
+        self.link_trail.clear();
         self.picker_return = None;
     }
 
@@ -1589,6 +1597,7 @@ impl Shell {
             if reset_highlights {
                 self.row_highlight = None;
                 self.link_highlight = None;
+                self.link_trail.clear();
             }
             self.start_list(ticket, cx);
         }
@@ -1609,6 +1618,7 @@ impl Shell {
             self.row_highlight = Some(uid);
             self.scroll_row.set(true);
             self.link_highlight = None;
+            self.link_trail.clear();
             self.scroll_details_to_top();
             self.start_detail(ticket, cx);
         }
@@ -1619,13 +1629,15 @@ impl Shell {
         &mut self,
         origin: Ticket,
         snapshot: DetailTicket,
+        relation: Relation,
         target: ObjectRef,
         cx: &mut Context<Self>,
     ) {
         let uid = target.uid.clone();
-        let Some(opened) = self.session.follow_link(origin, snapshot, target) else {
+        let Some(opened) = self.session.follow_link(origin, snapshot, target.clone()) else {
             return;
         };
+        self.link_trail.push((relation, target));
         self.row_highlight = Some(uid); // the table shows where the link led
         self.scroll_row.set(true);
         self.link_highlight = None;
@@ -1656,7 +1668,8 @@ impl Shell {
     pub fn back(&mut self, origin: Ticket, cx: &mut Context<Self>) -> Option<ObjectRef> {
         match self.session.back(origin)? {
             Back::Opened(opened) => {
-                self.link_highlight = None;
+                self.link_highlight = self.link_trail.pop();
+                self.scroll_link.set(self.link_highlight.is_some());
                 self.row_highlight = self.session.detail().map(|d| d.source().uid.clone());
                 self.scroll_row.set(true);
                 if let Some(list) = opened.list {
@@ -1851,10 +1864,11 @@ impl Shell {
     }
 
     fn link_confirm(&mut self, _: &ListConfirm, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(target) = self.highlighted_link().cloned() {
+        if let Some((relation, target)) = self.highlighted_pair().cloned() {
             self.open_link(
                 self.origin(),
                 self.session.shown_detail(),
+                relation,
                 target,
                 window,
                 cx,
@@ -1912,6 +1926,7 @@ impl Shell {
         &mut self,
         origin: Option<Ticket>,
         snapshot: Option<DetailTicket>,
+        relation: Relation,
         target: ObjectRef,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1920,7 +1935,7 @@ impl Shell {
             return;
         };
         let before = self.session.pending_detail();
-        self.follow_link(origin, snapshot, target, cx);
+        self.follow_link(origin, snapshot, relation, target, cx);
         // As in `open_row`: a refused click must not take the keys.
         if self.session.pending_detail() != before {
             self.details_focus.focus(window, cx);
@@ -1949,6 +1964,7 @@ impl Shell {
     fn left_details(&mut self, object: &ObjectRef, cx: &mut Context<Self>) {
         self.detail_task = None;
         self.link_highlight = None;
+        self.link_trail.clear();
         self.row_highlight = Some(object.uid.clone());
         self.scroll_row.set(true);
         cx.notify();
@@ -3590,6 +3606,7 @@ impl Shell {
                     _ => "link",
                 };
                 let click_target = (**target).clone();
+                let click_relation = *relation;
                 let is_highlighted =
                     highlighted.is_some_and(|(r, t)| r == relation && t == &**target);
                 div()
@@ -3618,7 +3635,14 @@ impl Shell {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.swallowed_click() {
-                            this.open_link(origin, snapshot, click_target.clone(), window, cx);
+                            this.open_link(
+                                origin,
+                                snapshot,
+                                click_relation,
+                                click_target.clone(),
+                                window,
+                                cx,
+                            );
                         }
                     }))
                     .into_any_element()

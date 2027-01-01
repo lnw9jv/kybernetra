@@ -15,7 +15,7 @@ use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Received, Skipped, WatchUpdate};
 use kybernetra::topology::{
     Endpoint, EndpointLink, EndpointTarget, Facts, Input, Issue, IssueKind, Kind, ObjectRef,
-    PodFacts, Relation, Snapshot, TopologyError, mounted_config_maps,
+    PodFacts, Relation, Snapshot, TopologyError, claim_uses, controls, mounted_config_maps,
 };
 
 pub mod kube;
@@ -63,13 +63,13 @@ fn issue(target: Option<String>, kind: IssueKind) -> Issue {
     Issue { target, kind }
 }
 
-fn mount_targets(pod: &PodFacts) -> (Vec<String>, Vec<Issue>) {
+/// Names worth a GET, and an issue for each that is empty or invalid.
+fn valid_targets(names: impl Iterator<Item = String>) -> (Vec<String>, Vec<Issue>) {
     let mut issues = Vec::new();
-    let names = mounted_config_maps(pod)
-        .into_keys()
+    let names = names
         .filter(|name| {
             // The API server does not validate references, and kube puts the name
-            // into the URL unencoded: only GET what a ConfigMap can be called.
+            // into the URL unencoded: only GET what the kind can be called.
             let kind = match name.as_str() {
                 "" => IssueKind::MissingName,
                 name if is_subdomain(name) => return true,
@@ -80,6 +80,35 @@ fn mount_targets(pod: &PodFacts) -> (Vec<String>, Vec<Issue>) {
         })
         .collect();
     (names, issues)
+}
+
+fn mount_targets(pod: &PodFacts) -> (Vec<String>, Vec<Issue>) {
+    valid_targets(mounted_config_maps(pod).into_keys())
+}
+
+fn claim_targets(pod: &PodFacts) -> (Vec<String>, Vec<Issue>) {
+    valid_targets(claim_uses(pod).into_keys())
+}
+
+/// The claims branch, by way of `input`, so that a claim without a UID is
+/// `MissingUid` and nothing more. A claim with an ephemeral reference that `source` does not
+/// control adds `NotOwned` with its name. It stays a candidate: `resolve` decides
+/// whether a direct reference links it.
+fn claims(source: &Facts, found: Vec<Facts>, issues: Vec<Issue>) -> Input {
+    let mut branch = input(Relation::Claims, found, issues);
+    let uses = source.pod.as_ref().map(claim_uses).unwrap_or_default();
+    for candidate in &branch.candidates {
+        let ephemeral = uses
+            .get(&candidate.object.name)
+            .is_some_and(|use_| use_.ephemeral.is_some());
+        if ephemeral && !controls(&source.object, candidate) {
+            branch.issues.push(issue(
+                Some(candidate.object.name.clone()),
+                IssueKind::NotOwned,
+            ));
+        }
+    }
+    branch
 }
 
 /// What to report for a mounted ConfigMap that is not there.
@@ -241,6 +270,7 @@ pub(crate) fn endpoints(namespace: &str, catalog: &[Resource], endpoints: Vec<En
                     addresses: merged.addresses.into_iter().collect(),
                     ready,
                 }),
+                claim: None,
             });
         }
     }
@@ -276,6 +306,7 @@ fn owned_by(source: &Facts, catalog: &[Resource]) -> Option<Input> {
                 pod: None,
                 service_selector: None,
                 endpoint: None,
+                claim: None,
             }),
             _ => {
                 let target = clean(&format!("{} {}", owner.kind, owner.name));
