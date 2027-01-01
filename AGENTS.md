@@ -146,7 +146,11 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   or the target is not a Pod), reports missing name/UID alongside that note,
   says `No endpoints` when none are selected, and says so when the list is
   refused or unavailable; a ConfigMap panel still shows only where you came
-  from and its owner. Other kinds do not open from their table. Events are part of the snapshot
+  from and its owner. A Pod's PersistentVolumeClaims are read by name,
+  including those no container mounts; a claim of an ephemeral volume links
+  only if the Pod is its controller. Claims are read after Services, so a slow
+  claim costs no other relationship. Why one is Pending is in the claim's own
+  Events, never inferred. Other kinds do not open from their table. Events are part of the snapshot
   (`kybernetra::events`), read together with the relationships and matched by UID,
   for a static Pod by the one in its mirror annotation. Refused Events are said to be
   so and hide nothing else. An Event's message may quote a container: keep it out of
@@ -170,8 +174,9 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
     `c` copies the name, namespace or UID of the highlighted row. Clearing a filter and
     opening a row take a key pressed anew (`Shell::key_repeats`), whatever it closed.
   - Details: Up/Down highlight a link; Enter or a click follows it; Escape
-    goes Back (an open picker closes first); `r` refreshes; Page Up/Page Down
-    scroll, as the arrows stop at the last link.
+    goes Back (an open picker closes first) and highlights the link it came
+    through; `r` refreshes; Page Up/Page Down scroll, as the arrows stop at
+    the last link.
   - Tab and Shift-Tab move between the table and the details panel.
     Only the side that has the keys shows an accented highlight. `cmd-q` quits.
   - `cmd-w` in the table or the panel closes the panel, however long the trail.

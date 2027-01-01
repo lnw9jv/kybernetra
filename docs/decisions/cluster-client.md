@@ -348,6 +348,17 @@ type comes from `k8s_openapi::serde_json`, which the crate already depends on.
   slices are kept; an absent or null `endpoints` is empty. An empty branch says
   `No endpoints`; refused or failed lists report their issue and never
   `No endpoints`. Pod → Service `SelectedBy` still uses Service selectors.
+- **Volume claims.** A Pod's PersistentVolumeClaims are read by name,
+  including claims no container mounts, one GET per distinct valid DNS-subdomain
+  name with the existing retry policy. Metadata alone has no phase, so each
+  claim is read in full and reduced at once to identity, labels, owners, the
+  controller UID and state; annotations and the rest are dropped. `status.phase`
+  is kept, or `Terminating` when `metadata.deletionTimestamp` is set; absent is
+  unknown. A 403 is that name's alone, as for ConfigMaps. An ephemeral volume's
+  claim links only when it is in the Pod's namespace and its `controller: true`
+  owner reference has the Pod's UID, as Kubernetes decides it; otherwise it is
+  a `NotOwned` conflict. Claims are read after Services because they share the
+  same deadline.
 - **Object identity.** A row without a UID uses namespace/name only for table
   display. An Apply replaces the previous row at the same namespace and name
   even if its key changes. Delete matches only the event key so an old UID

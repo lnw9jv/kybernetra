@@ -592,6 +592,7 @@ mod detail {
             pod: None,
             service_selector: None,
             endpoint: None,
+            claim: None,
         }
     }
     /// `snapshot` with one Event of that reason.

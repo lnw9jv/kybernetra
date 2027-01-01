@@ -210,6 +210,7 @@ fn services(
                     "checkout".to_string(),
                 )])),
                 endpoint: None,
+                claim: None,
             }
         })
         .collect()
@@ -566,7 +567,7 @@ async fn another_object_starts_at_the_top_of_the_details(cx: &mut TestAppContext
         let snapshot = shell.session().shown_detail().expect("snapshot");
         let links = kybernetra_app::topology::links(shell.session().detail().expect("panel"));
         scrolled(shell);
-        shell.follow_link(origin, snapshot, links[0].1.clone(), cx);
+        shell.follow_link(origin, snapshot, links[0].0, links[0].1.clone(), cx);
         assert_eq!(shell.details_scroll().offset().y, px(0.), "followed");
     });
     cx.run_until_parked();
