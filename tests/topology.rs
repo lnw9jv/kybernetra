@@ -1,11 +1,12 @@
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kybernetra::catalog::Resource;
 use kybernetra::topology::{
-    Branch, ContainerKind, EndpointLink, Evidence, Facts, Input, Issue, IssueKind, Mount,
-    ObjectRef, Owner, PodFacts, Relation, Snapshot, mounted_config_maps, resolve,
+    Branch, ClaimFacts, ClaimLink, ClaimRef, ContainerKind, EndpointLink, Evidence, Facts, Input,
+    Issue, IssueKind, Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot, claim_uses, controls,
+    is_claim, mounted_config_maps, resolve,
 };
 
 fn kind(group: &str, kind: &str, plural: &str) -> Resource {
@@ -25,6 +26,9 @@ fn services() -> Resource {
 }
 fn configmaps() -> Resource {
     kind("", "ConfigMap", "configmaps")
+}
+fn claims() -> Resource {
+    kind("", "PersistentVolumeClaim", "persistentvolumeclaims")
 }
 
 fn obj(resource: Resource, ns: &str, name: &str, uid: &str) -> ObjectRef {
@@ -49,6 +53,7 @@ fn facts(object: ObjectRef) -> Facts {
         pod: None,
         service_selector: None,
         endpoint: None,
+        claim: None,
     }
 }
 fn owner(name: &str, uid: &str, group: &str, kind: &str) -> Owner {
@@ -272,6 +277,7 @@ fn pod_with(volumes: &[(&str, &str)], mounts: Vec<Mount>) -> Facts {
                 .map(|(v, c)| (v.to_string(), c.split(',').map(String::from).collect()))
                 .collect(),
             optional_config_maps: Default::default(),
+            claims_by_volume: Default::default(),
             mounts,
             state: None,
             annotations: vec![],
@@ -281,6 +287,226 @@ fn pod_with(volumes: &[(&str, &str)], mounts: Vec<Mount>) -> Facts {
 }
 fn configmap(name: &str, uid: &str) -> Facts {
     facts(obj(configmaps(), "payments", name, uid))
+}
+
+fn claim_facts(
+    namespace: &str,
+    name: &str,
+    uid: &str,
+    state: &str,
+    controller: Option<&str>,
+) -> Facts {
+    Facts {
+        claim: Some(ClaimFacts {
+            state: state.into(),
+            controller: controller.map(Into::into),
+        }),
+        ..facts(obj(claims(), namespace, name, uid))
+    }
+}
+
+fn pod_with_claims(volumes: &[(&str, &str, bool)], mounts: Vec<Mount>) -> Facts {
+    Facts {
+        labels: map(&[("app", "checkout")]),
+        pod: Some(PodFacts {
+            claims_by_volume: volumes
+                .iter()
+                .map(|(volume, name, ephemeral)| {
+                    (
+                        volume.to_string(),
+                        ClaimRef {
+                            name: name.to_string(),
+                            ephemeral: *ephemeral,
+                        },
+                    )
+                })
+                .collect(),
+            mounts,
+            ..Default::default()
+        }),
+        ..facts(obj(pods(), "payments", "checkout-1-abcde", "p1"))
+    }
+}
+
+#[test]
+fn a_claim_links_with_its_state_and_every_path() {
+    let pod = pod_with_claims(
+        &[("data", "shared", false), ("again", "shared", false)],
+        vec![
+            mount("app", ContainerKind::Regular, "data", "/data"),
+            mount("app", ContainerKind::Regular, "again", "/again"),
+        ],
+    );
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![input(
+            Relation::Claims,
+            vec![claim_facts("payments", "shared", "pvc1", "Bound", None)],
+        )],
+        events: Default::default(),
+    });
+    assert_eq!(names(&branches[0]), vec![("shared", "pvc1")]);
+    assert_eq!(
+        branches[0].links[0].evidence,
+        Evidence::Claim(ClaimLink {
+            state: "Bound".into(),
+            paths: BTreeSet::from(["/again".into(), "/data".into()]),
+        })
+    );
+}
+
+#[test]
+fn a_claim_nothing_mounts_is_still_used() {
+    let pod = pod_with_claims(&[("idle", "data", false)], vec![]);
+    let uses = claim_uses(pod.pod.as_ref().unwrap());
+    assert_eq!(uses["data"].direct, Some(BTreeSet::new()));
+    assert_eq!(uses["data"].ephemeral, None);
+
+    let branches = resolve(&Snapshot {
+        source: pod,
+        inputs: vec![input(
+            Relation::Claims,
+            vec![claim_facts("payments", "data", "pvc1", "Pending", None)],
+        )],
+        events: Default::default(),
+    });
+    assert_eq!(names(&branches[0]), vec![("data", "pvc1")]);
+}
+
+#[test]
+fn a_direct_and_an_ephemeral_reference_are_judged_apart() {
+    let volumes = [("direct", "shared", false), ("scratch", "shared", true)];
+    let mounts = vec![
+        mount("app", ContainerKind::Regular, "direct", "/data"),
+        mount("app", ContainerKind::Regular, "scratch", "/scratch"),
+    ];
+    let controlled = resolve(&Snapshot {
+        source: pod_with_claims(&volumes, mounts.clone()),
+        inputs: vec![input(
+            Relation::Claims,
+            vec![claim_facts(
+                "payments",
+                "shared",
+                "pvc1",
+                "Bound",
+                Some("p1"),
+            )],
+        )],
+        events: Default::default(),
+    });
+    assert_eq!(
+        controlled[0].links[0].evidence,
+        Evidence::Claim(ClaimLink {
+            state: "Bound".into(),
+            paths: BTreeSet::from(["/data".into(), "/scratch".into()]),
+        })
+    );
+
+    let uncontrolled = resolve(&Snapshot {
+        source: pod_with_claims(&volumes, mounts),
+        inputs: vec![input(
+            Relation::Claims,
+            vec![claim_facts("payments", "shared", "pvc1", "Bound", None)],
+        )],
+        events: Default::default(),
+    });
+    assert_eq!(
+        uncontrolled[0].links[0].evidence,
+        Evidence::Claim(ClaimLink {
+            state: "Bound".into(),
+            paths: BTreeSet::from(["/data".into()]),
+        })
+    );
+
+    let ephemeral_only = resolve(&Snapshot {
+        source: pod_with_claims(
+            &[("scratch", "shared", true)],
+            vec![mount("app", ContainerKind::Regular, "scratch", "/scratch")],
+        ),
+        inputs: vec![input(
+            Relation::Claims,
+            vec![claim_facts("payments", "shared", "pvc1", "Bound", None)],
+        )],
+        events: Default::default(),
+    });
+    assert!(ephemeral_only[0].links.is_empty());
+}
+
+#[test]
+fn only_the_controller_in_the_same_namespace_controls() {
+    let pod = obj(pods(), "payments", "checkout-1-abcde", "p1");
+    let claim = |namespace: &str, controller: Option<&str>| {
+        claim_facts(namespace, "shared", "pvc1", "Bound", controller)
+    };
+    assert!(controls(&pod, &claim("payments", Some("p1"))));
+    assert!(!controls(&pod, &claim("payments", Some("other"))));
+    assert!(!controls(&pod, &claim("payments", None)));
+    assert!(!controls(&pod, &claim("other", Some("p1"))));
+
+    let empty_pod = obj(pods(), "payments", "checkout-1-abcde", "");
+    assert!(!controls(&empty_pod, &claim("payments", Some(""))));
+}
+
+#[test]
+fn claims_link_only_from_a_pod_to_a_claim() {
+    let candidate = claim_facts("payments", "shared", "pvc1", "Bound", None);
+    let pod = pod_with_claims(&[("data", "shared", false)], vec![]);
+
+    let wrong_target = Facts {
+        claim: candidate.claim.clone(),
+        ..configmap("shared", "c1")
+    };
+    let wrong_group = Facts {
+        object: obj(
+            kind(
+                "example.com",
+                "PersistentVolumeClaim",
+                "persistentvolumeclaims",
+            ),
+            "payments",
+            "shared",
+            "pvc2",
+        ),
+        ..candidate.clone()
+    };
+    let branches = resolve(&Snapshot {
+        source: pod.clone(),
+        inputs: vec![input(
+            Relation::Claims,
+            vec![wrong_target, wrong_group, candidate.clone()],
+        )],
+        events: Default::default(),
+    });
+    assert_eq!(names(&branches[0]), vec![("shared", "pvc1")]);
+
+    let service = facts(obj(services(), "payments", "checkout", "s1"));
+    let branches = resolve(&Snapshot {
+        source: service,
+        inputs: vec![input(Relation::Claims, vec![candidate])],
+        events: Default::default(),
+    });
+    assert!(branches[0].links.is_empty());
+    assert!(is_claim(&claims()));
+}
+
+#[test]
+fn claim_evidence_says_state_and_use() {
+    let text = |state: &str, paths: &[&str]| {
+        ClaimLink {
+            state: state.into(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        }
+        .text()
+    };
+    assert_eq!(
+        text("Bound", &["/data", "/dev/xvda"]),
+        "Bound, used at /data, /dev/xvda"
+    );
+    assert_eq!(
+        text("Pending", &[]),
+        "Pending, not mounted by any container"
+    );
+    assert_eq!(text("", &["/data"]), "state unknown, used at /data");
 }
 
 #[test]
