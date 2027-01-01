@@ -808,3 +808,104 @@ fn the_demo_shows_every_level() {
     }
     assert_eq!(waiting, 2);
 }
+
+#[test]
+fn contexts_on_one_mock_cluster_share_its_identity() {
+    use kybernetra::cluster::{ClusterId, EndpointId, Identity};
+
+    let identity = Identity::Known {
+        cluster: ClusterId::new("uid-1"),
+        endpoint: EndpointId::new("sha256:one"),
+    };
+    let cluster = MockCluster::new(vec![]);
+    cluster.set_identity(identity.clone());
+    let mut connector = MockConnector::new();
+    let a = entry("a", Source::Demo);
+    let b = entry("b", Source::Demo);
+    connector.add(&a, cluster.clone());
+    connector.add(&b, cluster.clone());
+    let first = block_on(kybernetra_cluster::Connector::connect(&connector, &a)).unwrap();
+    let second = block_on(kybernetra_cluster::Connector::connect(&connector, &b)).unwrap();
+    assert_eq!(block_on(first.identity()), identity);
+    assert_eq!(block_on(second.identity()), identity);
+
+    let other_identity = Identity::Known {
+        cluster: ClusterId::new("uid-2"),
+        endpoint: EndpointId::new("sha256:two"),
+    };
+    let other = MockCluster::new(vec![]);
+    other.set_identity(other_identity.clone());
+    let mut other_connector = MockConnector::new();
+    let c = entry("c", Source::Demo);
+    other_connector.add(&c, other);
+    let third = block_on(kybernetra_cluster::Connector::connect(&other_connector, &c)).unwrap();
+    assert_eq!(block_on(third.identity()), other_identity);
+    assert_ne!(identity, other_identity);
+}
+
+#[test]
+fn a_mock_cluster_that_was_not_named_is_unclear() {
+    let (_, backend) = connected();
+    assert_eq!(
+        block_on(backend.identity()),
+        kybernetra::cluster::Identity::Unclear(kybernetra_cluster::UNKNOWN_TEXT)
+    );
+}
+
+#[test]
+fn a_context_can_move_to_a_known_cluster() {
+    use kybernetra::cluster::{ClusterId, EndpointId, Identity};
+
+    let context = entry("ctx", Source::Kubeconfig);
+    let first = MockCluster::new(vec![]);
+    let first_identity = Identity::Known {
+        cluster: ClusterId::new("uid-a"),
+        endpoint: EndpointId::new("sha256:one"),
+    };
+    first.set_identity(first_identity.clone());
+    let second = MockCluster::new(vec![]);
+    let second_identity = Identity::Known {
+        cluster: ClusterId::new("uid-b"),
+        endpoint: EndpointId::new("sha256:two"),
+    };
+    second.set_identity(second_identity.clone());
+
+    let mut before = MockConnector::new();
+    before.add(&context, first);
+    let mut after = MockConnector::new();
+    after.add(&context, second);
+
+    let a = block_on(kybernetra_cluster::Connector::connect(&before, &context)).unwrap();
+    let b = block_on(kybernetra_cluster::Connector::connect(&after, &context)).unwrap();
+    assert_eq!(block_on(a.identity()), first_identity);
+    assert_eq!(block_on(b.identity()), second_identity);
+}
+
+#[test]
+fn demo_clusters_are_known_and_distinct() {
+    use kybernetra::cluster::{ClusterId, EndpointId, Identity};
+
+    let (contexts, connector) = demo();
+    let mut clusters = Vec::new();
+    for context in &contexts {
+        let backend =
+            block_on(kybernetra_cluster::Connector::connect(&connector, context)).unwrap();
+        let Identity::Known { cluster, endpoint } = block_on(backend.identity()) else {
+            panic!("demo cluster {} must be known", context.name);
+        };
+        assert_eq!(endpoint, EndpointId::new(cluster.as_str()));
+        assert!(
+            cluster.as_str().contains(':'),
+            "a real UID cannot hold a colon: {}",
+            cluster.as_str()
+        );
+        clusters.push(cluster);
+    }
+    assert_eq!(
+        clusters,
+        [
+            ClusterId::new("demo:staging"),
+            ClusterId::new("demo:mock-slow")
+        ]
+    );
+}

@@ -271,6 +271,10 @@ credentials are used, as is a changed namespace unless you picked one or all, bu
 another server or CA, as a recreated local cluster does, or changes its proxy
 or TLS settings, needs an app restart.
 
+A cluster is told by `Backend::identity` (`docs/decisions/cluster-identity.md`),
+never by the name of a context or cluster entry, nor by its URL. Treat
+`Unclear` as read-only.
+
 Run these checks from the workspace root as applicable.
 
 ```sh

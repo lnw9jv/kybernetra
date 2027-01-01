@@ -13,6 +13,7 @@ use futures::{FutureExt, StreamExt};
 use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
+use kybernetra::cluster::{ClusterId, EndpointId, Identity};
 use kybernetra::columns::{Column, Extra};
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
@@ -64,6 +65,8 @@ struct State {
     offline: HashMap<(Key, Option<String>), Option<String>>,
     /// The namespace the next connections report, as an edited kubeconfig would.
     namespace: Option<String>,
+    /// What connections report for [`Backend::identity`]. Unset is `Unclear`.
+    identity: Option<Identity>,
     watchers: Vec<Watcher>,
     reject_auth: usize,
     hold: Option<oneshot::Receiver<()>>,
@@ -302,6 +305,12 @@ impl MockCluster {
     /// context was moved would.
     pub fn move_namespace(&self, namespace: &str) {
         self.state().namespace = Some(namespace.into());
+    }
+
+    /// What [`Backend::identity`] reports from now on. Unset is
+    /// `Unclear(UNKNOWN_TEXT)`.
+    pub fn set_identity(&self, identity: Identity) {
+        self.state().identity = Some(identity);
     }
 
     /// Open watches of this kind are refused further updates and end.
@@ -1033,6 +1042,15 @@ impl Backend for MockCluster {
         self.state().namespace.clone()
     }
 
+    fn identity(&self) -> BoxFuture<'static, Identity> {
+        let identity = self
+            .state()
+            .identity
+            .clone()
+            .unwrap_or(Identity::Unclear(crate::UNKNOWN_TEXT));
+        future::ready(identity).boxed()
+    }
+
     fn watch_timed(
         &self,
         resource: &Resource,
@@ -1676,6 +1694,15 @@ fn demo_context(name: &str) -> ContextEntry {
     }
 }
 
+/// A real UID never holds a colon, so a demo cluster cannot collide with one.
+fn demo_identity(name: &str) -> Identity {
+    let id = format!("demo:{name}");
+    Identity::Known {
+        cluster: ClusterId::new(id.clone()),
+        endpoint: EndpointId::new(id),
+    }
+}
+
 const HOUR: u64 = 3_600;
 
 const fn workload(
@@ -1844,6 +1871,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     ];
 
     let staging = MockCluster::new(staging_catalog.clone());
+    staging.set_identity(demo_identity("staging"));
     fill(&staging, &staging_catalog, &other_rows);
     demo_nodes(&staging, &staging_catalog);
     let workloads = STAGING;
@@ -1867,6 +1895,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     let mut slow_catalog = staging_catalog;
     slow_catalog.push(slow_widgets);
     let slow = MockCluster::new(slow_catalog.clone());
+    slow.set_identity(demo_identity("mock-slow"));
     slow.delay(Duration::from_secs(3));
     // Every row in the table opens, and `slow-checkout` leads on to its own
     // ReplicaSet, Pod, ConfigMap and Service.
