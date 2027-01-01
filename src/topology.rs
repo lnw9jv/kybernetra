@@ -52,11 +52,62 @@ pub struct PodFacts {
     pub config_maps_by_volume: BTreeMap<String, Vec<String>>,
     /// The names every reference marks `optional`: the Pod runs without them.
     pub optional_config_maps: BTreeSet<String>,
+    /// Volume name to the PersistentVolumeClaim it names.
+    pub claims_by_volume: BTreeMap<String, ClaimRef>,
     pub mounts: Vec<Mount>,
     /// `None` when the status could not be read.
     pub state: Option<PodState>,
     /// Sorted by key. A value may hold a secret.
     pub annotations: Vec<(String, Quoted)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimRef {
+    pub name: String,
+    /// Made by the cluster for a generic ephemeral volume of this Pod.
+    pub ephemeral: bool,
+}
+
+/// How a Pod uses one claim. Each is `None` without such a volume, and otherwise
+/// the mount and device paths, which are empty when no container uses it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaimUse {
+    pub direct: Option<BTreeSet<String>>,
+    pub ephemeral: Option<BTreeSet<String>>,
+}
+
+/// What is kept of a claim that was read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaimFacts {
+    /// Empty when the server did not say.
+    pub state: String,
+    /// UID of the owner reference with `controller: true`, if there is one.
+    pub controller: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimLink {
+    /// Empty when the server did not say.
+    pub state: String,
+    pub paths: BTreeSet<String>,
+}
+
+impl ClaimLink {
+    pub fn text(&self) -> String {
+        let state = if self.state.is_empty() {
+            "state unknown"
+        } else {
+            &self.state
+        };
+        if self.paths.is_empty() {
+            format!("{state}, not mounted by any container")
+        } else {
+            format!(
+                "{state}, used at {}",
+                self.paths.iter().cloned().collect::<Vec<_>>().join(", ")
+            )
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,12 +163,14 @@ pub struct Facts {
     pub pod: Option<PodFacts>,
     pub service_selector: Option<BTreeMap<String, String>>,
     pub endpoint: Option<EndpointLink>,
+    pub claim: Option<ClaimFacts>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relation {
     Owns,
     Mounts,
+    Claims,
     SelectedBy,
     OwnedBy,
     Endpoints,
@@ -136,6 +189,8 @@ pub enum IssueKind {
     Transient,
     /// An owner that cannot be opened from here, named but not linked.
     NotLinked,
+    /// An ephemeral volume's claim is not controlled by this Pod.
+    NotOwned,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +218,7 @@ pub struct Snapshot {
 pub enum Evidence {
     Owner(Owner),
     Mounts(Vec<Mount>),
+    Claim(ClaimLink),
     Selector(BTreeMap<String, String>),
     Endpoint(EndpointLink),
 }
@@ -269,6 +325,48 @@ fn is_config_map(r: &Resource) -> bool {
     Kind::of(r) == Some(Kind::ConfigMap)
 }
 
+/// The core/v1 PersistentVolumeClaim, by exact identity as in `Kind::matches`.
+pub fn is_claim(r: &Resource) -> bool {
+    r.namespaced
+        && r.group.is_empty()
+        && r.version == "v1"
+        && r.plural == "persistentvolumeclaims"
+        && r.kind == "PersistentVolumeClaim"
+}
+
+/// Whether `claim` was made for an ephemeral volume of `pod`: same namespace, and
+/// `pod` is its controller. An empty UID matches nothing.
+pub fn controls(pod: &ObjectRef, claim: &Facts) -> bool {
+    !pod.uid.is_empty()
+        && claim.object.namespace == pod.namespace
+        && claim
+            .claim
+            .as_ref()
+            .and_then(|claim| claim.controller.as_deref())
+            == Some(pod.uid.as_str())
+}
+
+/// By claim name. Unlike ConfigMaps, claims nothing mounts are included.
+pub fn claim_uses(pod: &PodFacts) -> BTreeMap<String, ClaimUse> {
+    let mut out: BTreeMap<String, ClaimUse> = BTreeMap::new();
+    for (volume, claim) in &pod.claims_by_volume {
+        let paths: BTreeSet<String> = pod
+            .mounts
+            .iter()
+            .filter(|mount| &mount.volume == volume)
+            .map(|mount| mount.path.clone())
+            .collect();
+        let use_ = out.entry(claim.name.clone()).or_default();
+        let slot = if claim.ephemeral {
+            &mut use_.ephemeral
+        } else {
+            &mut use_.direct
+        };
+        slot.get_or_insert_with(BTreeSet::new).extend(paths);
+    }
+    out
+}
+
 /// ConfigMap name to the sorted mounts that reach it. Volumes nothing mounts
 /// are left out, so the fetch plan issues no GET for them.
 pub fn mounted_config_maps(pod: &PodFacts) -> BTreeMap<String, Vec<Mount>> {
@@ -301,6 +399,11 @@ pub fn resolve(snapshot: &Snapshot) -> Vec<Branch> {
                 .as_ref()
                 .filter(|_| input.relation == Relation::Mounts)
                 .map(mounted_config_maps);
+            let claims = source
+                .pod
+                .as_ref()
+                .filter(|_| input.relation == Relation::Claims)
+                .map(claim_uses);
             let mut links: Vec<Link> = input
                 .candidates
                 .iter()
@@ -311,7 +414,7 @@ pub fn resolve(snapshot: &Snapshot) -> Vec<Branch> {
                         && !c.object.uid.is_empty()
                         && c.object.namespace == source.object.namespace
                 })
-                .filter_map(|c| link(source, input.relation, c, mounts.as_ref()))
+                .filter_map(|c| link(source, input.relation, c, mounts.as_ref(), claims.as_ref()))
                 .collect();
             links.sort_by(|a, b| {
                 (&a.target.name, &a.target.uid).cmp(&(&b.target.name, &b.target.uid))
@@ -330,6 +433,7 @@ fn link(
     relation: Relation,
     c: &Facts,
     mounts: Option<&BTreeMap<String, Vec<Mount>>>,
+    claims: Option<&BTreeMap<String, ClaimUse>>,
 ) -> Option<Link> {
     let s = &source.object;
     let evidence = match relation {
@@ -348,6 +452,31 @@ fn link(
                 return None;
             }
             Evidence::Mounts(mounts?.get(&c.object.name)?.clone())
+        }
+        Relation::Claims => {
+            if !is_pod(&s.resource) || !is_claim(&c.object.resource) {
+                return None;
+            }
+            let uses = claims?.get(&c.object.name)?;
+            let mut paths = BTreeSet::new();
+            let mut referenced = false;
+            if let Some(direct) = &uses.direct {
+                paths.extend(direct.iter().cloned());
+                referenced = true;
+            }
+            if controls(s, c)
+                && let Some(ephemeral) = &uses.ephemeral
+            {
+                paths.extend(ephemeral.iter().cloned());
+                referenced = true;
+            }
+            if !referenced {
+                return None;
+            }
+            Evidence::Claim(ClaimLink {
+                state: c.claim.as_ref()?.state.clone(),
+                paths,
+            })
         }
         Relation::SelectedBy => {
             if !is_pod(&s.resource) || !is_service(&c.object.resource) {

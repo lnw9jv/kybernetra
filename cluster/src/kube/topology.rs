@@ -23,8 +23,8 @@ use kybernetra::logs::clean;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
-    ContainerKind, Endpoint, EndpointTarget, Facts, Input, IssueKind, Kind, Mount, ObjectRef,
-    Owner, PodFacts, Relation, Snapshot, TopologyError,
+    ClaimFacts, ClaimRef, ContainerKind, Endpoint, EndpointTarget, Facts, Input, Issue, IssueKind,
+    Kind, Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot, TopologyError, is_claim,
 };
 
 use super::discovery::retried;
@@ -166,6 +166,7 @@ fn facts(resource: &Resource, namespace: &str, meta: &ObjectMeta) -> Facts {
         pod: None,
         service_selector: None,
         endpoint: None,
+        claim: None,
     }
 }
 
@@ -218,10 +219,10 @@ const CONTAINERS: [(&str, &str, ContainerKind); 3] = [
     ),
 ];
 
-/// ConfigMap volumes, the mounts that reach them, and the state of the Pod. Its
-/// annotations are in the metadata, which is not in `pod`.
+/// ConfigMap and claim volumes, the mounts that reach them, and the state of the
+/// Pod. Its annotations are in the metadata, which is not in `pod`.
 /// Everything else in it (env, commands, Secret volumes) is dropped here.
-fn pod_facts(pod: &Value) -> PodFacts {
+fn pod_facts(name: &str, pod: &Value) -> PodFacts {
     let spec = &pod["spec"];
     let (mut optional, mut required) = (BTreeSet::new(), BTreeSet::new());
     let config_maps_by_volume: BTreeMap<String, Vec<String>> = spec["volumes"]
@@ -244,21 +245,56 @@ fn pod_facts(pod: &Value) -> PodFacts {
             Some((v["name"].as_str()?.into(), names)).filter(|(_, names)| !names.is_empty())
         })
         .collect();
+    let claims_by_volume: BTreeMap<String, ClaimRef> = spec["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let volume = v["name"].as_str()?.to_string();
+            let (claim_name, ephemeral) = if v["persistentVolumeClaim"].is_object() {
+                (
+                    v["persistentVolumeClaim"]["claimName"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    false,
+                )
+            } else if v["ephemeral"].is_object() {
+                (format!("{name}-{volume}"), true)
+            } else {
+                return None;
+            };
+            Some((
+                volume,
+                ClaimRef {
+                    name: claim_name,
+                    ephemeral,
+                },
+            ))
+        })
+        .collect();
     let mut mounts = Vec::new();
     for (field, _, container_kind) in CONTAINERS {
         for container in spec[field].as_array().into_iter().flatten() {
             let container_name = container["name"].as_str().unwrap_or_default();
-            for mount in container["volumeMounts"].as_array().into_iter().flatten() {
-                let Some(volume) = mount["name"].as_str() else {
-                    continue;
-                };
-                if config_maps_by_volume.contains_key(volume) {
-                    mounts.push(Mount {
-                        container: container_name.into(),
-                        container_kind,
-                        volume: volume.into(),
-                        path: mount["mountPath"].as_str().unwrap_or_default().into(),
-                    });
+            for (list, path_field) in [
+                ("volumeMounts", "mountPath"),
+                ("volumeDevices", "devicePath"),
+            ] {
+                for entry in container[list].as_array().into_iter().flatten() {
+                    let Some(volume) = entry["name"].as_str() else {
+                        continue;
+                    };
+                    if config_maps_by_volume.contains_key(volume)
+                        || claims_by_volume.contains_key(volume)
+                    {
+                        mounts.push(Mount {
+                            container: container_name.into(),
+                            container_kind,
+                            volume: volume.into(),
+                            path: entry[path_field].as_str().unwrap_or_default().into(),
+                        });
+                    }
                 }
             }
         }
@@ -266,6 +302,7 @@ fn pod_facts(pod: &Value) -> PodFacts {
     PodFacts {
         config_maps_by_volume,
         optional_config_maps: &optional - &required,
+        claims_by_volume,
         mounts,
         state: pod_state(pod),
         annotations: vec![],
@@ -446,6 +483,47 @@ async fn owns(
     Ok(input(Relation::Owns, candidates, issues))
 }
 
+/// One `call` per name, with its retries. `project` gets the name asked for and may
+/// turn an answer into an issue. That, like a refusal, is that name's alone; an
+/// outage ends the loop.
+async fn named<T, Fut>(
+    deadline: Instant,
+    action: &str,
+    names: Vec<String>,
+    issues: &mut Vec<Issue>,
+    get: impl Fn(String) -> Fut,
+    project: impl Fn(&str, T) -> Result<Facts, Issue>,
+    missing: impl Fn(String) -> Issue,
+) -> Result<Vec<Facts>, Failure>
+where
+    Fut: Future<Output = Result<Option<T>, Error>>,
+{
+    let mut candidates = Vec::new();
+    // shortcut: sequential GETs; fetch concurrently if Pods use many ConfigMaps or claims.
+    for name in names {
+        let get = || get(name.clone());
+        match call(deadline, REQUEST_TIMEOUT, action, get).await {
+            Ok(Some(found)) => match project(&name, found) {
+                Ok(fact) => candidates.push(fact),
+                Err(issue_) => issues.push(issue_),
+            },
+            Ok(None) => issues.push(missing(name)),
+            Err(failed) => {
+                let kind = failed.issue()?;
+                // RBAC can allow one object and deny another, so a denial is
+                // that name's alone. An outage applies to the rest.
+                if kind == IssueKind::Forbidden {
+                    issues.push(issue(Some(name), kind));
+                    continue;
+                }
+                issues.push(issue(None, kind));
+                break;
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 /// The ConfigMaps a Pod mounts: one metadata GET per distinct name.
 async fn mounts(
     deadline: Instant,
@@ -463,28 +541,89 @@ async fn mounts(
         return Ok(input(Relation::Mounts, vec![], issues));
     };
     let api = api(client, resource, ns);
-    let mut candidates = Vec::new();
-    // shortcut: sequential GETs; fetch concurrently if Pods mount many ConfigMaps.
-    for name in names {
-        let action = format!("read configmaps in {ns}");
-        let get = || api.get_metadata_opt(&name);
-        match call(deadline, REQUEST_TIMEOUT, &action, get).await {
-            Ok(Some(found)) => candidates.push(facts(resource, ns, &found.metadata)),
-            Ok(None) => issues.push(crate::missing_config_map(pod, name)),
-            Err(failed) => {
-                let kind = failed.issue()?;
-                // RBAC can allow one ConfigMap and deny another, so a denial
-                // is that name's alone. An outage applies to the rest.
-                if kind == IssueKind::Forbidden {
-                    issues.push(issue(Some(name), kind));
-                    continue;
-                }
-                issues.push(issue(None, kind));
-                break;
-            }
-        }
-    }
+    let action = format!("read configmaps in {ns}");
+    let get = |name: String| {
+        let api = &api;
+        async move { api.get_metadata_opt(&name).await }
+    };
+    let candidates = named(
+        deadline,
+        &action,
+        names,
+        &mut issues,
+        get,
+        |_, found| Ok(facts(resource, ns, &found.metadata)),
+        |name| crate::missing_config_map(pod, name),
+    )
+    .await?;
     Ok(input(Relation::Mounts, candidates, issues))
+}
+
+/// The PersistentVolumeClaims a Pod names, read in full because metadata alone
+/// has no phase. A claim of an ephemeral volume must be controlled by this Pod.
+async fn claims_of(
+    deadline: Instant,
+    client: &Client,
+    catalog: &[Resource],
+    ns: &str,
+    source: &Facts,
+) -> Result<Option<Input>, Failure> {
+    let Some(pod) = source.pod.as_ref() else {
+        return Ok(None);
+    };
+    if pod.claims_by_volume.is_empty() {
+        return Ok(None);
+    }
+    let (names, mut issues) = crate::claim_targets(pod);
+    if names.is_empty() {
+        return Ok(Some(crate::claims(source, vec![], issues)));
+    }
+    let Some(resource) = catalog.iter().find(|resource| is_claim(resource)) else {
+        issues.push(issue(None, IssueKind::UnavailableKind));
+        return Ok(Some(crate::claims(source, vec![], issues)));
+    };
+    let api = api(client, resource, ns);
+    let action = format!("read persistentvolumeclaims in {ns}");
+    let get = |name: String| {
+        let api = &api;
+        async move { api.get_opt(&name).await }
+    };
+    let candidates = named(
+        deadline,
+        &action,
+        names,
+        &mut issues,
+        get,
+        |asked, found| {
+            if found.metadata.name.as_deref() != Some(asked) {
+                return Err(issue(Some(asked.to_owned()), IssueKind::Transient));
+            }
+            if let Some(namespace) = found.metadata.namespace.as_deref()
+                && namespace != ns
+            {
+                return Err(issue(Some(asked.to_owned()), IssueKind::Transient));
+            }
+            let controller = found
+                .metadata
+                .owner_references
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .find(|owner| owner.controller == Some(true))
+                .map(|owner| owner.uid.clone());
+            let state = if found.metadata.deletion_timestamp.is_some() {
+                "Terminating".into()
+            } else {
+                reason(found.data.pointer("/status/phase").and_then(Value::as_str))
+            };
+            let mut fact = facts(resource, ns, &found.metadata);
+            fact.claim = Some(ClaimFacts { state, controller });
+            Ok(fact)
+        },
+        |name| issue(Some(name), IssueKind::MissingTarget),
+    )
+    .await?;
+    Ok(Some(crate::claims(source, candidates, issues)))
 }
 
 /// Services in the namespace, with their selectors, to match against a Pod.
@@ -821,9 +960,10 @@ pub async fn read_within(
             .await
             .map_err(fail)?;
         found.map(|o| {
+            let name = o.metadata.name.clone().unwrap_or_default();
             let pod = PodFacts {
                 annotations: annotations(&o.metadata),
-                ..pod_facts(&o.data)
+                ..pod_facts(&name, &o.data)
             };
             (o.metadata, Some(pod))
         })
@@ -853,10 +993,15 @@ pub async fn read_within(
             Some(Kind::Pod) => {
                 let none = PodFacts::default();
                 let pod = facts.pod.as_ref().unwrap_or(&none);
-                vec![
-                    mounts(deadline, client, catalog, ns, pod).await?,
-                    selected_by(deadline, client, catalog, ns).await?,
-                ]
+                let mounted = mounts(deadline, client, catalog, ns, pod).await?;
+                let selected = selected_by(deadline, client, catalog, ns).await?;
+                let claims = claims_of(deadline, client, catalog, ns, &facts).await?;
+                let mut inputs = vec![mounted];
+                if let Some(claims) = claims {
+                    inputs.push(claims);
+                }
+                inputs.push(selected);
+                inputs
             }
             Some(Kind::Service) => {
                 vec![endpoints(deadline, client, catalog, ns, &source.name).await?]

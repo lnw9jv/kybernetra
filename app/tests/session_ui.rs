@@ -9,7 +9,7 @@ use gpui_kit::{
 use kybernetra::catalog::Resource;
 use kybernetra::events::ObjectEvent;
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row, Skipped};
-use kybernetra::topology::{Kind, ObjectRef};
+use kybernetra::topology::{Kind, ObjectRef, Relation};
 use kybernetra_app::chrome::place;
 use kybernetra_app::shell::{Shell, catalog_note, failure_message, list_message, stale_banner};
 use kybernetra_cluster::mock::{MockCluster, MockConnector, demo};
@@ -976,19 +976,16 @@ impl Demo {
         self.cx.run_until_parked();
     }
 
-    /// The first link of the snapshot on screen.
-    fn first_link(&self) -> ObjectRef {
+    /// The first link of the snapshot on screen, with its relation.
+    fn first_link(&self) -> (Relation, ObjectRef) {
         self.shell.read_with(&self.cx, |shell, _| {
             let Some(DetailState::Ready { branches, .. }) = shell.session().detail() else {
                 panic!("no detail: {:?}", shell.session().detail())
             };
             branches
                 .iter()
-                .flat_map(|b| &b.links)
-                .next()
+                .find_map(|b| b.links.first().map(|l| (b.relation, l.target.clone())))
                 .expect("a link")
-                .target
-                .clone()
         })
     }
 
@@ -1012,6 +1009,18 @@ impl Demo {
             };
             let events = snapshot.events.newest.iter();
             events.map(|e| e.reason.clone()).collect()
+        })
+    }
+
+    fn claim_evidence(&self) -> Option<String> {
+        self.shell.read_with(&self.cx, |shell, _| {
+            let panel = kybernetra_app::topology::panel(shell.session())?;
+            panel.body.into_iter().find_map(|item| match item {
+                kybernetra_app::topology::Item::Link {
+                    target, evidence, ..
+                } if target.name == "ledger-data" => Some(evidence),
+                _ => None,
+            })
         })
     }
 
@@ -1048,9 +1057,9 @@ async fn opening_a_row_reads_it_and_links_follow_with_the_table(cx: &mut TestApp
         "only the table watch remains"
     );
 
-    let (origin, shown, target) = (d.origin(), d.shown(), d.first_link());
+    let (origin, shown, (relation, target)) = (d.origin(), d.shown(), d.first_link());
     d.shell.update(&mut d.cx, |shell, cx| {
-        shell.follow_link(origin, shown, target, cx)
+        shell.follow_link(origin, shown, relation, target, cx)
     });
     d.cx.run_until_parked();
     assert_eq!(d.selected(), "replicasets", "the table follows the link");
@@ -1066,13 +1075,13 @@ async fn back_discards_late_detail_failure(cx: &mut TestAppContext) {
     d.cluster.set_events(&checkout.uid, event("Before"));
     d.open(checkout.clone());
     assert_eq!(d.reasons(), ["Before"]);
-    let (origin, shown, target) = (d.origin(), d.shown(), d.first_link());
+    let (origin, shown, (relation, target)) = (d.origin(), d.shown(), d.first_link());
 
     // The ReplicaSet read is held, then Back leaves before it answers.
     let gate = d.cluster.hold_topology();
     d.cluster.set_facts(Kind::ReplicaSet, vec![]); // the held read would say Missing
     d.shell.update(&mut d.cx, |shell, cx| {
-        shell.follow_link(origin, shown, target, cx)
+        shell.follow_link(origin, shown, relation, target, cx)
     });
     d.cx.run_until_parked();
     assert_eq!(d.cluster.active_requests(), 2, "watch plus the held read");
@@ -1106,7 +1115,7 @@ async fn rejected_clicks_issue_no_backend_calls(cx: &mut TestAppContext) {
     let mut d = staging(cx).await;
     let checkout = d.row("checkout");
     d.open(checkout.clone());
-    let (origin, stale, target) = (d.origin(), d.shown(), d.first_link());
+    let (origin, stale, (relation, target)) = (d.origin(), d.shown(), d.first_link());
     let reads = |d: &Demo| {
         [Kind::Deployment, Kind::ReplicaSet, Kind::Pod].map(|k| d.cluster.topology_reads(k))
     };
@@ -1118,7 +1127,7 @@ async fn rejected_clicks_issue_no_backend_calls(cx: &mut TestAppContext) {
 
     // A link from before the refresh, a wrong origin, and a row not listed.
     d.shell.update(&mut d.cx, |shell, cx| {
-        shell.follow_link(origin, stale, target, cx)
+        shell.follow_link(origin, stale, relation, target, cx)
     });
     let pending = d
         .shell
@@ -1493,4 +1502,54 @@ async fn events_do_not_cross_contexts(cx: &mut TestAppContext) {
     assert_eq!(same.uid, checkout.uid);
     d.open(same);
     assert_eq!(d.reasons(), ["FromSecond"]);
+}
+
+#[gpui_kit::test]
+async fn claims_do_not_cross_contexts(cx: &mut TestAppContext) {
+    let staging = || {
+        let (contexts, connector) = demo();
+        connector.cluster(&contexts[0]).expect("staging cluster")
+    };
+    let (first, second) = (staging(), staging());
+    let contexts = ["first", "second"].map(|name| ContextEntry {
+        namespace: "payments".into(),
+        ..entry(name, Source::Demo)
+    });
+    let mut connector = MockConnector::new();
+    connector.add(&contexts[0], first.clone());
+    connector.add(&contexts[1], second.clone());
+    let (shell, cx) = common::open_with(cx, contexts.into(), Arc::new(connector)).await;
+    let mut d = Demo {
+        shell,
+        cx,
+        cluster: first.clone(),
+    };
+    let choose = |d: &mut Demo, index| {
+        d.shell.update_in(&mut d.cx, |shell, window, cx| {
+            shell.choose_context(index, window, cx)
+        });
+        d.cx.run_until_parked();
+    };
+    choose(&mut d, 0);
+    d.shell
+        .update(&mut d.cx, |shell, cx| shell.select(pods(), cx));
+    d.cx.run_until_parked();
+    let ledger = d.row("ledger-5c4b-fghij");
+    d.open(ledger.clone());
+    assert_eq!(
+        d.claim_evidence().as_deref(),
+        Some("Bound, used at /var/lib/ledger")
+    );
+
+    let gate = first.hold_topology();
+    d.open(ledger);
+    assert_eq!(first.active_requests(), 2, "watch plus the held read");
+    choose(&mut d, 1);
+    gate.release();
+    d.cx.run_until_parked();
+    assert!(d.detail_source().is_none());
+    assert_eq!(d.claim_evidence(), None);
+    choose(&mut d, 0);
+    assert!(d.detail_source().is_none());
+    assert_eq!(d.claim_evidence(), None);
 }
