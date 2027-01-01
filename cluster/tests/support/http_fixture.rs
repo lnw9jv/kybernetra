@@ -1425,7 +1425,7 @@ fn topo_items(topo: &Topo, group: &str, resource: &str) -> Vec<Value> {
             "checkout",
             "uid-t-deploy-checkout",
             None,
-            json!({"spec": {}}),
+            json!({"spec": {"selector": {"matchLabels": {"app": "checkout"}}}}),
         )],
         ("apps", "replicasets") => vec![topo_object(
             "apps/v1",
@@ -1433,7 +1433,7 @@ fn topo_items(topo: &Topo, group: &str, resource: &str) -> Vec<Value> {
             "checkout-7d9f",
             "uid-t-rs-checkout-7d9f",
             Some(("apps/v1", "Deployment", "uid-t-deploy-checkout")),
-            json!({"spec": {}}),
+            json!({"spec": {"selector": {"matchLabels": {"app": "checkout"}}}}),
         )],
         ("", "pods") => vec![topo_object(
             "v1",

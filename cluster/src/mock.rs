@@ -16,7 +16,7 @@ use kybernetra::catalog::Resource;
 use kybernetra::columns::{Column, Extra};
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
-use kybernetra::health::{Health, Level, age};
+use kybernetra::health::{Health, Level, PodLife, PodReport, age, summarize};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
@@ -25,11 +25,12 @@ use std::collections::BTreeMap;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::topology::{
     ClaimFacts, ClaimRef, ContainerKind, Endpoint, EndpointTarget, Facts, Input, IssueKind, Kind,
-    Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot, TopologyError, is_claim,
+    Mount, ObjectRef, Owner, PodFacts, PodHealth, Relation, Snapshot, TopologyError, Unread,
+    is_claim,
 };
 
 use crate::manifest::{check, notes, render, whole};
-use crate::{Backend, Connector, ContextEntry, ContextId, Discovery, Source, Timed};
+use crate::{Backend, Connector, ContextEntry, ContextId, Discovery, Source, Timed, unread_of};
 
 mod shell;
 
@@ -648,6 +649,104 @@ fn candidate_facts(
     Ok(found)
 }
 
+fn ready_condition(state: &PodState) -> Option<bool> {
+    state
+        .conditions
+        .iter()
+        .find(|condition| condition.kind == "Ready")
+        .and_then(|condition| match condition.status.as_str() {
+            "True" => Some(true),
+            "False" => Some(false),
+            _ => None,
+        })
+}
+
+fn row_health(state: &State, kind: Kind, namespace: &str, uid: &str) -> Option<Health> {
+    let resource = kind.find(&state.catalog)?;
+    let rows = state.rows.get(&key(&resource.group, &resource.plural))?;
+    rows.iter()
+        .find(|row| row.uid == uid && row.namespace.as_deref().unwrap_or("") == namespace)
+        .and_then(|row| row.health.clone())
+}
+
+// The demo's `Owner` has no controller flag, and both the links and the health
+// come from one locked state. Every owner therefore counts as the controller
+// here and the lists cannot disagree; the kube backend tests those rules.
+fn has_owner(facts: &Facts, owner: &ObjectRef) -> bool {
+    facts.owners.iter().any(|candidate| {
+        candidate.uid == owner.uid
+            && candidate.group == owner.resource.group
+            && candidate.kind == owner.resource.kind
+    })
+}
+
+fn demo_pod_report(state: &State, pod: &Facts) -> Option<PodReport> {
+    let pod_facts = pod.pod.as_ref()?;
+    let pod_state = pod_facts.state.as_ref()?;
+    let health = row_health(state, Kind::Pod, &pod.object.namespace, &pod.object.uid)?;
+    let life = if matches!(pod_state.phase.as_str(), "Succeeded" | "Failed") {
+        PodLife::Finished
+    } else if health.status == "Terminating" {
+        PodLife::Terminating
+    } else {
+        PodLife::Active
+    };
+    Some(PodReport {
+        ready: ready_condition(pod_state),
+        life,
+        status: health.status,
+        level: health.level,
+    })
+}
+
+fn demo_workload_health(
+    state: &mut State,
+    catalog: &[Resource],
+    kind: Kind,
+    source: &Facts,
+    children: &[Facts],
+) -> PodHealth {
+    let Some(workload_health) =
+        row_health(state, kind, &source.object.namespace, &source.object.uid)
+    else {
+        return PodHealth::Unknown(Kind::Pod, Unread::Incomplete);
+    };
+    let desired = workload_health.desired;
+    let deployment_health = (kind == Kind::Deployment).then_some(workload_health);
+    let pods: Vec<Facts> = match kind {
+        Kind::Deployment => match list(state, catalog, Kind::Pod) {
+            Ok(pods) => pods,
+            Err(issue) => return PodHealth::Unknown(Kind::Pod, unread_of(issue)),
+        },
+        Kind::ReplicaSet => children.to_vec(),
+        _ => return PodHealth::Unknown(Kind::Pod, Unread::Incomplete),
+    };
+    let controlled_sets: Vec<&Facts> = if kind == Kind::Deployment {
+        children
+            .iter()
+            .filter(|rs| has_owner(rs, &source.object))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut reports = Vec::new();
+    for pod in &pods {
+        let controlled = if kind == Kind::Deployment {
+            controlled_sets.iter().any(|rs| has_owner(pod, &rs.object))
+        } else {
+            has_owner(pod, &source.object)
+        };
+        if !controlled {
+            continue;
+        }
+        let Some(report) = demo_pod_report(state, pod) else {
+            return PodHealth::Unknown(Kind::Pod, Unread::Incomplete);
+        };
+        reports.push(report);
+    }
+    PodHealth::Known(summarize(desired, deployment_health.as_ref(), &reports))
+}
+
 fn derived_endpoints(state: &State, service: &Facts, namespace: &str) -> Vec<Endpoint> {
     let Some(selector) = service
         .service_selector
@@ -672,18 +771,9 @@ fn derived_endpoints(state: &State, service: &Facts, namespace: &str) -> Vec<End
             if state.ip.is_empty() {
                 return None;
             }
-            let ready = state
-                .conditions
-                .iter()
-                .find(|condition| condition.kind == "Ready")
-                .and_then(|condition| match condition.status.as_str() {
-                    "True" => Some(true),
-                    "False" => Some(false),
-                    _ => None,
-                });
             Some(Endpoint {
                 addresses: vec![state.ip.clone()],
-                ready,
+                ready: ready_condition(state),
                 target: Some(EndpointTarget {
                     api_version: String::new(),
                     kind: "Pod".into(),
@@ -790,13 +880,18 @@ impl MockCluster {
             Ok(found) => crate::input(relation, found, vec![]),
             Err(kind) => crate::input(relation, vec![], vec![crate::issue(None, kind)]),
         };
+        let mut pod_health = None;
         let mut inputs = match kind {
             Some(kind @ (Kind::Deployment | Kind::ReplicaSet)) => {
                 let child = kind.owned_child().expect("owner kinds have a child");
-                vec![input(
-                    Relation::Owns,
-                    candidate_facts(&mut state, catalog, &source.namespace, child),
-                )]
+                let owned = candidate_facts(&mut state, catalog, &source.namespace, child);
+                pod_health = Some(match &owned {
+                    Ok(children) => {
+                        demo_workload_health(&mut state, catalog, kind, &facts, children)
+                    }
+                    Err(issue) => PodHealth::Unknown(child, unread_of(*issue)),
+                });
+                vec![input(Relation::Owns, owned)]
             }
             Some(Kind::Pod) => {
                 let (wanted, mut issues) = facts
@@ -897,6 +992,7 @@ impl MockCluster {
             source: facts,
             inputs,
             events,
+            pod_health,
         })
     }
 }

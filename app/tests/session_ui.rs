@@ -1553,3 +1553,40 @@ async fn claims_do_not_cross_contexts(cx: &mut TestAppContext) {
     assert!(d.detail_source().is_none());
     assert_eq!(d.claim_evidence(), None);
 }
+
+#[gpui_kit::test]
+async fn a_held_health_read_released_after_a_context_change_shows_nothing(cx: &mut TestAppContext) {
+    let mut d = staging(cx).await;
+    let checkout = d.row("checkout");
+    d.open(checkout.clone());
+    let health = d.shell.read_with(&d.cx, |shell, _| {
+        kybernetra_app::topology::panel(shell.session()).map(|panel| panel.body)
+    });
+    assert!(
+        health.as_ref().is_some_and(|body| body.first()
+            == Some(&kybernetra_app::topology::Item::Heading(
+                "Pod health".into()
+            ))),
+        "health is shown before the held read"
+    );
+
+    let gate = d.cluster.hold_topology();
+    d.open(checkout);
+    assert_eq!(d.cluster.active_requests(), 2, "watch plus the held read");
+    d.shell.update_in(&mut d.cx, |shell, window, cx| {
+        shell.choose_context(1, window, cx)
+    });
+    d.cx.run_until_parked();
+    gate.release();
+    d.cx.run_until_parked();
+
+    assert!(d.detail_source().is_none());
+    assert!(
+        d.shell
+            .read_with(&d.cx, |shell, _| kybernetra_app::topology::panel(
+                shell.session()
+            )
+            .is_none()),
+        "the old context's health never appears"
+    );
+}

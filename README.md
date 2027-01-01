@@ -171,6 +171,11 @@ are.
   requests and limits of its spec. Labels and annotations come last. Ready and Restarts
   above them are live. So are Node and IP while the table of Pods is updating; otherwise
   they are those of the snapshot, as the QoS class always is.
+- Workload health is a snapshot of a Deployment's or ReplicaSet's Pods, shown first in
+  its details; press `r` to read it again. It counts only active Pods whose controller
+  matches, uses the `Ready` condition rather than container counts, and says `Unknown`
+  when the Pods or their list cannot be read completely. Live health, rollout progress,
+  metrics and other workload kinds are not included.
 - Credential plugins that need a terminal or a prompt are not supported. Cloud
   provider plugins and clusters with several nodes have not been tried yet.
 - Japanese input has not been tried in a terminal. Thai and English work.
@@ -210,13 +215,15 @@ You can also click a suggestion. Inside a terminal, YAML editor, or text field,
 
 Suppose a Pod starts crashing after a configuration change. The prototype supports all three steps.
 
-1. **Trace the workload.** Follow ownership from the Deployment through its
-   ReplicaSet to the Pod. In the staging demo, use Down and Enter to open
-   checkout and follow its links. The Pod shows mounted ConfigMaps, its
-   PersistentVolumeClaims and matching Services. Open the `ledger` Pod to
-   follow `ledger-data` to the claim and its Events. Press Esc to go back or
-   `r` to refresh. Rows without a name or UID stay visible but cannot open
-   details.
+1. **Trace the workload.** Open a Deployment or ReplicaSet to see its Pod health
+   first: how many active Pods are ready, why the others are not, and which
+   terminating or finished Pods are left out. In the staging demo, `refunds` shows
+   one of two Pods ready with `CrashLoopBackOff`, while `reconciler` is scaled to 0.
+   Follow ownership through its ReplicaSet to a Pod. The Pod shows mounted
+   ConfigMaps, its PersistentVolumeClaims and matching Services. Open the `ledger`
+   Pod to follow `ledger-data` to the claim and its Events. Press Esc to go back or
+   `r` to refresh; a workload whose Pods cannot be read says `Unknown` rather than
+   healthy. Rows without a name or UID stay visible but cannot open details.
 2. **Read the container's log.** From the Pod's details press `l`; with more
    than one container, pick one. In the staging demo, `p` shows checkout's
    previous run, which ends in the crash. Press `t` for a

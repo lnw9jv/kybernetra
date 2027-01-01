@@ -109,6 +109,7 @@ fn owns(source: Facts, candidates: Vec<Facts>) -> Vec<Branch> {
         source,
         inputs: vec![input(Relation::Owns, candidates)],
         events: Default::default(),
+        pod_health: None,
     })
 }
 
@@ -158,6 +159,7 @@ fn an_owner_is_linked_by_uid_group_and_kind() {
             ],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(names(&branches[0]), vec![("checkout-7d9f", "rs1")]);
     assert_eq!(
@@ -344,6 +346,7 @@ fn a_claim_links_with_its_state_and_every_path() {
             vec![claim_facts("payments", "shared", "pvc1", "Bound", None)],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(names(&branches[0]), vec![("shared", "pvc1")]);
     assert_eq!(
@@ -369,6 +372,7 @@ fn a_claim_nothing_mounts_is_still_used() {
             vec![claim_facts("payments", "data", "pvc1", "Pending", None)],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(names(&branches[0]), vec![("data", "pvc1")]);
 }
@@ -393,6 +397,7 @@ fn a_direct_and_an_ephemeral_reference_are_judged_apart() {
             )],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(
         controlled[0].links[0].evidence,
@@ -409,6 +414,7 @@ fn a_direct_and_an_ephemeral_reference_are_judged_apart() {
             vec![claim_facts("payments", "shared", "pvc1", "Bound", None)],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(
         uncontrolled[0].links[0].evidence,
@@ -428,6 +434,7 @@ fn a_direct_and_an_ephemeral_reference_are_judged_apart() {
             vec![claim_facts("payments", "shared", "pvc1", "Bound", None)],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert!(ephemeral_only[0].links.is_empty());
 }
@@ -476,6 +483,7 @@ fn claims_link_only_from_a_pod_to_a_claim() {
             vec![wrong_target, wrong_group, candidate.clone()],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(names(&branches[0]), vec![("shared", "pvc1")]);
 
@@ -484,6 +492,7 @@ fn claims_link_only_from_a_pod_to_a_claim() {
         source: service,
         inputs: vec![input(Relation::Claims, vec![candidate])],
         events: Default::default(),
+        pod_health: None,
     });
     assert!(branches[0].links.is_empty());
     assert!(is_claim(&claims()));
@@ -526,6 +535,7 @@ fn a_projected_volume_links_every_configmap_it_carries() {
             ],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(
         names(&branches[0]),
@@ -555,6 +565,7 @@ fn mounts_ignore_unused_volumes_and_merge_paths() {
             ],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(names(&branches[0]), vec![("checkout-config", "c1")]);
     assert_eq!(
@@ -583,6 +594,7 @@ fn two_volumes_for_one_configmap_yield_one_link() {
         source: pod,
         inputs: vec![input(Relation::Mounts, vec![configmap("shared", "c1")])],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(branches[0].links.len(), 1);
 }
@@ -608,6 +620,7 @@ fn missing_target_preserves_resolved_sibling() {
             issues: vec![issue.clone()],
         }],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(names(&branches[0]), vec![("present", "c1")]);
     assert_eq!(branches[0].issues, vec![issue]);
@@ -642,6 +655,7 @@ fn selector_requires_every_label() {
             ],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(names(&branches[0]), vec![("all", "s1"), ("subset", "s2")]);
     assert_eq!(
@@ -657,6 +671,7 @@ fn leaf_and_mismatched_sources_have_no_links() {
         source: cm,
         inputs: vec![],
         events: Default::default(),
+        pod_health: None,
     });
     assert!(branches.is_empty());
 
@@ -665,6 +680,7 @@ fn leaf_and_mismatched_sources_have_no_links() {
         source: deployment(),
         inputs: vec![input(Relation::Mounts, vec![configmap("cfg", "c1")])],
         events: Default::default(),
+        pod_health: None,
     });
     assert!(branches[0].links.is_empty());
 }
@@ -686,6 +702,7 @@ fn issues_are_copied_and_empty_complete_is_distinct_from_forbidden() {
             },
         ],
         events: Default::default(),
+        pod_health: None,
     });
     assert!(branches[0].issues.is_empty() && branches[0].links.is_empty());
     assert_eq!(branches[1].issues, vec![forbidden]);
@@ -720,6 +737,7 @@ fn source_without_uid_links_nothing_for_any_relation() {
             ),
         ],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(branches.len(), 2);
     assert!(branches.iter().all(|b| b.links.is_empty()));
@@ -784,6 +802,7 @@ fn an_endpoint_links_its_pod_and_carries_its_readiness() {
         source: service,
         inputs: vec![input(Relation::Endpoints, vec![pod])],
         events: Default::default(),
+        pod_health: None,
     });
     assert_eq!(branches[0].relation, Relation::Endpoints);
     assert_eq!(names(&branches[0]), vec![("checkout-7d9f-abcde", "p1")]);
@@ -831,6 +850,7 @@ fn an_endpoint_branch_links_only_pods() {
             vec![config_map, pod_without_endpoint],
         )],
         events: Default::default(),
+        pod_health: None,
     });
     assert!(branches[0].links.is_empty());
 }

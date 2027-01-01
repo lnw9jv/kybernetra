@@ -745,11 +745,13 @@ fn checkout_topology_is_read_only() {
 
             let trace = since(&fixture, mark);
             let expected = [
-                format!("GET {DEPLOYMENTS}/checkout [metadata]"),
+                format!("GET {DEPLOYMENTS}/checkout"), // selector, replicas and own status
                 format!("LIST {REPLICASETS} [metadata]"),
-                format!("GET {REPLICASETS}/checkout-7d9f [metadata]"),
+                format!("LIST {PODS}"), // Deployment health
+                format!("GET {REPLICASETS}/checkout-7d9f"), // selector and replicas
                 format!("LIST {PODS} [metadata]"),
-                format!("GET {PODS}/checkout-7d9f-abcde"), // the only full object: its spec
+                format!("LIST {PODS}"),                    // ReplicaSet health
+                format!("GET {PODS}/checkout-7d9f-abcde"), // the Pod as its whole object
                 format!("GET {CONFIGMAPS}/checkout-config [metadata]"),
                 format!("LIST {SERVICES}"), // selectors need the spec
                 format!("GET {CONFIGMAPS}/checkout-config [metadata]"),
