@@ -19,7 +19,8 @@ use kybernetra::health::{has_health, is_node};
 use kybernetra::navigation::Scope;
 use kybernetra::session::{ListState, Row};
 use kybernetra::table_view::{
-    SortBy, TableView, extra_column, has_status_column, printed_row, statuses,
+    SortBy, TableView, extra_column, filter_title as filter_column, has_status_column, printed_row,
+    statuses,
 };
 
 use crate::shell::Shell;
@@ -318,8 +319,19 @@ impl Shell {
         self.open_tool(Tool::Copy, window, cx);
     }
 
+    /// The column that the filter of this kind reads: Type for an Event, Status
+    /// for every other kind.
+    pub(crate) fn filter_title(&self) -> &'static str {
+        self.navigation()
+            .map_or("Status", |nav| filter_column(&nav.selected))
+    }
+
     /// Whether the rows of this kind say how they are, or one is filtered by it.
     pub(crate) fn has_status(&self) -> bool {
+        let title = self.filter_title();
+        if title != "Status" {
+            return true;
+        }
         let ours = self
             .navigation()
             .is_some_and(|nav| has_health(&nav.selected));
@@ -383,14 +395,16 @@ impl Shell {
                 if !self.has_status() {
                     return Vec::new();
                 }
-                let mut found = statuses(self.session().rows());
+                let title = self.filter_title();
+                let mut found = statuses(self.session().rows(), title);
                 // Its last row may be gone.
                 let active = view.status().map(String::from);
                 found.extend(active.filter(|active| !found.contains(active)));
+                let any = format!("Any {}", title.to_lowercase());
                 let all = std::iter::once(None);
                 all.chain(found.into_iter().map(Some))
                     .map(|status| Entry {
-                        title: status.clone().unwrap_or_else(|| "Any status".into()).into(),
+                        title: status.clone().unwrap_or_else(|| any.clone()).into(),
                         in_use: status.as_deref() == view.status(),
                         choice: Choice::Status(status),
                     })
@@ -489,7 +503,10 @@ impl Shell {
         let choice = menu.and_then(|menu| Some(menu.entries.get(ix)?.choice.clone()));
         self.close_tool(window, cx);
         match choice {
-            Some(Choice::Status(status)) => self.ask_table(|view| view.set_status(status), cx),
+            Some(Choice::Status(status)) => {
+                let title = self.filter_title();
+                self.ask_table(|view| view.set_status(title, status), cx)
+            }
             Some(Choice::Sort(Some(by))) => self.sort_by(by, cx),
             Some(Choice::Sort(None)) => self.ask_table(|view| view.set_sort(None), cx),
             Some(Choice::Copy(field, key)) => {
@@ -564,13 +581,14 @@ impl Shell {
             .min_w(px(110.))
             .max_w(px(320.))
             .child(self.render_field(window, cx));
-        let status = self.table_view().status().map(|s| format!("Status: {s}"));
+        let title = self.filter_title();
+        let status = self.table_view().status().map(|s| format!("{title}: {s}"));
         let sort = self.sorted_by().map(|by| format!("Sort: {by}"));
         let filter = self.has_status().then(|| {
             button(
                 "table-status",
                 IconName::ListFilter,
-                status.unwrap_or_else(|| "Status".into()),
+                status.unwrap_or_else(|| title.into()),
                 Some("f"),
                 cx,
             )

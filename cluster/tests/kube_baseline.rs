@@ -176,7 +176,7 @@ async fn baseline_varied_pods_can_be_told_apart() {
         let in_one = if case.is_all() { PODS / NAMESPACES } else { 0 };
         assert_eq!(shown(&mut view).len(), in_one, "namespace");
         view.set_query("");
-        view.set_status(Some("CrashLoopBackOff".into()));
+        view.set_status("Status", Some("CrashLoopBackOff".into()));
         let wanted: Vec<_> = (3..PODS)
             .step_by(10)
             .map(|ix| pod_identity(case, ix).2)

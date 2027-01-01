@@ -1,5 +1,6 @@
 //! The columns a kind adds to its table, beside name, ready, status and age.
 
+use std::fmt;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,11 +27,22 @@ impl Column {
 
 /// One row's cells. The columns are those of the whole table, most important
 /// first: the last give way in a narrow window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Extra {
     pub columns: Arc<[Column]>,
     /// Empty is not known.
     pub cells: Vec<String>,
+}
+
+impl fmt::Debug for Extra {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A cell can quote a container, so only the shape of the row is shown.
+        let titles: Vec<&str> = self.columns.iter().map(|c| c.title.as_str()).collect();
+        f.debug_struct("Extra")
+            .field("columns", &titles)
+            .field("cells", &self.cells.len())
+            .finish()
+    }
 }
 
 /// Which of the columns with its title the one at `ix` is.
@@ -62,5 +74,27 @@ impl Extra {
         self.columns
             .iter()
             .zip(self.cells.iter().map(String::as_str))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_server_printed_is_not_in_debug_output() {
+        let row = crate::session::Row {
+            extra: Extra {
+                columns: [Column::new("Message", false)].into(),
+                cells: vec!["SENTINEL".into()],
+            },
+            ..Default::default()
+        };
+        let text = format!("{row:?}");
+        assert!(!text.contains("SENTINEL"), "{text}");
+        assert!(
+            text.contains("Message") && text.contains("cells: 1"),
+            "{text}"
+        );
     }
 }

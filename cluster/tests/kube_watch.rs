@@ -1068,6 +1068,13 @@ async fn pods_are_watched_whole_and_other_kinds_are_not() {
         })
     );
     assert!(!format!("{rows:?}").contains("SYNTHETIC"));
+    assert!(
+        rows[0]
+            .extra
+            .cells
+            .iter()
+            .all(|cell| !cell.contains("SYNTHETIC"))
+    );
 
     let secrets = Resource {
         kind: "Secret".into(),

@@ -2,6 +2,8 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use k8s_openapi::jiff::Timestamp;
+
 use futures::channel::mpsc;
 use futures::executor::block_on;
 use futures::stream::BoxStream;
@@ -398,6 +400,79 @@ fn demo_uids_are_unique_and_have_no_empty_group_part() {
     sorted.sort();
     sorted.dedup();
     assert_eq!(sorted.len(), uids.len(), "duplicate demo UIDs");
+}
+
+#[test]
+fn demo_events_are_listed_as_the_server_prints_them() {
+    let before = Timestamp::now().as_second();
+    let (_, backend) = demo_backend(0);
+    let after = Timestamp::now().as_second();
+    let catalog = block_on(backend.discover()).unwrap().resources;
+    let events = catalog
+        .iter()
+        .find(|r| r.group.is_empty() && r.plural == "events")
+        .expect("events kind");
+    assert_eq!(
+        (events.kind.as_str(), events.short_names.clone()),
+        ("Event", vec!["ev".into()])
+    );
+    let Some(WatchUpdate::Snapshot(rows)) = block_on(backend.watch(events, None).next()) else {
+        panic!("expected a snapshot");
+    };
+    assert!(!rows.is_empty());
+    for row in &rows {
+        let titles: Vec<&str> = row.extra.columns.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Last Seen", "Type", "Reason", "Object", "Message"]);
+        let object = &row.extra.cells[3];
+        let (_, name) = object.split_once('/').expect("kind/name");
+        assert!(
+            row.name.starts_with(&format!("{name}.")),
+            "{} vs {object}",
+            row.name
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|r| r.extra.cells[1] == "Normal" && r.extra.cells[3].starts_with("pod/"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.extra.cells[1] == "Warning" && r.extra.cells[3].starts_with("pod/"))
+    );
+
+    let refunds = rows
+        .iter()
+        .find(|r| r.extra.cells[3] == "deployment/refunds")
+        .expect("deployment/refunds");
+    assert_eq!(refunds.extra.cells[0], "5m");
+    let created = refunds.created.expect("a time");
+    assert!(
+        (before - 300..=after - 300).contains(&created),
+        "refunds was created at {created}, not 300 s before {before}..={after}"
+    );
+
+    let warning = rows
+        .iter()
+        .find(|r| r.extra.cells[1] == "Warning" && r.extra.cells[3].starts_with("pod/notifier-"))
+        .expect("notifier warning");
+    assert_eq!(warning.extra.cells[0], "<1m");
+    let created = warning.created.expect("a time");
+    assert!(
+        (before - 10_790..=after - 10_790).contains(&created),
+        "notifier's warning was created at {created}, not 10,790 s before {before}..={after}"
+    );
+
+    // mock-slow has no Event: its one workload is an hour old and well.
+    let (_, backend) = demo_backend(1);
+    let catalog = block_on(backend.discover()).unwrap().resources;
+    let events = catalog
+        .iter()
+        .find(|r| r.group.is_empty() && r.plural == "events")
+        .expect("events kind");
+    assert_eq!(
+        block_on(backend.watch(events, None).next()),
+        Some(WatchUpdate::Snapshot(vec![]))
+    );
 }
 
 #[test]

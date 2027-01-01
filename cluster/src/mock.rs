@@ -16,7 +16,7 @@ use kybernetra::catalog::Resource;
 use kybernetra::columns::{Column, Extra};
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
-use kybernetra::health::{Health, Level};
+use kybernetra::health::{Health, Level, age};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
@@ -1170,6 +1170,10 @@ fn demo_logs(cluster: &MockCluster, workloads: &[Workload]) {
 /// none: a cluster drops Events after an hour.
 fn demo_events(cluster: &MockCluster, catalog: &[Resource], workloads: &[Workload]) {
     let now = Timestamp::now().as_second();
+    let events_resource = catalog
+        .iter()
+        .find(|r| r.group.is_empty() && r.plural == "events")
+        .expect("demo kind");
     let event = |reason: &str, message: String, source: &str, at: i64| ObjectEvent {
         name: format!("{reason}.{at:x}").to_lowercase(),
         kind: "Normal".into(),
@@ -1181,8 +1185,36 @@ fn demo_events(cluster: &MockCluster, catalog: &[Resource], workloads: &[Workloa
         last: Some(at * 1_000_000),
         count: 1,
     };
-    let set = |kind: Kind, namespace: &str, name: &str, events| {
+    let mut event_rows: Vec<Row> = Vec::new();
+    let mut set = |kind: Kind, namespace: &str, name: &str, events: Vec<ObjectEvent>| {
         let resource = kind.find(catalog).expect("demo kind");
+        let prefix = match kind {
+            Kind::Deployment => "deployment",
+            Kind::Pod => "pod",
+            _ => "object",
+        };
+        let object = format!("{prefix}/{name}");
+        for event in &events {
+            let first = event.first.expect("demo event has a time");
+            let row_name = format!("{name}.{first:x}");
+            let last_seen = age(event.last.map(|last| last / 1_000_000), now);
+            let cells = [
+                ("Last Seen", last_seen.as_str()),
+                ("Type", event.kind.as_str()),
+                ("Reason", event.reason.as_str()),
+                ("Object", object.as_str()),
+                ("Message", event.message.as_str()),
+            ];
+            event_rows.push(Row {
+                name: row_name.clone(),
+                namespace: Some(namespace.into()),
+                uid: uid(events_resource, namespace, &row_name),
+                created: Some(first / 1_000_000),
+                health: None,
+                extra: extra(&cells),
+                labels: None,
+            });
+        }
         cluster.set_events(&uid(resource, namespace, name), events);
     };
     for work in workloads {
@@ -1226,6 +1258,8 @@ fn demo_events(cluster: &MockCluster, catalog: &[Resource], workloads: &[Workloa
             set(Kind::Pod, work.namespace, &name, events);
         }
     }
+    event_rows.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+    cluster.set_rows("", "events", event_rows);
 }
 
 fn kind(group: &str, kind: &str, plural: &str, short: &str, namespaced: bool) -> Resource {
@@ -1335,6 +1369,7 @@ const SLOW: Workload = workload("slow-checkout", "6b8d", HOUR, 1, &[pod("xk2lm",
 pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     let staging_catalog = vec![
         kind("", "ConfigMap", "configmaps", "cm", true),
+        kind("", "Event", "events", "ev", true),
         kind("apps", "Deployment", "deployments", "deploy", true),
         kind("apps", "ReplicaSet", "replicasets", "rs", true),
         kind("", "Pod", "pods", "po", true),
