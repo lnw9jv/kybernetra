@@ -1,0 +1,455 @@
+//! Cluster settings: read-only per cluster, shared by every frontend.
+//! See `docs/decisions/cluster-settings.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io::{self, Write as _};
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kybernetra::cluster::{Access, ClusterId, EndpointId, Identity, Origin, Restriction, Revision};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+
+pub const UNREAD_SETTINGS_TEXT: &str = "the saved cluster settings could not be read";
+pub const DAMAGED_TEXT: &str = "the saved cluster settings are damaged";
+pub const NEWER_TEXT: &str = "the saved cluster settings are from a newer version of Kybernetra";
+/// Nothing was changed.
+pub const UNSAVED_TEXT: &str = "the cluster settings could not be saved";
+/// Saved as writable, but read-only could not be turned on.
+pub const UNLOCKABLE_TEXT: &str = "the saved cluster settings cannot be locked";
+/// The change is in effect, in every process.
+pub const UNSURE_TEXT: &str =
+    "the cluster settings were changed, but the change may not outlast a power failure";
+
+const FILE_NAME: &str = "clusters.json";
+const LOCK_NAME: &str = "clusters.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+const LOCK_RETRY: Duration = Duration::from_millis(10);
+
+/// The folder for what Kybernetra keeps on this computer.
+pub fn state_dir() -> io::Result<PathBuf> {
+    let home = std::env::home_dir().ok_or_else(|| io::Error::other("missing home"))?;
+    #[cfg(target_os = "macos")]
+    let base = home.join("Library/Application Support");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"));
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join("AppData/Local"));
+    Ok(base.join("kybernetra"))
+}
+
+/// Reads and changes the cluster settings file. Blocking file I/O: never call
+/// this on the UI thread. After any error of a change, ask [`Store::access`]
+/// what holds now, show that with the error, and never repeat the change by
+/// itself.
+#[derive(Clone, Debug)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Reads the file anew on each call.
+    pub fn access(&self, origin: Option<&Origin>, identity: &Identity) -> Access {
+        let (cluster, endpoint) = match identity {
+            Identity::Known { cluster, endpoint } => (cluster, endpoint),
+            Identity::Unclear(text) => return Access::Restricted(Restriction::Unclear(text)),
+        };
+        let stored = match self.read() {
+            Ok(stored) => stored,
+            Err(text) => return Access::Restricted(Restriction::Settings(text)),
+        };
+        let access = if let Some(origin) = origin
+            && stored_history(&stored, origin).is_none()
+        {
+            match self.first_visit(origin, cluster, endpoint) {
+                Ok(access) => access,
+                Err(text) => return Access::Restricted(Restriction::Settings(text)),
+            }
+        } else {
+            decide(&stored, origin, cluster, endpoint)
+        };
+        if matches!(access, Access::Writable(_)) && !self.can_share_lock() {
+            return Access::Restricted(Restriction::Settings(UNLOCKABLE_TEXT));
+        }
+        access
+    }
+
+    /// For every context of the cluster. Nothing to do for an unknown one.
+    pub fn turn_read_only_on(&self, cluster: &ClusterId) -> Result<(), &'static str> {
+        self.update(|stored| {
+            let Some(entry) = stored.clusters.0.get_mut(cluster.as_str()) else {
+                return Ok((false, ()));
+            };
+            if entry.read_only {
+                return Ok((false, ()));
+            }
+            let revision = new_revision()?;
+            entry.read_only = true;
+            entry.revision = revision;
+            Ok((true, ()))
+        })
+    }
+
+    /// Only while `access` is still `ReadOnly(seen)`, with the revision the user
+    /// was shown. Otherwise nothing changes and the user must ask anew. Returns
+    /// the access afterwards.
+    pub fn turn_read_only_off(
+        &self,
+        origin: Option<&Origin>,
+        seen: Option<&Revision>,
+        identity: &Identity,
+    ) -> Result<Access, &'static str> {
+        let (cluster, endpoint) = match identity {
+            Identity::Known { cluster, endpoint } => (cluster, endpoint),
+            Identity::Unclear(text) => {
+                return Ok(Access::Restricted(Restriction::Unclear(text)));
+            }
+        };
+        let expected = Access::ReadOnly(seen.cloned());
+        self.update(|stored| {
+            let current = decide(stored, origin, cluster, endpoint);
+            if current != expected {
+                return Ok((false, current));
+            }
+            let revision = new_revision()?;
+            if let Some(origin) = origin
+                && stored_history(stored, origin).is_none()
+            {
+                record_history(stored, origin, cluster);
+            }
+            if let Some(entry) = stored.clusters.0.get_mut(cluster.as_str()) {
+                entry.read_only = false;
+                entry.revision = revision.clone();
+            } else {
+                stored.clusters.0.insert(
+                    cluster.as_str().to_owned(),
+                    ClusterEntry {
+                        read_only: false,
+                        revision: revision.clone(),
+                        endpoints: [endpoint.as_str().to_owned()].into(),
+                    },
+                );
+            }
+            Ok((true, Access::Writable(Revision::new(revision))))
+        })
+    }
+
+    /// The user accepts that `origin`, which reached `from` before, now reaches this
+    /// cluster. Grants nothing else. `from` is what the question named: if the history
+    /// says something else by now, nothing changes and the question must be asked anew.
+    pub fn confirm_cluster(
+        &self,
+        origin: &Origin,
+        from: &ClusterId,
+        identity: &Identity,
+    ) -> Result<Access, &'static str> {
+        let (cluster, endpoint) = match identity {
+            Identity::Known { cluster, endpoint } => (cluster, endpoint),
+            Identity::Unclear(text) => {
+                return Ok(Access::Restricted(Restriction::Unclear(text)));
+            }
+        };
+        self.update(|stored| {
+            if let Some(seen) = stored_history(stored, origin)
+                && seen != from.as_str()
+            {
+                let access = decide(stored, Some(origin), cluster, endpoint);
+                return Ok((false, access));
+            }
+            let changed = stored_history(stored, origin) != Some(cluster.as_str());
+            if changed {
+                record_history(stored, origin, cluster);
+            }
+            Ok((changed, decide(stored, Some(origin), cluster, endpoint)))
+        })
+    }
+
+    /// The user accepts this endpoint for the cluster, whichever context uses it.
+    pub fn confirm_endpoint(
+        &self,
+        origin: Option<&Origin>,
+        identity: &Identity,
+    ) -> Result<Access, &'static str> {
+        let (cluster, endpoint) = match identity {
+            Identity::Known { cluster, endpoint } => (cluster, endpoint),
+            Identity::Unclear(text) => {
+                return Ok(Access::Restricted(Restriction::Unclear(text)));
+            }
+        };
+        self.update(|stored| {
+            let mut changed = false;
+            if let Some(entry) = stored.clusters.0.get_mut(cluster.as_str()) {
+                changed = entry.endpoints.insert(endpoint.as_str().to_owned());
+            }
+            let access = decide(stored, origin, cluster, endpoint);
+            Ok((changed, access))
+        })
+    }
+
+    fn first_visit(
+        &self,
+        origin: &Origin,
+        cluster: &ClusterId,
+        endpoint: &EndpointId,
+    ) -> Result<Access, &'static str> {
+        self.update(|stored| {
+            let missing = stored_history(stored, origin).is_none();
+            if missing {
+                record_history(stored, origin, cluster);
+            }
+            Ok((missing, decide(stored, Some(origin), cluster, endpoint)))
+        })
+    }
+
+    fn read(&self) -> Result<Stored, &'static str> {
+        match fs::read(self.dir.join(FILE_NAME)) {
+            Ok(bytes) => parse(&bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Stored::empty()),
+            Err(_) => Err(UNREAD_SETTINGS_TEXT),
+        }
+    }
+
+    fn open_lock(&self) -> io::Result<fs::File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(LOCK_NAME))
+    }
+
+    fn can_share_lock(&self) -> bool {
+        let Ok(file) = self.open_lock() else {
+            return false;
+        };
+        match file.try_lock_shared() {
+            Ok(()) | Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => false,
+        }
+    }
+
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Stored) -> Result<(bool, T), &'static str>,
+    ) -> Result<T, &'static str> {
+        fs::create_dir_all(&self.dir).map_err(|_| UNSAVED_TEXT)?;
+        let lock = self.open_lock().map_err(|_| UNSAVED_TEXT)?;
+        let start = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+                    thread::sleep(LOCK_RETRY);
+                }
+                Err(_) => return Err(UNSAVED_TEXT),
+            }
+        }
+
+        let mut stored = self.read()?;
+        let (changed, result) = change(&mut stored)?;
+        if changed {
+            let bytes = serde_json::to_vec(&stored).map_err(|_| UNSAVED_TEXT)?;
+            parse(&bytes).map_err(|_| UNSAVED_TEXT)?;
+            write_atomic(&self.dir, &bytes)?;
+        }
+        Ok(result)
+    }
+}
+
+fn write_atomic(dir: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| UNSAVED_TEXT)?;
+    temp.write_all(bytes).map_err(|_| UNSAVED_TEXT)?;
+    temp.as_file().sync_all().map_err(|_| UNSAVED_TEXT)?;
+    temp.persist(dir.join(FILE_NAME))
+        .map_err(|_| UNSAVED_TEXT)?;
+    #[cfg(unix)]
+    {
+        let folder = fs::File::open(dir).map_err(|_| UNSURE_TEXT)?;
+        folder.sync_all().map_err(|_| UNSURE_TEXT)?;
+    }
+    Ok(())
+}
+
+fn new_revision() -> Result<String, &'static str> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| UNSAVED_TEXT)?;
+    Ok(crate::kube::hex(&bytes))
+}
+
+fn stored_access(stored: &Stored, cluster: &ClusterId, endpoint: &EndpointId) -> Access {
+    let Some(entry) = stored.clusters.0.get(cluster.as_str()) else {
+        return Access::ReadOnly(None);
+    };
+    if !entry.endpoints.contains(endpoint.as_str()) {
+        return Access::Restricted(Restriction::NewEndpoint);
+    }
+    let revision = Revision::new(entry.revision.clone());
+    if entry.read_only {
+        Access::ReadOnly(Some(revision))
+    } else {
+        Access::Writable(revision)
+    }
+}
+
+/// A context that reached another cluster is asked about that first, whichever
+/// operation asked.
+fn decide(
+    stored: &Stored,
+    origin: Option<&Origin>,
+    cluster: &ClusterId,
+    endpoint: &EndpointId,
+) -> Access {
+    if let Some(origin) = origin
+        && let Some(seen) = stored_history(stored, origin)
+        && seen != cluster.as_str()
+    {
+        return Access::Restricted(Restriction::Moved(ClusterId::new(seen.to_owned())));
+    }
+    stored_access(stored, cluster, endpoint)
+}
+
+fn stored_history<'a>(stored: &'a Stored, origin: &Origin) -> Option<&'a str> {
+    stored
+        .contexts
+        .0
+        .get(&origin.file)?
+        .0
+        .get(&origin.context)
+        .map(String::as_str)
+}
+
+fn record_history(stored: &mut Stored, origin: &Origin, cluster: &ClusterId) {
+    stored
+        .contexts
+        .0
+        .entry(origin.file.clone())
+        .or_insert_with(|| Unique(BTreeMap::new()))
+        .0
+        .insert(origin.context.clone(), cluster.as_str().to_owned());
+}
+
+fn parse(bytes: &[u8]) -> Result<Stored, &'static str> {
+    let version: Version = serde_json::from_slice(bytes).map_err(|_| DAMAGED_TEXT)?;
+    if version.version > 1 {
+        return Err(NEWER_TEXT);
+    }
+    if version.version != 1 {
+        return Err(DAMAGED_TEXT);
+    }
+    let stored: Stored = serde_json::from_slice(bytes).map_err(|_| DAMAGED_TEXT)?;
+    stored.validate()?;
+    Ok(stored)
+}
+
+#[derive(Deserialize)]
+struct Version {
+    version: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    version: u32,
+    clusters: Unique<String, ClusterEntry>,
+    contexts: Unique<PathBuf, Unique<String, String>>,
+}
+
+impl Stored {
+    fn empty() -> Self {
+        Self {
+            version: 1,
+            clusters: Unique(BTreeMap::new()),
+            contexts: Unique(BTreeMap::new()),
+        }
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        for entry in self.clusters.0.values() {
+            if !valid_revision(&entry.revision) {
+                return Err(DAMAGED_TEXT);
+            }
+        }
+        for path in self.contexts.0.keys() {
+            if !path.is_absolute() {
+                return Err(DAMAGED_TEXT);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClusterEntry {
+    read_only: bool,
+    revision: String,
+    endpoints: BTreeSet<String>,
+}
+
+fn valid_revision(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Serialize)]
+struct Unique<K, V>(BTreeMap<K, V>);
+
+impl<'de, K, V> Deserialize<'de> for Unique<K, V>
+where
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueVisitor<K, V>(PhantomData<(K, V)>);
+
+        impl<'de, K, V> Visitor<'de> for UniqueVisitor<K, V>
+        where
+            K: Deserialize<'de> + Ord,
+            V: Deserialize<'de>,
+        {
+            type Value = Unique<K, V>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map without duplicate keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut values = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<K, V>()? {
+                    if values.contains_key(&key) {
+                        return Err(de::Error::custom("duplicate key"));
+                    }
+                    values.insert(key, value);
+                }
+                Ok(Unique(values))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueVisitor(PhantomData))
+    }
+}

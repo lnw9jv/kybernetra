@@ -267,13 +267,15 @@ without connecting and labels `current-context` without selecting it. It
 connects only to the context you choose. Credential plugins are found on
 the `PATH` the app inherits, so start it from a shell until it has a bundle. `cmd-k` switches context and
 `cmd-r` reconnects the current one, reading the kubeconfig again: renewed
-credentials are used, as is a changed namespace unless you picked one or all, but a context that now points at
-another server or CA, as a recreated local cluster does, or changes its proxy
-or TLS settings, needs an app restart.
+credentials are used, as is a changed namespace unless you picked one or all, but a context that another
+kubeconfig file now defines, or that now points at another server or CA, as a recreated local cluster does,
+or that changes its proxy or TLS settings, needs an app restart.
 
 A cluster is told by `Backend::identity` (`docs/decisions/cluster-identity.md`),
 never by the name of a context or cluster entry, nor by its URL. Treat
 `Unclear` as read-only.
+
+Whether a connection may write is asked of `settings::Store` (`docs/decisions/cluster-settings.md`) each time, never kept: another process may have changed it. Call it off the UI thread. Anything but `Writable` is read-only. Never overwrite a settings file that cannot be read, and raise its `version` with any new field.
 
 Run these checks from the workspace root as applicable.
 

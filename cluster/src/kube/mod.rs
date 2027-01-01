@@ -16,6 +16,7 @@ mod table;
 mod topology;
 mod watch;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ::kube::Error;
@@ -29,6 +30,7 @@ use crate::ContextEntry;
 pub use backend::{AbortOnDrop, Io, KubeBackend, KubeConnector};
 pub use contexts::contexts;
 pub use discovery::{REQUEST_TIMEOUT, discover, discover_within, resources_from_list};
+pub(crate) use identity::hex;
 pub use identity::{
     NO_TLS_TEXT, NO_UID_TEXT, OTHER_TEXT, REFUSED_TEXT, UNREAD_TEXT, UNVERIFIED_TEXT, endpoint,
     identity,
@@ -70,23 +72,27 @@ pub fn from_paths(
     paths: Vec<PathBuf>,
     io: &Io,
 ) -> Result<Option<(Vec<ContextEntry>, KubeConnector)>, Failure> {
-    let Some(kubeconfig) = load(&paths)? else {
+    let Some((kubeconfig, origins)) = load(&paths)? else {
         return Ok(None);
     };
     Ok(Some((
         contexts(&kubeconfig),
-        KubeConnector::new(kubeconfig, io.handle()).reloading(paths, io),
+        KubeConnector::new(kubeconfig, io.handle()).reloading(paths, origins, io),
     )))
 }
 
+type Loaded = (Kubeconfig, BTreeMap<String, PathBuf>);
+
 /// Reads and merges the files of [`from_paths`]; `None` when none is named.
-fn load(paths: &[PathBuf]) -> Result<Option<Kubeconfig>, Failure> {
+/// Returns each context's defining file alongside the merged kubeconfig.
+fn load(paths: &[PathBuf]) -> Result<Option<Loaded>, Failure> {
     let failed = || Failure::Config(KUBECONFIG_TEXT.into());
     let named: Vec<_> = paths.iter().filter(|p| !p.as_os_str().is_empty()).collect();
     if named.is_empty() {
         return Ok(None);
     }
     let mut merged: Option<Kubeconfig> = None;
+    let mut origins = BTreeMap::new();
     for path in named {
         if !path.try_exists().map_err(|_| failed())? {
             continue;
@@ -94,12 +100,20 @@ fn load(paths: &[PathBuf]) -> Result<Option<Kubeconfig>, Failure> {
         let mut config = Kubeconfig::read_from(path).map_err(|_| failed())?;
         // Like kubectl, an empty value does not hide a later file's.
         config.current_context = config.current_context.filter(|name| !name.is_empty());
+        let absolute = std::path::absolute(path).map_err(|_| failed())?;
+        for named in &config.contexts {
+            origins
+                .entry(named.name.clone())
+                .or_insert_with(|| absolute.clone());
+        }
         merged = Some(match merged {
             Some(earlier) => earlier.merge(config).map_err(|_| failed())?,
             None => config,
         });
     }
-    merged.map(Some).ok_or_else(failed)
+    merged
+        .map(|config| Some((config, origins)))
+        .ok_or_else(failed)
 }
 
 /// Maps a kube error to text that is safe to show. `action` is words

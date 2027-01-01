@@ -151,6 +151,65 @@ fn files_are_merged() {
 }
 
 #[test]
+fn the_first_file_that_defines_a_context_is_its_origin() {
+    let io = Io::new().expect("runtime");
+    let dir = Dir::new("origin");
+    let first = dir.file("first", &config("a", &[("a", "x"), ("shared", "x")]));
+    let second = dir.file("second", &config("b", &[("b", "x"), ("shared", "y")]));
+    let gone = dir.missing("gone");
+    let (_, connector) = from_paths(vec![gone, first.clone(), second.clone()], &io)
+        .unwrap()
+        .unwrap();
+    let file = |context: &str| connector.origin(context).map(|origin| origin.file);
+    assert_eq!(file("a"), Some(first.clone()));
+    assert_eq!(file("shared"), Some(first));
+    assert_eq!(file("b"), Some(second));
+    assert_eq!(file("other"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_origin_is_absolute_and_keeps_links() {
+    let io = Io::new().expect("runtime");
+    let dir = Dir::new("origin-link");
+    let real = dir.file("real", &config("a", &[("a", "x")]));
+    let link = dir.missing("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    // `absolute` drops the `.`, which a path taken as it is would keep.
+    let (_, connector) = from_paths(vec![dir.0.join("./link")], &io)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        connector.origin("a").unwrap().file.as_os_str(),
+        link.as_os_str()
+    );
+}
+
+#[test]
+fn a_changed_context_origin_requires_restart() {
+    let io = Io::new().expect("runtime");
+    let dir = Dir::new("origin-changed");
+    let shared = config("\"\"", &[("shared", "default")]);
+    let first = dir.file("first", &shared);
+    let second = dir.file("second", &shared);
+    let (entries, connector) = from_paths(vec![first, second], &io).unwrap().unwrap();
+    let connect = || io.handle().block_on(connector.connect(&entries[0]));
+    assert!(connect().is_ok());
+
+    // The second file names the same cluster and server: only the file differs.
+    dir.file("first", &config("\"\"", &[("other", "default")]));
+    assert_eq!(
+        connect().err(),
+        Some(Failure::Config(
+            "another kubeconfig file now defines this context; restart to connect to it".into()
+        ))
+    );
+
+    dir.file("first", &shared);
+    assert!(connect().is_ok());
+}
+
+#[test]
 fn only_missing_files_is_a_failure_not_silence() {
     // A typo in `$KUBECONFIG` must not look like "no contexts".
     let io = Io::new().expect("runtime");

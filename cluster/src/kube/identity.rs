@@ -53,11 +53,16 @@ pub fn endpoint(config: &Config) -> Result<EndpointId, &'static str> {
     for cert in &certs {
         field(&mut digest, cert);
     }
-    let mut hex = String::with_capacity(64);
-    for byte in digest.finish().as_ref() {
+    let hex = hex(digest.finish().as_ref());
+    Ok(EndpointId::new(format!("sha256:{hex}")))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok(EndpointId::new(format!("sha256:{hex}")))
+    hex
 }
 
 fn field(digest: &mut Context, bytes: &[u8]) {

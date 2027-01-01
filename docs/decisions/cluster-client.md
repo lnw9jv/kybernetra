@@ -56,7 +56,9 @@ Measured on 2026-12-19 with `cargo metadata --format-version 1 --locked --offlin
   then names another cluster, or whose cluster entry has another server, CA,
   TLS server name, TLS verification setting or proxy URL, is refused until a
   restart (`every_connect_reads_the_files_again`); recreating a local cluster
-  does that. A CA file rewritten in place is not noticed.
+  does that. A context that another kubeconfig file now defines is refused
+  until a restart (`a_changed_context_origin_requires_restart`). A CA file
+  rewritten in place is not noticed.
 - **No implicit connection.** A context is connected only after the user picks
   it. `current-context` is labelled, never preselected.
 - **Failure text.** Shown text is built from fixed strings, details

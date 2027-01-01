@@ -1,6 +1,8 @@
 //! Which cluster a connection reaches, whatever the context, user or URL.
 //! See `docs/decisions/cluster-identity.md`.
 
+use std::path::PathBuf;
+
 /// Which cluster: the UID of its `kube-system` Namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClusterId(String);
@@ -37,4 +39,47 @@ pub enum Identity {
         endpoint: EndpointId,
     },
     Unclear(&'static str),
+}
+
+/// A context, by the kubeconfig file that defines it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Origin {
+    /// Absolute. Links in it are not resolved.
+    pub file: PathBuf,
+    pub context: String,
+}
+
+/// Changes with every change of a cluster's setting and never comes back.
+/// An approval holds only for the revision it was given under.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Revision(String);
+
+impl Revision {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What one connection may do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Access {
+    Writable(Revision),
+    /// The setting of the cluster, or, without a revision, the default of one
+    /// that has no setting yet.
+    ReadOnly(Option<Revision>),
+    /// Read-only whatever the setting. The user cannot switch it off.
+    Restricted(Restriction),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Restriction {
+    Unclear(&'static str),
+    Settings(&'static str),
+    /// The context reached this other cluster before.
+    Moved(ClusterId),
+    NewEndpoint,
 }

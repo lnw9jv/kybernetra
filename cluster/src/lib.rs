@@ -24,6 +24,7 @@ mod manifest;
 mod merged;
 pub mod mock;
 mod router;
+pub mod settings;
 
 pub use merged::watch_together;
 pub use router::Router;
