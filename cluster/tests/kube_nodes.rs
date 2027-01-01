@@ -195,8 +195,12 @@ async fn nodes_show_without_a_count_when_pods_are_refused_or_unreadable() {
         assert_eq!(counted(&mut stream).await, "");
         // The answer changes nothing: above all it is no count of 0.
         let later = tokio::time::timeout(COUNT_EVERY / 2, stream.next()).await;
-        assert!(!format!("{later:?}").contains("/110"), "{later:?}");
-        assert!(!format!("{later:?}").contains("\"0\""), "{later:?}");
+        if let Ok(Some(WatchUpdate::Snapshot(ref rows))) = later {
+            assert!(
+                rows.iter().all(|row| row.extra.cells[1].is_empty()),
+                "{later:?}"
+            );
+        }
     }
 }
 
