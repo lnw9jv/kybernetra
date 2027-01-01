@@ -1,6 +1,7 @@
 //! Offline Kubernetes resource navigation model for Kybernetra.
 
 pub mod catalog;
+pub mod cluster;
 pub mod columns;
 pub mod events;
 pub mod exec;

@@ -4422,6 +4422,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kybernetra",
+ "ring",
  "serde-saphyr 3.2.0",
  "serde_json",
  "tempfile",

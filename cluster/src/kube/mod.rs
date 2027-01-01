@@ -7,6 +7,7 @@ pub mod baseline;
 mod contexts;
 mod discovery;
 mod exec;
+mod identity;
 mod logs;
 mod manifest;
 mod nodes;
@@ -28,6 +29,10 @@ use crate::ContextEntry;
 pub use backend::{AbortOnDrop, Io, KubeBackend, KubeConnector};
 pub use contexts::contexts;
 pub use discovery::{REQUEST_TIMEOUT, discover, discover_within, resources_from_list};
+pub use identity::{
+    NO_TLS_TEXT, NO_UID_TEXT, OTHER_TEXT, REFUSED_TEXT, UNREAD_TEXT, UNVERIFIED_TEXT, endpoint,
+    identity,
+};
 pub use logs::{containers, follow};
 pub use manifest::{apply, dry_run, manifest};
 pub use nodes::{COUNT_EVERY, with_pod_counts};

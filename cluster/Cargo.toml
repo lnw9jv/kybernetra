@@ -23,6 +23,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 serde-saphyr = "3.1.0"
 # The versions kube already builds.
 http = "1"
+ring = "0.17"
 tokio-tungstenite = "0.30"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -31,6 +32,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tempfile = "3"
 
 [dev-dependencies]
+tempfile = "3"
 tower-test = "0.4.0"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
