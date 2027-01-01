@@ -18,7 +18,7 @@ kybernetra-terminal = { path = "../terminal" }
 futures = "0.3"
 gpui-kit = { version = "=1.1.0", features = ["tree-sitter-yaml"] }
 # The version GPUI already builds. For local time.
-jiff = "0.2"
+jiff = "1.1"
 # The version gpui-kit already builds.
 similar = "2.7"
 
