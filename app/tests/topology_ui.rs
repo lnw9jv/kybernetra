@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::health::Level;
+use kybernetra::navigation::Scope;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
 use kybernetra::topology::{
@@ -626,6 +627,10 @@ async fn retry_from_details_does_not_strand_the_keys(cx: &mut TestAppContext) {
 
 /// Pods are not reachable by a row of Deployments, so select them directly.
 fn open_pod(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    open_pod_named(shell, cx, "checkout-7d9f-abcde");
+}
+
+fn open_pod_named(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
     shell.update(cx, |shell, cx| {
         let CatalogState::Ready(items) = shell.session().catalog() else {
             panic!("catalog not ready")
@@ -642,13 +647,60 @@ fn open_pod(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
         let ListState::Ready(rows) = s.session().list() else {
             panic!("no rows")
         };
-        s.session().object_ref(&rows[0]).expect("pod ref")
+        let row = rows
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap_or_else(|| panic!("pod {name}"));
+        s.session().object_ref(row).expect("pod ref")
     });
     shell.update(cx, |shell, cx| {
         let origin = shell.origin().expect("origin");
         shell.open_object(origin, source, cx);
     });
     cx.run_until_parked();
+    focus(shell, cx, |s| s.details_focus());
+}
+
+fn catalog_resource(
+    shell: &Entity<Shell>,
+    cx: &VisualTestContext,
+    plural: &str,
+) -> kybernetra::catalog::Resource {
+    shell.read_with(cx, |s, _| {
+        let CatalogState::Ready(items) = s.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        items
+            .iter()
+            .find(|r| r.plural == plural)
+            .unwrap_or_else(|| panic!("{plural} kind"))
+            .clone()
+    })
+}
+
+fn claim_facts(
+    resource: kybernetra::catalog::Resource,
+    name: &str,
+    uid: &str,
+    state: &str,
+) -> Facts {
+    Facts {
+        object: ObjectRef {
+            resource,
+            namespace: "payments".into(),
+            name: name.into(),
+            uid: uid.into(),
+        },
+        labels: BTreeMap::new(),
+        owners: vec![],
+        pod: None,
+        service_selector: None,
+        endpoint: None,
+        claim: Some(kybernetra::topology::ClaimFacts {
+            state: state.into(),
+            controller: None,
+        }),
+    }
 }
 
 fn open_service(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
@@ -1064,6 +1116,7 @@ async fn a_forbidden_endpoint_branch_keeps_owner_and_events(cx: &mut TestAppCont
             pod: None,
             service_selector: Some(BTreeMap::from([("app".into(), "checkout".into())])),
             endpoint: None,
+            claim: None,
         }],
     );
     cluster.set_events(&service_uid, vec![event("e", "BackOff")]);
@@ -1307,6 +1360,7 @@ async fn an_owner_without_topology_opens(cx: &mut TestAppContext) {
             }),
             service_selector: None,
             endpoint: None,
+            claim: None,
         }],
     );
     cluster.set_others(vec![Facts {
@@ -1316,6 +1370,7 @@ async fn an_owner_without_topology_opens(cx: &mut TestAppContext) {
         pod: None,
         service_selector: None,
         endpoint: None,
+        claim: None,
     }]);
     let context = ContextEntry {
         name: "owned".into(),
@@ -1484,6 +1539,18 @@ async fn one_object_in_two_relationships_is_two_links(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(detail_name(&shell, &cx).as_deref(), Some("checkout-config"));
     assert_eq!(selected(&shell, &cx), "configmaps");
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("checkout-7d9f-abcde")
+    );
+    assert_eq!(
+        highlighted(&mut cx),
+        [owned],
+        "Back highlights the relation that was followed, not the first one"
+    );
 }
 
 #[gpui_kit::test]
@@ -1540,6 +1607,7 @@ async fn an_owned_config_map_keeps_its_note(cx: &mut TestAppContext) {
             pod: None,
             service_selector: None,
             endpoint: None,
+            claim: None,
         }],
     );
     cx.simulate_keystrokes("down enter");
@@ -1671,6 +1739,7 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
             pod: None,
             service_selector: None,
             endpoint: None,
+            claim: None,
         },
         inputs: vec![],
         events: Default::default(),
@@ -1755,6 +1824,7 @@ fn an_owner_that_cannot_be_opened_is_a_neutral_note() {
             pod: None,
             service_selector: None,
             endpoint: None,
+            claim: None,
         },
         inputs: vec![],
         events: Default::default(),
@@ -2016,18 +2086,20 @@ async fn a_refused_link_click_leaves_focus_where_it_was(cx: &mut TestAppContext)
 
     // A click made from the panel as drawn, but a refresh is waiting for its
     // answer by the time it lands, so the session refuses to follow the link.
-    let (origin, snapshot, target) = shell.read_with(&cx, |s, _| {
+    let (origin, snapshot, (relation, target)) = shell.read_with(&cx, |s, _| {
         let session = s.session();
-        let target = panel(session)
+        let (relation, target) = panel(session)
             .expect("panel")
             .body
             .into_iter()
             .find_map(|item| match item {
-                Item::Link { target, .. } => Some(*target),
+                Item::Link {
+                    relation, target, ..
+                } => Some((relation, *target)),
                 _ => None,
             })
             .expect("a link");
-        (s.origin(), session.shown_detail(), target)
+        (s.origin(), session.shown_detail(), (relation, target))
     });
     let _gate = cluster.hold_topology();
     shell.update(&mut cx, |shell, cx| {
@@ -2035,7 +2107,7 @@ async fn a_refused_link_click_leaves_focus_where_it_was(cx: &mut TestAppContext)
         shell.refresh_detail(origin, cx);
     });
     shell.update_in(&mut cx, |shell, window, cx| {
-        shell.open_link(origin, snapshot, target, window, cx);
+        shell.open_link(origin, snapshot, relation, target, window, cx);
     });
 
     assert!(
@@ -2659,6 +2731,319 @@ async fn a_very_long_name_leaves_room_for_the_relationships(cx: &mut TestAppCont
     cx.run_until_parked();
     let items = cx.debug_bounds("details-items").unwrap();
     assert!(items.size.height >= px(160.), "{items:?}");
+}
+
+// ---- volume claims ---------------------------------------------------------
+
+const LEDGER_POD_UID: &str = "ledger-5c4b-fghij.pods.core";
+const LEDGER_CLAIM_UID: &str = "ledger-data.persistentvolumeclaims.core";
+
+fn claim_evidence(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
+    shell.read_with(cx, |s, _| {
+        panel(s.session())
+            .expect("panel")
+            .body
+            .into_iter()
+            .find_map(|item| match item {
+                Item::Link {
+                    target, evidence, ..
+                } if target.name == "ledger-data" => Some(evidence),
+                _ => None,
+            })
+            .expect("claim link")
+    })
+}
+
+#[gpui_kit::test]
+async fn a_pod_shows_its_claims_and_leads_to_their_events(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let resource = catalog_resource(&shell, &cx, "persistentvolumeclaims");
+    cluster.set_others(vec![claim_facts(
+        resource,
+        "ledger-data",
+        LEDGER_CLAIM_UID,
+        "Pending",
+    )]);
+    cluster.set_events(LEDGER_CLAIM_UID, vec![event("e", "ProvisioningFailed")]);
+    open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+
+    let body = texts(&shell, &cx);
+    assert!(
+        body.contains(&"Uses PersistentVolumeClaims".to_string()),
+        "{body:?}"
+    );
+    assert!(
+        body.contains(&"link PersistentVolumeClaim ledger-data".to_string()),
+        "{body:?}"
+    );
+    assert_eq!(
+        claim_evidence(&shell, &cx),
+        "Pending, used at /var/lib/ledger"
+    );
+
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("ledger-data"));
+    assert_eq!(selected(&shell, &cx), "persistentvolumeclaims");
+    let body = texts(&shell, &cx);
+    assert!(
+        body.contains(&"Warning: ProvisioningFailed".to_string()),
+        "{body:?}"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("ledger-5c4b-fghij")
+    );
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("ledger-data"));
+}
+
+#[gpui_kit::test]
+async fn a_failed_mount_is_told_by_the_pods_events(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_events(LEDGER_POD_UID, vec![event("e", "FailedMount")]);
+    open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+
+    let body = texts(&shell, &cx);
+    assert!(
+        body.contains(&"Warning: FailedMount".to_string()),
+        "{body:?}"
+    );
+    assert!(
+        body.contains(&"link PersistentVolumeClaim ledger-data".to_string()),
+        "{body:?}"
+    );
+    assert_eq!(
+        claim_evidence(&shell, &cx),
+        "Bound, used at /var/lib/ledger"
+    );
+}
+
+#[gpui_kit::test]
+async fn refused_claims_and_refused_events_hide_nothing_else(cx: &mut TestAppContext) {
+    {
+        let (shell, mut cx, cluster) = common::open_staging(cx).await;
+        cluster.set_events(LEDGER_POD_UID, vec![event("e", "FailedMount")]);
+        cluster.forbid("", "persistentvolumeclaims");
+        open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+
+        let body = texts(&shell, &cx);
+        let at = body
+            .iter()
+            .position(|text| text == "Uses PersistentVolumeClaims")
+            .expect("claims heading");
+        assert_eq!(body[at + 1], "Access denied: cannot read ledger-data");
+        assert!(!body.iter().any(|text| text == "No matches"));
+        assert!(
+            body.contains(&"Warning: FailedMount".to_string()),
+            "{body:?}"
+        );
+    }
+
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.forbid("", "events");
+    open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+    let body = texts(&shell, &cx);
+    assert!(
+        body.contains(&"link PersistentVolumeClaim ledger-data".to_string()),
+        "{body:?}"
+    );
+    assert!(
+        body.contains(&"Access denied: cannot list events".to_string()),
+        "{body:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_claim_of_another_object_is_a_conflict(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+    let mut source = shell.read_with(&cx, |s, _| {
+        let Some(DetailState::Ready { snapshot, .. }) = s.session().detail() else {
+            panic!("detail not ready")
+        };
+        snapshot.source.clone()
+    });
+    let pod = source.pod.as_mut().expect("pod facts");
+    pod.claims_by_volume.clear();
+    pod.claims_by_volume.insert(
+        "scratch".into(),
+        kybernetra::topology::ClaimRef {
+            name: "ledger-data".into(),
+            ephemeral: true,
+        },
+    );
+    cluster.set_facts(Kind::Pod, vec![source]);
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+
+    let items = shell.read_with(&cx, |s, _| panel(s.session()).expect("panel").body);
+    assert!(
+        items.contains(&Item::Note(
+            Level::Warning,
+            "Conflict: ledger-data was not created for this Pod".into(),
+        )),
+        "{items:?}"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item, Item::Link { target, .. } if target.name == "ledger-data")),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn a_transient_issue_with_a_name_says_which() {
+    use kybernetra::topology::{Branch, ClaimLink, Facts, Issue, Link, Relation, Snapshot};
+
+    let resource = |kind: &str, plural: &str| kybernetra::catalog::Resource {
+        group: "".into(),
+        version: "v1".into(),
+        kind: kind.into(),
+        singular: kind.to_lowercase(),
+        plural: plural.into(),
+        short_names: vec![],
+        namespaced: true,
+    };
+    let snapshot = Snapshot {
+        source: Facts {
+            object: ObjectRef {
+                resource: resource("Pod", "pods"),
+                namespace: "payments".into(),
+                name: "checkout".into(),
+                uid: "p1".into(),
+            },
+            labels: BTreeMap::new(),
+            owners: vec![],
+            pod: None,
+            service_selector: None,
+            endpoint: None,
+            claim: None,
+        },
+        inputs: vec![],
+        events: Default::default(),
+    };
+    let state = DetailState::Ready {
+        snapshot: Box::new(snapshot),
+        branches: vec![Branch {
+            relation: Relation::Claims,
+            links: vec![Link {
+                target: ObjectRef {
+                    resource: resource("PersistentVolumeClaim", "persistentvolumeclaims"),
+                    namespace: "payments".into(),
+                    name: "data-b".into(),
+                    uid: "pvc-b".into(),
+                },
+                evidence: Evidence::Claim(ClaimLink {
+                    state: "Bound".into(),
+                    paths: ["/data".to_string()].into(),
+                }),
+            }],
+            issues: vec![Issue {
+                target: Some("data-a".into()),
+                kind: IssueKind::Transient,
+            }],
+        }],
+    };
+    let items = body(&state);
+    assert!(items.contains(&Item::Heading("Uses PersistentVolumeClaims".into())));
+    assert!(items.contains(&Item::Note(
+        Level::Warning,
+        "Incomplete: data-a could not be read".into()
+    )));
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, Item::Link { target, .. } if target.name == "data-b"))
+    );
+}
+
+#[gpui_kit::test]
+async fn a_refresh_keeps_the_claim_highlighted(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let resource = catalog_resource(&shell, &cx, "persistentvolumeclaims");
+    cluster.set_others(vec![claim_facts(
+        resource.clone(),
+        "ledger-data",
+        LEDGER_CLAIM_UID,
+        "Pending",
+    )]);
+    open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+    cx.simulate_keystrokes("down down");
+    cx.run_until_parked();
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("ledger-data"));
+
+    cluster.set_others(vec![claim_facts(
+        resource,
+        "ledger-data",
+        LEDGER_CLAIM_UID,
+        "Bound",
+    )]);
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("ledger-data"));
+    assert_eq!(
+        claim_evidence(&shell, &cx),
+        "Bound, used at /var/lib/ledger"
+    );
+}
+
+#[gpui_kit::test]
+async fn retrying_the_same_namespace_keeps_the_claim_trail(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("ledger-data"));
+
+    cluster.deny_watch("", "persistentvolumeclaims");
+    cx.run_until_parked();
+    shell.update_in(&mut cx, |shell, window, cx| {
+        shell.choose_scope(Scope::one("payments"), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("ledger-data"));
+
+    let origin = shell.read_with(&cx, |shell, _| shell.origin().expect("origin"));
+    shell.update(&mut cx, |shell, cx| {
+        shell.back(origin, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        detail_name(&shell, &cx).as_deref(),
+        Some("ledger-5c4b-fghij")
+    );
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("ledger-data"));
+}
+
+#[gpui_kit::test]
+async fn a_recreated_claim_is_not_opened_by_the_old_link(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    let resource = catalog_resource(&shell, &cx, "persistentvolumeclaims");
+    open_pod_named(&shell, &mut cx, "ledger-5c4b-fghij");
+    cluster.set_others(vec![claim_facts(
+        resource,
+        "ledger-data",
+        "a-new-claim-uid",
+        "Pending",
+    )]);
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+
+    let body = texts(&shell, &cx);
+    assert!(
+        body.first()
+            .is_some_and(|text| text.starts_with("Replaced: a different object now has this name")),
+        "{body:?}"
+    );
+    assert!(
+        !body.iter().any(|text| text.contains("Pending, used at")),
+        "{body:?}"
+    );
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("ledger-data"));
 }
 
 // ---- events ----------------------------------------------------------------

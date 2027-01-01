@@ -71,8 +71,14 @@ metadata:
   namespace: payments
 rules:
   - apiGroups: [""]
-    resources: [pods, services, configmaps]
+    resources: [pods, services, configmaps, persistentvolumeclaims]
     verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list]
   - apiGroups: [apps]
     resources: [deployments, replicasets]
     verbs: [get, list, watch]
@@ -155,11 +161,11 @@ are.
 - The Pods of a node are counted every 30 seconds, without those that have finished.
 - The table lists up to ten namespaces, or all of them. The choice is forgotten when
   the app closes.
-- Relationships are read for Deployments, ReplicaSets and Pods. They are a
-  snapshot; press `r` to read them again.
-- Events are shown in the details of Deployments, ReplicaSets, Pods, Services and
-  ConfigMaps, and only the newest 50 of the object itself. They are part of the same
-  snapshot.
+- Relationships are read for Deployments, ReplicaSets, Pods and Services. They
+  are a snapshot; press `r` to read them again.
+- Events are shown in the details of Deployments, ReplicaSets, Pods, Services,
+  ConfigMaps and PersistentVolumeClaims, and only the newest 50 of the object itself.
+  They are part of the same snapshot.
 - The details of a Pod show its conditions, the state of each container and why it
   last stopped, also as part of that snapshot, with its image and image ID, and the
   requests and limits of its spec. Labels and annotations come last. Ready and Restarts
@@ -206,9 +212,11 @@ Suppose a Pod starts crashing after a configuration change. The prototype suppor
 
 1. **Trace the workload.** Follow ownership from the Deployment through its
    ReplicaSet to the Pod. In the staging demo, use Down and Enter to open
-   checkout and follow its links. The Pod shows mounted ConfigMaps and
-   matching Services. Press Esc to go back or `r` to refresh. Rows without
-   a name or UID stay visible but cannot open details.
+   checkout and follow its links. The Pod shows mounted ConfigMaps, its
+   PersistentVolumeClaims and matching Services. Open the `ledger` Pod to
+   follow `ledger-data` to the claim and its Events. Press Esc to go back or
+   `r` to refresh. Rows without a name or UID stay visible but cannot open
+   details.
 2. **Read the container's log.** From the Pod's details press `l`; with more
    than one container, pick one. In the staging demo, `p` shows checkout's
    previous run, which ends in the crash. Press `t` for a

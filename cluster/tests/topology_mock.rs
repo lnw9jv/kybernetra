@@ -7,8 +7,8 @@ use kybernetra::events::ObjectEvent;
 use kybernetra::pod::{Now, Resources};
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{
-    Branch, ContainerKind, Endpoint, EndpointTarget, Evidence, Facts, Issue, IssueKind, Kind,
-    ObjectRef, Owner, Relation, Snapshot, TopologyError, resolve,
+    Branch, ClaimRef, ContainerKind, Endpoint, EndpointTarget, Evidence, Facts, Issue, IssueKind,
+    Kind, ObjectRef, Owner, Relation, Snapshot, TopologyError, is_claim, resolve,
 };
 use kybernetra_cluster::mock::{MockCluster, demo};
 use kybernetra_cluster::{Backend, Connector};
@@ -46,7 +46,10 @@ impl Fixture {
 
     /// The table row's identity, as the UI would hold it.
     fn row(&self, kind: Kind, name: &str) -> ObjectRef {
-        let resource = self.resource(kind);
+        self.row_of(self.resource(kind), name)
+    }
+
+    fn row_of(&self, resource: Resource, name: &str) -> ObjectRef {
         let mut stream = self.backend.watch(&resource, Some("payments"));
         let Some(WatchUpdate::Snapshot(rows)) = block_on(stream.next()) else {
             panic!("no snapshot")
@@ -208,7 +211,136 @@ fn unrelated_ledger_workload_stays_separate() {
     assert_eq!(branches[0].links[0].target.name, "ledger-5c4b");
     let pod = f.branches(f.row(Kind::Pod, "ledger-5c4b-fghij"));
     assert_eq!(pod[0].links[0].target.name, "ledger-config");
-    assert_eq!(pod[1].links[0].target.name, "ledger");
+    assert_eq!(pod[2].links[0].target.name, "ledger");
+}
+
+#[test]
+fn ledger_uses_a_bound_claim() {
+    let f = staging();
+    let pod = f.row(Kind::Pod, "ledger-5c4b-fghij");
+    let claim_resource = f
+        .catalog
+        .iter()
+        .find(|resource| is_claim(resource))
+        .expect("claim kind")
+        .clone();
+    let mut stream = f.backend.watch(&claim_resource, Some("payments"));
+    let Some(WatchUpdate::Snapshot(rows)) = block_on(stream.next()) else {
+        panic!("no snapshot")
+    };
+    let row = rows
+        .iter()
+        .find(|row| row.name == "ledger-data")
+        .expect("claim row");
+    let cells: Vec<_> = row
+        .extra
+        .columns
+        .iter()
+        .zip(&row.extra.cells)
+        .map(|(column, cell)| (column.title.as_str(), cell.as_str()))
+        .collect();
+    assert_eq!(
+        cells,
+        [
+            ("Status", "Bound"),
+            ("Volume", "pv-ledger"),
+            ("Capacity", "10Gi")
+        ]
+    );
+    let claim = f.row_of(claim_resource, "ledger-data");
+
+    let branches = f.branches(pod);
+    let claims = branches
+        .iter()
+        .find(|branch| branch.relation == Relation::Claims)
+        .expect("claims branch");
+    assert_eq!(link_names(claims), [("ledger-data", claim.uid.as_str())]);
+    assert_eq!(
+        claims.links[0].evidence,
+        Evidence::Claim(kybernetra::topology::ClaimLink {
+            state: "Bound".into(),
+            paths: ["/var/lib/ledger".to_string()].into(),
+        })
+    );
+    assert_eq!(
+        match &claims.links[0].evidence {
+            Evidence::Claim(link) => link.text(),
+            other => panic!("unexpected evidence: {other:?}"),
+        },
+        "Bound, used at /var/lib/ledger"
+    );
+
+    let followed = f
+        .topology_with(claims.links[0].target.clone(), &f.catalog)
+        .expect("claim snapshot");
+    assert_eq!(followed.source.object.name, "ledger-data");
+    assert_eq!(followed.source.object.uid, claim.uid);
+}
+
+#[test]
+fn mock_claims_are_refused_missing_or_not_owned() {
+    let f = staging();
+    let pod = f.row(Kind::Pod, "ledger-5c4b-fghij");
+    f.cluster.forbid("", "persistentvolumeclaims");
+    let branches = f.branches(pod.clone());
+    let claims = branches
+        .iter()
+        .find(|branch| branch.relation == Relation::Claims)
+        .expect("claims branch");
+    assert!(claims.links.is_empty());
+    assert_eq!(
+        claims.issues,
+        [issue(Some("ledger-data"), IssueKind::Forbidden)]
+    );
+
+    let f = staging();
+    let pod = f.row(Kind::Pod, "ledger-5c4b-fghij");
+    f.cluster.set_others(vec![]);
+    let branches = f.branches(pod.clone());
+    let claims = branches
+        .iter()
+        .find(|branch| branch.relation == Relation::Claims)
+        .expect("claims branch");
+    assert!(claims.links.is_empty());
+    assert_eq!(
+        claims.issues,
+        [issue(Some("ledger-data"), IssueKind::MissingTarget)]
+    );
+
+    let f = staging();
+    let pod = f.row(Kind::Pod, "ledger-5c4b-fghij");
+    let mut source = f.topology_with(pod.clone(), &f.catalog).unwrap().source;
+    let pod_facts = source.pod.as_mut().expect("pod facts");
+    pod_facts.claims_by_volume.clear();
+    pod_facts.claims_by_volume.insert(
+        "scratch".into(),
+        ClaimRef {
+            name: "ledger-data".into(),
+            ephemeral: true,
+        },
+    );
+    f.cluster.set_facts(Kind::Pod, vec![source]);
+    let branches = f.branches(pod);
+    let claims = branches
+        .iter()
+        .find(|branch| branch.relation == Relation::Claims)
+        .expect("claims branch");
+    assert!(claims.links.is_empty());
+    assert_eq!(
+        claims.issues,
+        [issue(Some("ledger-data"), IssueKind::NotOwned)]
+    );
+}
+
+#[test]
+fn checkout_uses_no_claim() {
+    let f = staging();
+    let branches = f.branches(f.row(Kind::Pod, "checkout-7d9f-abcde"));
+    assert!(
+        branches
+            .iter()
+            .all(|branch| branch.relation != Relation::Claims)
+    );
 }
 
 #[test]
@@ -776,6 +908,7 @@ fn another_namespaced_kind_is_read_from_others() {
         pod: None,
         service_selector: None,
         endpoint: None,
+        claim: None,
     }]);
 
     let branches = f.branches(other.clone());

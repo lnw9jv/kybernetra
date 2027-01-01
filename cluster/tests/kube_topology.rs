@@ -2310,6 +2310,880 @@ async fn an_absent_optional_configmap_is_not_reported_as_missing() {
     );
 }
 
+// ---- volume claims ---------------------------------------------------------
+
+const PVC_PREFIX: &str = "/api/v1/namespaces/payments/persistentvolumeclaims/";
+
+fn catalog_with_claims() -> Vec<Resource> {
+    let mut all = catalog();
+    all.push(res("", "PersistentVolumeClaim", "persistentvolumeclaims"));
+    all
+}
+
+/// A claim whose annotations hold `SENTINEL`, with an optional phase.
+fn claim(name: &str, uid: &str, phase: Option<&str>) -> Value {
+    let mut value = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": name,
+            "namespace": NS,
+            "uid": uid,
+            "annotations": {"example.com/secret": SENTINEL},
+        },
+    });
+    if let Some(phase) = phase {
+        value["status"] = json!({"phase": phase});
+    }
+    value
+}
+
+fn pod_body_with_spec(spec: Value) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": meta("checkout-7d9f-abcde", "p1", None),
+        "spec": spec,
+    })
+}
+
+fn branch(branches: &[Branch], relation: Relation) -> &Branch {
+    branches
+        .iter()
+        .find(|branch| branch.relation == relation)
+        .unwrap_or_else(|| panic!("no {relation:?} branch in {branches:?}"))
+}
+
+fn claim_evidence(branch: &Branch) -> BTreeMap<String, String> {
+    branch
+        .links
+        .iter()
+        .map(|link| {
+            let text = match &link.evidence {
+                Evidence::Claim(claim) => claim.text(),
+                other => panic!("unexpected evidence: {other:?}"),
+            };
+            (link.target.name.clone(), text)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pod_reads_each_claim_once() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "data", "persistentVolumeClaim": {"claimName": "shared"}},
+            {"name": "again", "persistentVolumeClaim": {"claimName": "shared"}},
+            {"name": "raw", "persistentVolumeClaim": {"claimName": "disk"}},
+            {"name": "idle", "persistentVolumeClaim": {"claimName": "idle"}},
+        ],
+        "containers": [{
+            "name": "app",
+            "volumeMounts": [
+                {"name": "data", "mountPath": "/data"},
+                {"name": "again", "mountPath": "/again"},
+            ],
+            "volumeDevices": [{"name": "raw", "devicePath": "/dev/xvda"}],
+        }],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("shared") => ok(claim("shared", "pvc-shared", Some("Bound"))),
+        Some("disk") => ok(claim("disk", "pvc-disk", Some("Bound"))),
+        Some("idle") => ok(claim("idle", "pvc-idle", Some("Pending"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), ["disk", "idle", "shared"]);
+    assert!(claims.issues.is_empty());
+    assert_eq!(
+        claim_evidence(claims),
+        BTreeMap::from([
+            ("disk".into(), "Bound, used at /dev/xvda".into()),
+            (
+                "idle".into(),
+                "Pending, not mounted by any container".into()
+            ),
+            ("shared".into(), "Bound, used at /again, /data".into()),
+        ])
+    );
+    let claim_requests: Vec<_> = relation_requests(&trace)
+        .into_iter()
+        .filter(|request| request.path.starts_with(PVC_PREFIX))
+        .collect();
+    assert_eq!(claim_requests.len(), 3, "{claim_requests:?}");
+    assert!(claim_requests.iter().all(|request| !request.metadata_only));
+    assert!(
+        relation_requests(&trace)
+            .iter()
+            .all(|request| request.path != PVC_PREFIX.trim_end_matches('/')),
+        "no claim list"
+    );
+    assert!(!format!("{snapshot:?}").contains(SENTINEL));
+}
+
+#[tokio::test]
+async fn a_refused_claim_hides_no_other() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "a", "persistentVolumeClaim": {"claimName": "a"}},
+            {"name": "b", "persistentVolumeClaim": {"claimName": "b"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "a", "mountPath": "/a"},
+            {"name": "b", "mountPath": "/b"},
+        ]}],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("a") => err(403, "Forbidden"),
+        Some("b") => ok(claim("b", "pvc-b", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), ["b"]);
+    assert_eq!(claims.issues, [issue(Some("a"), IssueKind::Forbidden)]);
+    let asked: Vec<_> = lines(&trace)
+        .into_iter()
+        .filter(|line| line.contains(PVC_PREFIX))
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_missing_claim_is_not_a_refused_one() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "missing"}}],
+        "containers": [{"name": "app"}],
+    }));
+    let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("missing") => err(404, "NotFound"),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert!(claims.links.is_empty());
+    assert_eq!(
+        claims.issues,
+        [issue(Some("missing"), IssueKind::MissingTarget)]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_claim_does_not_hide_the_next() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "a", "persistentVolumeClaim": {"claimName": "missing"}},
+            {"name": "b", "persistentVolumeClaim": {"claimName": "present"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "a", "mountPath": "/a"},
+            {"name": "b", "mountPath": "/b"},
+        ]}],
+    }));
+    let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("missing") => err(404, "NotFound"),
+        Some("present") => ok(claim("present", "pvc-present", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), ["present"]);
+    assert_eq!(
+        claims.issues,
+        [issue(Some("missing"), IssueKind::MissingTarget)]
+    );
+}
+
+#[tokio::test]
+async fn a_busy_server_is_asked_again_for_the_same_claim() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "data", "persistentVolumeClaim": {"claimName": "shared"}},
+            {"name": "again", "persistentVolumeClaim": {"claimName": "shared"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "data", "mountPath": "/data"},
+            {"name": "again", "mountPath": "/again"},
+        ]}],
+    }));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let (client, trace) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("shared") => {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                err(503, "ServiceUnavailable")
+            } else {
+                ok(claim("shared", "pvc-shared", Some("Bound")))
+            }
+        }
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), ["shared"]);
+    assert!(claims.issues.is_empty());
+    assert_eq!(
+        claim_evidence(claims)["shared"],
+        "Bound, used at /again, /data"
+    );
+    let asked: Vec<_> = lines(&trace)
+        .into_iter()
+        .filter(|line| line.contains(PVC_PREFIX))
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0], asked[1]);
+}
+
+#[tokio::test]
+async fn an_answer_about_another_claim_is_not_linked() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "a", "persistentVolumeClaim": {"claimName": "data-a"}},
+            {"name": "b", "persistentVolumeClaim": {"claimName": "data-b"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "a", "mountPath": "/a"},
+            {"name": "b", "mountPath": "/b"},
+        ]}],
+    }));
+    let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("data-a") => ok(claim("data-b", "pvc-b", Some("Bound"))),
+        Some("data-b") => ok(claim("data-b", "pvc-b", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), ["data-b"]);
+    assert_eq!(claim_evidence(claims)["data-b"], "Bound, used at /b");
+    assert_eq!(claims.issues, [issue(Some("data-a"), IssueKind::Transient)]);
+}
+
+#[tokio::test]
+async fn an_answer_from_another_namespace_is_not_linked() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "a", "persistentVolumeClaim": {"claimName": "data-a"}},
+            {"name": "b", "persistentVolumeClaim": {"claimName": "data-b"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "a", "mountPath": "/a"},
+            {"name": "b", "mountPath": "/b"},
+        ]}],
+    }));
+    let mut wrong = claim("data-a", "pvc-a", Some("Bound"));
+    wrong["metadata"]["namespace"] = json!("other");
+    let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("data-a") => ok(wrong.clone()),
+        Some("data-b") => ok(claim("data-b", "pvc-b", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), ["data-b"]);
+    assert_eq!(claims.issues, [issue(Some("data-a"), IssueKind::Transient)]);
+}
+
+#[tokio::test]
+async fn a_claim_without_a_uid_is_not_linked() {
+    for (volume, claim_name, ephemeral) in [
+        (
+            json!({"name": "data", "persistentVolumeClaim": {"claimName": "data"}}),
+            "data",
+            false,
+        ),
+        (
+            json!({"name": "scratch", "ephemeral": {}}),
+            "checkout-7d9f-abcde-scratch",
+            true,
+        ),
+    ] {
+        let pod = pod_body_with_spec(json!({
+            "volumes": [volume],
+            "containers": [{"name": "app", "volumeMounts": [{
+                "name": if ephemeral { "scratch" } else { "data" },
+                "mountPath": "/data",
+            }]}],
+        }));
+        let response = claim(claim_name, "", Some("Bound"));
+        let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+            Some(name) if name == claim_name => ok(response.clone()),
+            _ => match path {
+                POD => ok(pod.clone()),
+                SVC_LIST => empty_services(),
+                EVENTS => empty_events(),
+                _ => err(404, "NotFound"),
+            },
+        });
+        let snapshot = run(
+            client,
+            source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+            catalog_with_claims(),
+        )
+        .await
+        .unwrap();
+        let branches = resolve(&snapshot);
+        let claims = branch(&branches, Relation::Claims);
+        assert!(claims.links.is_empty(), "{claim_name}");
+        assert_eq!(
+            claims.issues,
+            [issue(Some(claim_name), IssueKind::MissingUid)],
+            "{claim_name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_outage_stops_the_claims_and_keeps_the_rest() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "a", "persistentVolumeClaim": {"claimName": "a"}},
+            {"name": "b", "persistentVolumeClaim": {"claimName": "b"}},
+            {"name": "c", "persistentVolumeClaim": {"claimName": "c"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "a", "mountPath": "/a"},
+            {"name": "b", "mountPath": "/b"},
+            {"name": "c", "mountPath": "/c"},
+        ]}],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("a") => ok(claim("a", "pvc-a", Some("Bound"))),
+        Some("b") => Reply::NetworkLoss,
+        Some("c") => ok(claim("c", "pvc-c", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => services_reply(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), ["a"]);
+    assert_eq!(claims.issues, [issue(None, IssueKind::Transient)]);
+    let selected = branch(&branches, Relation::SelectedBy);
+    assert_eq!(names(selected), ["checkout"]);
+    assert!(selected.issues.is_empty());
+    assert!(
+        lines(&trace).iter().all(|line| !line.ends_with("/c")),
+        "an outage stops the rest"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_claims_do_not_cost_the_services() {
+    let pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": meta(
+            "checkout-7d9f-abcde",
+            "p1",
+            Some(("apps/v1", "ReplicaSet", "rs1")),
+        ),
+        "spec": {
+            "volumes": [
+                {"name": "cfg", "configMap": {"name": "checkout-config"}},
+                {"name": "a", "persistentVolumeClaim": {"claimName": "a"}},
+                {"name": "b", "persistentVolumeClaim": {"claimName": "b"}},
+                {"name": "c", "persistentVolumeClaim": {"claimName": "c"}},
+            ],
+            "containers": [{"name": "app", "volumeMounts": [
+                {"name": "cfg", "mountPath": "/etc/checkout"},
+                {"name": "a", "mountPath": "/a"},
+                {"name": "b", "mountPath": "/b"},
+                {"name": "c", "mountPath": "/c"},
+            ]}],
+        },
+    });
+    let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("a") => ok(claim("a", "pvc-a", Some("Bound"))),
+        Some("b") => Reply::Hang,
+        Some("c") => ok(claim("c", "pvc-c", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            CM => ok(meta_one(meta("checkout-config", "c1", None))),
+            SVC_LIST => services_reply(),
+            EVENTS => event_list(vec![event("e.1", json!({}))], None),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let limit = std::time::Duration::from_millis(200);
+    let start = tokio::time::Instant::now();
+    let snapshot = kybernetra_cluster::kube::read_within(
+        &client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        &catalog_with_claims(),
+        limit,
+    )
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= limit);
+    let branches = resolve(&snapshot);
+    assert_eq!(
+        branches
+            .iter()
+            .map(|branch| branch.relation)
+            .collect::<Vec<_>>(),
+        [
+            Relation::Mounts,
+            Relation::Claims,
+            Relation::SelectedBy,
+            Relation::OwnedBy,
+        ]
+    );
+    assert_eq!(names(&branches[0]), ["checkout-config"]);
+    assert_eq!(names(&branches[1]), ["a"]);
+    assert_eq!(branches[1].issues, [issue(None, IssueKind::Transient)]);
+    assert_eq!(names(&branches[2]), ["checkout"]);
+    assert!(branches[2].issues.is_empty());
+    assert_eq!(snapshot.events.newest.len(), 1);
+    assert_eq!(snapshot.events.issue, None);
+}
+
+#[tokio::test]
+async fn dropping_the_read_stops_the_claims() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "a", "persistentVolumeClaim": {"claimName": "a"}},
+            {"name": "b", "persistentVolumeClaim": {"claimName": "b"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "a", "mountPath": "/a"},
+            {"name": "b", "mountPath": "/b"},
+        ]}],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("a") => Reply::Hang,
+        Some("b") => ok(claim("b", "pvc-b", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let backend = backend(client);
+    let request = backend.topology(
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims().into(),
+    );
+    let mut request = Box::pin(request);
+    assert!(futures::poll!(&mut request).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.active_requests() != 1 {
+            tokio::task::yield_now().await;
+        }
+        while !trace
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.path.ends_with("/a"))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("claim GET starts");
+
+    drop(request);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.active_requests() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker stops after drop");
+    assert!(
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| !request.path.ends_with("/b")),
+        "b was never asked for"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_login_during_claims_ends_the_read() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "a", "persistentVolumeClaim": {"claimName": "a"}},
+            {"name": "b", "persistentVolumeClaim": {"claimName": "b"}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "a", "mountPath": "/a"},
+            {"name": "b", "mountPath": "/b"},
+        ]}],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some("a") => err(401, "Unauthorized"),
+        Some("b") => ok(claim("b", "pvc-b", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let result = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(TopologyError::Failure(Failure::Unauthorized(_)))
+    ));
+    assert!(
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| !request.path.ends_with("/b")),
+        "no claim is read after an authentication failure"
+    );
+}
+
+#[tokio::test]
+async fn an_ephemeral_claim_belongs_to_its_pod() {
+    let claim_name = "checkout-7d9f-abcde-scratch";
+    let pod = pod_body_with_spec(json!({
+        "volumes": [{"name": "scratch", "ephemeral": {}}],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "scratch", "mountPath": "/scratch"},
+        ]}],
+    }));
+    let cases = [
+        (Some("p1"), Some(true), true),
+        (None, None, false),
+        (Some("p1"), Some(false), false),
+        (Some("p1"), None, false),
+        (Some("p0"), Some(true), false),
+    ];
+    for (owner_uid, controller, should_link) in cases {
+        let mut response = claim(claim_name, "pvc-scratch", Some("Bound"));
+        if let Some(owner_uid) = owner_uid {
+            let mut owner = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": "checkout-7d9f-abcde",
+                "uid": owner_uid,
+            });
+            if let Some(controller) = controller {
+                owner["controller"] = json!(controller);
+            }
+            response["metadata"]["ownerReferences"] = json!([owner]);
+        }
+        let pod = pod.clone();
+        let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+            Some(name) if name == claim_name => ok(response.clone()),
+            _ => match path {
+                POD => ok(pod.clone()),
+                SVC_LIST => empty_services(),
+                EVENTS => empty_events(),
+                _ => err(404, "NotFound"),
+            },
+        });
+        let snapshot = run(
+            client,
+            source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+            catalog_with_claims(),
+        )
+        .await
+        .unwrap();
+        let branches = resolve(&snapshot);
+        let claims = branch(&branches, Relation::Claims);
+        if should_link {
+            assert_eq!(names(claims), [claim_name]);
+            assert!(claims.issues.is_empty());
+        } else {
+            assert!(claims.links.is_empty());
+            assert_eq!(
+                claims.issues,
+                [issue(Some(claim_name), IssueKind::NotOwned)]
+            );
+        }
+        assert!(!format!("{snapshot:?}").contains(SENTINEL));
+    }
+}
+
+#[tokio::test]
+async fn a_direct_reference_survives_an_ephemeral_conflict() {
+    let claim_name = "checkout-7d9f-abcde-scratch";
+    let pod = pod_body_with_spec(json!({
+        "volumes": [
+            {"name": "data", "persistentVolumeClaim": {"claimName": claim_name}},
+            {"name": "scratch", "ephemeral": {}},
+        ],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "data", "mountPath": "/data"},
+            {"name": "scratch", "mountPath": "/scratch"},
+        ]}],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+        Some(name) if name == claim_name => ok(claim(claim_name, "pvc-scratch", Some("Bound"))),
+        _ => match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        },
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert_eq!(names(claims), [claim_name]);
+    assert_eq!(claim_evidence(claims)[claim_name], "Bound, used at /data");
+    assert_eq!(
+        claims.issues,
+        [issue(Some(claim_name), IssueKind::NotOwned)]
+    );
+    let asked = lines(&trace)
+        .into_iter()
+        .filter(|line| line.contains(PVC_PREFIX))
+        .count();
+    assert_eq!(asked, 1, "one read for both references");
+}
+
+#[tokio::test]
+async fn a_claim_being_deleted_is_terminating() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}],
+        "containers": [{"name": "app", "volumeMounts": [
+            {"name": "data", "mountPath": "/data"},
+        ]}],
+    }));
+    let cases = [
+        (Some("Bound"), Some("2026-12-31T12:00:00Z"), "Terminating"),
+        (None, None, ""),
+    ];
+    for (phase, deletion, expected) in cases {
+        let mut response = claim("data", "pvc-data", phase);
+        if let Some(deletion) = deletion {
+            response["metadata"]["deletionTimestamp"] = json!(deletion);
+        }
+        let pod = pod.clone();
+        let (client, _) = serve_with(move |path, _| match path.strip_prefix(PVC_PREFIX) {
+            Some("data") => ok(response.clone()),
+            _ => match path {
+                POD => ok(pod.clone()),
+                SVC_LIST => empty_services(),
+                EVENTS => empty_events(),
+                _ => err(404, "NotFound"),
+            },
+        });
+        let snapshot = run(
+            client,
+            source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+            catalog_with_claims(),
+        )
+        .await
+        .unwrap();
+        let branches = resolve(&snapshot);
+        let claims = branch(&branches, Relation::Claims);
+        let Evidence::Claim(link) = &claims.links[0].evidence else {
+            panic!("unexpected evidence");
+        };
+        assert_eq!(link.state, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_claim_name_that_is_a_path_is_not_read() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [{"name": "data", "persistentVolumeClaim": {
+            "claimName": "../secrets/x"
+        }}],
+        "containers": [{"name": "app"}],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path {
+        POD => ok(pod.clone()),
+        SVC_LIST => empty_services(),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog_with_claims(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert!(claims.links.is_empty());
+    assert_eq!(claims.issues, [issue(None, IssueKind::InvalidName)]);
+    assert!(
+        relation_requests(&trace)
+            .iter()
+            .all(|request| !request.path.starts_with(PVC_PREFIX)),
+        "invalid claim names never reach the network"
+    );
+}
+
+#[tokio::test]
+async fn a_pod_without_claims_asks_for_none() {
+    let pod = pod_body_with_spec(json!({"containers": [{"name": "app"}]}));
+    for catalog in [catalog_with_claims(), catalog()] {
+        let pod = pod.clone();
+        let (client, trace) = serve_with(move |path, _| match path {
+            POD => ok(pod.clone()),
+            SVC_LIST => empty_services(),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        });
+        let snapshot = run(
+            client,
+            source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+            catalog,
+        )
+        .await
+        .unwrap();
+        let branches = resolve(&snapshot);
+        assert!(
+            branches
+                .iter()
+                .all(|branch| branch.relation != Relation::Claims)
+        );
+        assert!(
+            relation_requests(&trace)
+                .iter()
+                .all(|request| !request.path.starts_with(PVC_PREFIX))
+        );
+    }
+}
+
+#[tokio::test]
+async fn claims_without_their_kind_are_unavailable() {
+    let pod = pod_body_with_spec(json!({
+        "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}],
+        "containers": [{"name": "app"}],
+    }));
+    let (client, trace) = serve_with(move |path, _| match path {
+        POD => ok(pod.clone()),
+        SVC_LIST => empty_services(),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Pod, "checkout-7d9f-abcde", "p1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    let claims = branch(&branches, Relation::Claims);
+    assert!(claims.links.is_empty());
+    assert_eq!(claims.issues, [issue(None, IssueKind::UnavailableKind)]);
+    assert!(
+        relation_requests(&trace)
+            .iter()
+            .all(|request| !request.path.starts_with(PVC_PREFIX))
+    );
+}
+
 // ---- events ----------------------------------------------------------------
 
 const POD_NAME: &str = "checkout-7d9f-abcde";
