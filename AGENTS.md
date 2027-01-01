@@ -142,7 +142,23 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   it from its own metadata, with no request; the owner may be of any namespaced
   kind in the catalog. A kind outside the topology kinds is read as metadata and
   Events only; a Pod is read as its whole object; a Deployment or ReplicaSet
-  lists what it owns, as before. A Service panel reads its endpoints from
+  is read whole for its selector, desired count and own status, and lists what
+  it owns, as before. A Deployment or ReplicaSet panel starts with Pod health:
+  active Pods whose controller UID, group and kind match at both ownership steps
+  (ReplicaSet to Deployment, Pod to ReplicaSet); links stay unchanged, so an
+  owned Pod whose labels no longer match is still a link but is not counted. A
+  Pod is ready only when its `Ready` condition is `True`; containers being ready
+  is not enough. Terminating and finished Pods are named apart. Desired 0 is
+  neutral; a Deployment whose own status is not `Good` is not called `Good`; a
+  surge Pod that is not ready prevents `Good`. The Deployment lists ReplicaSets
+  as metadata, then Pods by its selector; a ReplicaSet lists Pods as metadata
+  for links, then whole Pods by its selector. An empty or invalid selector sends
+  no Pod list. Refused, incomplete, timed-out, unparseable or changed reads
+  show `Unknown` with the cause and keep links and Events; a changed read means
+  a new active Pod that the earlier list cannot explain. Health uses the
+  existing relationships deadline and adds no request per ReplicaSet. It is a
+  snapshot, not live health, rollout progress or metrics, and other workload
+  kinds are not summarized. A Service panel reads its endpoints from
   EndpointSlices in its namespace, labels linkable Pod targets and shows their
   addresses and readiness (`ready`, `not ready`, `readiness unknown`), keeps
   every other endpoint as a neutral note with its address and readiness

@@ -13,11 +13,12 @@ use kube::Client;
 use kube::client::Body;
 use kybernetra::catalog::Resource;
 use kybernetra::events::ObjectEvent;
+use kybernetra::health::{Level, PodSummary};
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
-    Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, Relation, Snapshot,
-    TopologyError, resolve,
+    Branch, ContainerKind, Evidence, Issue, IssueKind, Kind, ObjectRef, PodHealth, Relation,
+    Snapshot, TopologyError, Unread, resolve,
 };
 use kybernetra_cluster::Backend;
 use kybernetra_cluster::kube::KubeBackend;
@@ -248,6 +249,8 @@ fn meta_list(items: Vec<Value>, next: Option<&str>) -> Value {
 
 const DEPLOY: &str = "/apis/apps/v1/namespaces/payments/deployments/checkout";
 const RS_LIST: &str = "/apis/apps/v1/namespaces/payments/replicasets";
+const RS: &str = "/apis/apps/v1/namespaces/payments/replicasets/checkout-7d9f";
+const PODS_LIST: &str = "/api/v1/namespaces/payments/pods";
 const POD: &str = "/api/v1/namespaces/payments/pods/checkout-7d9f-abcde";
 const SVC: &str = "/api/v1/namespaces/payments/services/checkout";
 const SVC_LIST: &str = "/api/v1/namespaces/payments/services";
@@ -256,7 +259,11 @@ const EVENTS: &str = "/api/v1/namespaces/payments/events";
 const CM: &str = "/api/v1/namespaces/payments/configmaps/checkout-config";
 
 fn deployment_reply() -> Reply {
-    ok(meta_one(meta("checkout", "d1", None)))
+    ok(deployment_json(
+        Some(1),
+        Some(selector_labels()),
+        Some(available_status()),
+    ))
 }
 
 fn rs_item() -> Value {
@@ -427,6 +434,10 @@ async fn absent_kind_skips_list() {
         branches[0].issues,
         [issue(None, IssueKind::UnavailableKind)]
     );
+    assert_eq!(
+        unknown(&snapshot),
+        (Kind::ReplicaSet, Unread::UnavailableKind)
+    );
     assert_eq!(lines(&trace), [format!("GET {DEPLOY}")]);
 }
 
@@ -539,7 +550,11 @@ async fn empty_intermediate_page_is_followed() {
     let branches = resolve(&snapshot);
     assert_eq!(names(&branches[0]), ["checkout-7d9f"]);
     assert!(branches[0].issues.is_empty());
-    assert_eq!(lines(&trace).len(), 4);
+    assert_eq!(
+        lines(&trace).len(),
+        5,
+        "source, three ReplicaSet pages, then Pods"
+    );
 }
 
 #[tokio::test]
@@ -4059,4 +4074,1436 @@ async fn status_lists_that_are_null_hide_nothing() {
     .await;
     assert!(state(&unlisted).conditions.is_empty());
     assert_eq!(state(&unlisted).phase, "Running");
+}
+
+// ---- workload health -------------------------------------------------------
+
+fn owner_ref(api_version: &str, kind: &str, name: &str, uid: &str, controller: bool) -> Value {
+    json!({
+        "apiVersion": api_version,
+        "kind": kind,
+        "name": name,
+        "uid": uid,
+        "controller": controller,
+    })
+}
+
+fn controlled_meta(name: &str, uid: &str, controller: Option<(&str, &str, &str, &str)>) -> Value {
+    let mut metadata = meta(name, uid, None);
+    if let Some((api_version, kind, owner_name, owner_uid)) = controller {
+        metadata["ownerReferences"] =
+            json!([owner_ref(api_version, kind, owner_name, owner_uid, true,)]);
+    }
+    metadata
+}
+
+fn deployment_json(replicas: Option<i32>, selector: Option<Value>, status: Option<Value>) -> Value {
+    let mut spec = json!({});
+    if let Some(replicas) = replicas {
+        spec["replicas"] = json!(replicas);
+    }
+    if let Some(selector) = selector {
+        spec["selector"] = selector;
+    }
+    let mut object = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": meta("checkout", "d1", None),
+        "spec": spec,
+    });
+    if let Some(status) = status {
+        object["status"] = status;
+    }
+    object
+}
+
+fn available_status() -> Value {
+    json!({
+        "readyReplicas": 1,
+        "updatedReplicas": 1,
+        "availableReplicas": 1,
+        "replicas": 1,
+        "observedGeneration": 1,
+        "conditions": [{"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable"}],
+    })
+}
+
+fn updating_status() -> Value {
+    json!({
+        "readyReplicas": 0,
+        "updatedReplicas": 0,
+        "availableReplicas": 0,
+        "replicas": 0,
+        "observedGeneration": 1,
+        "conditions": [{"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"}],
+    })
+}
+
+fn selector_labels() -> Value {
+    json!({"matchLabels": {"app": "checkout"}})
+}
+
+fn deployment_with(selector: Value) -> Reply {
+    ok(deployment_json(
+        Some(1),
+        Some(selector),
+        Some(available_status()),
+    ))
+}
+
+fn rs_object(
+    name: &str,
+    uid: &str,
+    replicas: i32,
+    controller: Option<(&str, &str, &str, &str)>,
+) -> Value {
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "ReplicaSet",
+        "metadata": controlled_meta(name, uid, controller),
+        "spec": {"replicas": replicas, "selector": selector_labels()},
+    })
+}
+
+fn rs_metadata(name: &str, uid: &str, controller: Option<(&str, &str, &str, &str)>) -> Value {
+    controlled_meta(name, uid, controller)
+}
+
+fn pod_json(
+    name: &str,
+    uid: &str,
+    owners: Vec<Value>,
+    ready: Option<bool>,
+    phase: &str,
+    waiting: Option<&str>,
+    deleting: bool,
+) -> Value {
+    let mut metadata = meta(name, uid, None);
+    metadata["labels"] = json!({"app": "checkout"});
+    metadata["annotations"] = json!({"example/token": SENTINEL});
+    if !owners.is_empty() {
+        metadata["ownerReferences"] = json!(owners);
+    }
+    if deleting {
+        metadata["deletionTimestamp"] = json!("2026-12-31T12:00:00Z");
+    }
+    let conditions = match ready {
+        Some(true) => json!([{"type": "Ready", "status": "True"}]),
+        Some(false) => json!([{"type": "Ready", "status": "False"}]),
+        None => json!([]),
+    };
+    let container_status = match waiting {
+        Some(reason) => json!({
+            "name": "app",
+            "ready": false,
+            "state": {"waiting": {"reason": reason, "message": SENTINEL}},
+        }),
+        None => json!({
+            "name": "app",
+            "ready": true,
+            "state": {"running": {}},
+        }),
+    };
+    let mut status = json!({
+        "phase": phase,
+        "conditions": conditions,
+        "containerStatuses": [container_status],
+    });
+    if phase == "Failed" {
+        status["reason"] = json!("Evicted");
+    }
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": metadata,
+        "spec": {
+            "containers": [{
+                "name": "app",
+                "env": [{"name": "TOKEN", "value": SENTINEL}],
+            }],
+        },
+        "status": status,
+    })
+}
+
+fn pod_meta(name: &str, uid: &str, controller: Option<(&str, &str, &str, &str)>) -> Value {
+    controlled_meta(name, uid, controller)
+}
+
+fn pod_list(items: Vec<Value>, next: Option<&str>) -> Reply {
+    ok(json!({
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "metadata": next.map_or(json!({}), |token| json!({"continue": token})),
+        "items": items,
+    }))
+}
+
+fn known(snapshot: &Snapshot) -> &PodSummary {
+    match snapshot.pod_health.as_ref().expect("pod health") {
+        PodHealth::Known(summary) => summary,
+        other => panic!("expected known health, got {other:?}"),
+    }
+}
+
+fn unknown(snapshot: &Snapshot) -> (Kind, Unread) {
+    match snapshot.pod_health.as_ref().expect("pod health") {
+        PodHealth::Unknown(kind, unread) => (*kind, *unread),
+        other => panic!("expected unknown health, got {other:?}"),
+    }
+}
+
+fn rs_owned_pod(name: &str, uid: &str) -> Value {
+    pod_json(
+        name,
+        uid,
+        vec![owner_ref(
+            "apps/v1",
+            "ReplicaSet",
+            "checkout-7d9f",
+            "rs1",
+            true,
+        )],
+        Some(true),
+        "Running",
+        None,
+        false,
+    )
+}
+
+#[tokio::test]
+async fn workload_health_requests_whole_sources_and_one_selector_list() {
+    let (client, trace) = serve_with(|path, _| match path {
+        DEPLOY => ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        )),
+        RS_LIST => ok(meta_list(
+            vec![
+                rs_metadata(
+                    "checkout-a",
+                    "rs1",
+                    Some(("apps/v1", "Deployment", "checkout", "d1")),
+                ),
+                rs_metadata(
+                    "checkout-b",
+                    "rs2",
+                    Some(("apps/v1", "Deployment", "checkout", "d1")),
+                ),
+                rs_metadata(
+                    "checkout-c",
+                    "rs3",
+                    Some(("apps/v1", "Deployment", "checkout", "d1")),
+                ),
+            ],
+            None,
+        )),
+        PODS_LIST => pod_list(vec![rs_owned_pod("checkout-7d9f-abcde", "p1")], None),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let seen = relation_requests(&trace);
+    assert_eq!(seen[0].path, DEPLOY);
+    assert!(!seen[0].metadata_only, "the Deployment is read whole");
+    assert_eq!(seen[1].path, RS_LIST);
+    assert!(
+        seen[1].metadata_only,
+        "ReplicaSets are metadata for the links"
+    );
+    assert_eq!(seen[2].path, PODS_LIST);
+    assert!(!seen[2].metadata_only, "Pods are read whole for health");
+    assert_eq!(
+        seen[2].query.trim_start_matches('&'),
+        "labelSelector=app%3Dcheckout&limit=500"
+    );
+    assert!(!seen[1].query.contains("labelSelector="));
+    assert_eq!(seen.len(), 3, "one Pod list, not one per ReplicaSet");
+    let summary = known(&snapshot);
+    assert_eq!((summary.desired, summary.active, summary.ready), (1, 1, 1));
+    assert_eq!(summary.level, Level::Good);
+}
+
+#[tokio::test]
+async fn selector_shapes_and_invalid_selectors() {
+    let valid = [
+        (
+            json!({"matchLabels": {"app": "checkout"}}),
+            "labelSelector=app%3Dcheckout&limit=500",
+        ),
+        (
+            json!({"matchExpressions": [{"key": "app", "operator": "In", "values": ["checkout"]}]}),
+            "labelSelector=app+in+%28checkout%29&limit=500",
+        ),
+        (
+            json!({
+                "matchLabels": {"app": "checkout"},
+                "matchExpressions": [{"key": "tier", "operator": "Exists"}],
+            }),
+            "labelSelector=app%3Dcheckout%2Ctier&limit=500",
+        ),
+        (
+            json!({
+                "matchLabels": {},
+                "matchExpressions": [{"key": "app", "operator": "NotIn", "values": ["other"]}],
+            }),
+            "labelSelector=app+notin+%28other%29&limit=500",
+        ),
+        (
+            json!({
+                "matchLabels": {"app": "checkout"},
+                "matchExpressions": [],
+            }),
+            "labelSelector=app%3Dcheckout&limit=500",
+        ),
+    ];
+    for (selector, query) in valid {
+        let value = selector.clone();
+        let (client, trace) = serve_with(move |path, _| match path {
+            DEPLOY => deployment_with(value.clone()),
+            RS_LIST => ok(meta_list(vec![], None)),
+            PODS_LIST => pod_list(vec![], None),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        });
+        let snapshot = run(
+            client,
+            source(Kind::Deployment, "checkout", "d1"),
+            catalog(),
+        )
+        .await
+        .unwrap();
+        assert!(known(&snapshot).desired == 1);
+        let pods = relation_requests(&trace)
+            .into_iter()
+            .find(|request| request.path == PODS_LIST)
+            .unwrap_or_else(|| panic!("selector {selector} should list Pods"));
+        assert_eq!(
+            pods.query.trim_start_matches('&'),
+            query,
+            "selector {selector}"
+        );
+    }
+
+    let invalid = [
+        None,
+        Some(json!({})),
+        Some(json!({"matchLabels": {}})),
+        Some(json!({"matchExpressions": []})),
+        Some(json!({"matchExpressions": [{"key": "app", "operator": "In"}]})),
+        Some(json!({"matchExpressions": [{"key": "app", "operator": "In", "values": []}]})),
+        Some(json!({"matchExpressions": [{"key": "app", "operator": "NotIn"}]})),
+        Some(json!({"matchExpressions": [{"key": "app", "operator": "NotIn", "values": []}]})),
+        Some(json!({"matchExpressions": [{"key": "app", "operator": "Matches", "values": ["x"]}]})),
+    ];
+    for selector in invalid {
+        let value = selector.clone();
+        let (client, trace) = serve_with(move |path, _| match path {
+            DEPLOY => ok(deployment_json(
+                Some(1),
+                value.clone(),
+                Some(available_status()),
+            )),
+            RS_LIST => ok(meta_list(vec![], None)),
+            EVENTS => empty_events(),
+            _ => err(404, "NotFound"),
+        });
+        let snapshot = run(
+            client,
+            source(Kind::Deployment, "checkout", "d1"),
+            catalog(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unknown(&snapshot),
+            (Kind::Pod, Unread::Incomplete),
+            "{selector:?}"
+        );
+        assert!(
+            !lines(&trace)
+                .iter()
+                .any(|line| line.starts_with(&format!("GET {PODS_LIST}"))),
+            "selector {selector:?} must not list Pods"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ownership_of_pods_and_replicasets_is_exact() {
+    let uncontrolled_rs = owner_ref("apps/v1", "Deployment", "checkout", "d1", false);
+    let (client, _trace) = serve_with(move |path, _| match path {
+        DEPLOY => ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        )),
+        RS_LIST => ok(meta_list(
+            vec![
+                rs_metadata(
+                    "checkout-7d9f",
+                    "rs1",
+                    Some(("apps/v1", "Deployment", "checkout", "d1")),
+                ),
+                rs_metadata(
+                    "checkout-old",
+                    "rs2",
+                    Some(("apps/v1", "Deployment", "checkout", "d1")),
+                ),
+            ],
+            None,
+        )),
+        PODS_LIST => pod_list(
+            vec![
+                pod_json(
+                    "checkout-7d9f-abcde",
+                    "p1",
+                    vec![owner_ref(
+                        "apps/v1",
+                        "ReplicaSet",
+                        "checkout-7d9f",
+                        "rs1",
+                        true,
+                    )],
+                    Some(true),
+                    "Running",
+                    None,
+                    false,
+                ),
+                pod_json(
+                    "checkout-old-crash",
+                    "p2",
+                    vec![uncontrolled_rs.clone()],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+                pod_json(
+                    "checkout-job",
+                    "p3",
+                    vec![owner_ref("batch/v1", "Job", "backup", "j1", true)],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+                pod_json(
+                    "checkout-stateful",
+                    "p4",
+                    vec![owner_ref("apps/v1", "StatefulSet", "db", "ss1", true)],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+                pod_json(
+                    "checkout-other-group",
+                    "p5",
+                    vec![owner_ref(
+                        "example.io/v1",
+                        "ReplicaSet",
+                        "other",
+                        "or1",
+                        true,
+                    )],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+                pod_json(
+                    "checkout-none",
+                    "p6",
+                    vec![],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+            ],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let summary = known(&snapshot);
+    assert_eq!((summary.active, summary.ready), (1, 1));
+    assert_eq!(summary.level, Level::Good);
+    assert!(summary.reasons.is_empty());
+
+    // A Pod of an unlisted apps ReplicaSet means the two lists disagreed.
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        )),
+        RS_LIST => ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            None,
+        )),
+        PODS_LIST => pod_list(
+            vec![pod_json(
+                "checkout-new-abcde",
+                "p9",
+                vec![owner_ref(
+                    "apps/v1",
+                    "ReplicaSet",
+                    "checkout-new",
+                    "rs9",
+                    true,
+                )],
+                Some(false),
+                "Running",
+                Some("CrashLoopBackOff"),
+                false,
+            )],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Changed));
+
+    // ReplicaSet: a Pod whose controller is not this ReplicaSet is ignored.
+    let (client, trace) = serve_with(move |path, query| match path {
+        RS => ok(rs_object(
+            "checkout-7d9f",
+            "rs1",
+            1,
+            Some(("apps/v1", "Deployment", "checkout", "d1")),
+        )),
+        PODS_LIST if query.contains("labelSelector=") => pod_list(
+            vec![
+                rs_owned_pod("checkout-7d9f-abcde", "p1"),
+                pod_json(
+                    "checkout-7d9f-other",
+                    "p2",
+                    vec![owner_ref(
+                        "apps/v1",
+                        "ReplicaSet",
+                        "checkout-7d9f",
+                        "rs-old",
+                        true,
+                    )],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+                pod_json(
+                    "checkout-7d9f-not-controller",
+                    "p3",
+                    vec![owner_ref(
+                        "apps/v1",
+                        "ReplicaSet",
+                        "checkout-7d9f",
+                        "rs1",
+                        false,
+                    )],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+            ],
+            None,
+        ),
+        PODS_LIST => ok(meta_list(
+            vec![pod_meta(
+                "checkout-7d9f-abcde",
+                "p1",
+                Some(("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1")),
+            )],
+            None,
+        )),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::ReplicaSet, "checkout-7d9f", "rs1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let seen = relation_requests(&trace);
+    assert_eq!(seen[0].path, RS);
+    assert!(!seen[0].metadata_only, "the ReplicaSet is read whole");
+    assert_eq!(seen[1].path, PODS_LIST);
+    assert!(
+        seen[1].metadata_only,
+        "the first Pod list is metadata for links"
+    );
+    assert_eq!(seen[2].path, PODS_LIST);
+    assert!(
+        !seen[2].metadata_only,
+        "the second Pod list is whole for health"
+    );
+    assert_eq!(
+        seen[2].query.trim_start_matches('&'),
+        "labelSelector=app%3Dcheckout&limit=500"
+    );
+    let summary = known(&snapshot);
+    assert_eq!((summary.active, summary.ready), (1, 1));
+    assert_eq!(summary.level, Level::Good);
+}
+
+async fn rs_health_snapshot(desired: i32, first: Vec<Value>, health: Vec<Value>) -> Snapshot {
+    let (client, _) = serve_with(move |path, query| match path {
+        RS => ok(rs_object(
+            "checkout-7d9f",
+            "rs1",
+            desired,
+            Some(("apps/v1", "Deployment", "checkout", "d1")),
+        )),
+        PODS_LIST if query.contains("labelSelector=") => pod_list(health.clone(), None),
+        PODS_LIST => ok(meta_list(first.clone(), None)),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    run(
+        client,
+        source(Kind::ReplicaSet, "checkout-7d9f", "rs1"),
+        catalog(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_deployment_counts_only_pods_of_replicasets_it_controls() {
+    let mut uncontrolled = rs_metadata("checkout-old", "rs2", None);
+    uncontrolled["ownerReferences"] =
+        json!([owner_ref("apps/v1", "Deployment", "checkout", "d1", false)]);
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        )),
+        RS_LIST => ok(meta_list(
+            vec![
+                rs_metadata(
+                    "checkout-7d9f",
+                    "rs1",
+                    Some(("apps/v1", "Deployment", "checkout", "d1")),
+                ),
+                uncontrolled.clone(),
+            ],
+            None,
+        )),
+        PODS_LIST => pod_list(
+            vec![
+                rs_owned_pod("checkout-7d9f-abcde", "p1"),
+                pod_json(
+                    "checkout-old-crash",
+                    "p2",
+                    vec![owner_ref(
+                        "apps/v1",
+                        "ReplicaSet",
+                        "checkout-old",
+                        "rs2",
+                        true,
+                    )],
+                    Some(false),
+                    "Running",
+                    Some("CrashLoopBackOff"),
+                    false,
+                ),
+            ],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f", "checkout-old"]);
+    let summary = known(&snapshot);
+    assert_eq!((summary.active, summary.ready), (1, 1));
+    assert_eq!(summary.level, Level::Good);
+    assert!(summary.reasons.is_empty());
+}
+
+#[tokio::test]
+async fn a_new_active_pod_in_the_health_list_is_a_change() {
+    let first = vec![pod_meta(
+        "checkout-7d9f-abcde",
+        "p1",
+        Some(("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1")),
+    )];
+    let snapshot = rs_health_snapshot(
+        1,
+        first.clone(),
+        vec![
+            rs_owned_pod("checkout-7d9f-abcde", "p1"),
+            rs_owned_pod("checkout-7d9f-new", "p2"),
+        ],
+    )
+    .await;
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Changed));
+
+    let snapshot = rs_health_snapshot(
+        1,
+        first.clone(),
+        vec![
+            rs_owned_pod("checkout-7d9f-abcde", "p1"),
+            pod_json(
+                "checkout-7d9f-terminating",
+                "p2",
+                vec![owner_ref(
+                    "apps/v1",
+                    "ReplicaSet",
+                    "checkout-7d9f",
+                    "rs1",
+                    true,
+                )],
+                Some(false),
+                "Running",
+                None,
+                true,
+            ),
+        ],
+    )
+    .await;
+    let summary = known(&snapshot);
+    assert_eq!((summary.active, summary.ready), (1, 1));
+    assert_eq!(summary.level, Level::Good);
+    assert_eq!(summary.left_out, [("Terminating".into(), 1)]);
+
+    let snapshot = rs_health_snapshot(1, first, vec![]).await;
+    let summary = known(&snapshot);
+    assert_eq!(summary.active, 0);
+    assert_eq!(summary.level, Level::Bad);
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f-abcde"]);
+}
+
+#[tokio::test]
+async fn readiness_gate_missing_condition_and_deleted_or_evicted_pods() {
+    let first = vec![
+        pod_meta(
+            "checkout-7d9f-abcde",
+            "p1",
+            Some(("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1")),
+        ),
+        pod_meta(
+            "checkout-7d9f-old",
+            "p2",
+            Some(("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1")),
+        ),
+        pod_meta(
+            "checkout-7d9f-evicted",
+            "p3",
+            Some(("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1")),
+        ),
+    ];
+    let snapshot = rs_health_snapshot(
+        1,
+        first.clone(),
+        vec![pod_json(
+            "checkout-7d9f-abcde",
+            "p1",
+            vec![owner_ref(
+                "apps/v1",
+                "ReplicaSet",
+                "checkout-7d9f",
+                "rs1",
+                true,
+            )],
+            Some(false),
+            "Running",
+            None,
+            false,
+        )],
+    )
+    .await;
+    let summary = known(&snapshot);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.reasons, [("Not ready".into(), 1)]);
+    assert_eq!(summary.level, Level::Bad);
+
+    let snapshot = rs_health_snapshot(
+        1,
+        first.clone(),
+        vec![pod_json(
+            "checkout-7d9f-abcde",
+            "p1",
+            vec![owner_ref(
+                "apps/v1",
+                "ReplicaSet",
+                "checkout-7d9f",
+                "rs1",
+                true,
+            )],
+            None,
+            "Running",
+            None,
+            false,
+        )],
+    )
+    .await;
+    let summary = known(&snapshot);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.reasons, [("Readiness unknown".into(), 1)]);
+    assert_eq!(summary.level, Level::Warning);
+
+    let snapshot = rs_health_snapshot(
+        1,
+        first,
+        vec![
+            rs_owned_pod("checkout-7d9f-abcde", "p1"),
+            pod_json(
+                "checkout-7d9f-old",
+                "p2",
+                vec![owner_ref(
+                    "apps/v1",
+                    "ReplicaSet",
+                    "checkout-7d9f",
+                    "rs1",
+                    true,
+                )],
+                Some(true),
+                "Running",
+                None,
+                true,
+            ),
+            pod_json(
+                "checkout-7d9f-evicted",
+                "p3",
+                vec![owner_ref(
+                    "apps/v1",
+                    "ReplicaSet",
+                    "checkout-7d9f",
+                    "rs1",
+                    true,
+                )],
+                Some(false),
+                "Failed",
+                None,
+                false,
+            ),
+        ],
+    )
+    .await;
+    let summary = known(&snapshot);
+    assert_eq!((summary.active, summary.ready), (1, 1));
+    assert_eq!(summary.level, Level::Good);
+    assert_eq!(
+        summary.left_out,
+        [("Terminating".into(), 1), ("Evicted".into(), 1)]
+    );
+}
+
+#[tokio::test]
+async fn incomplete_workload_reads_are_unknown_with_links_and_events() {
+    let deploy = || {
+        ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        ))
+    };
+    let rs_list = || {
+        ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            None,
+        ))
+    };
+
+    // ReplicaSets refused: no Pod health list is sent.
+    let (client, trace) = serve_with(move |path, _| match path {
+        DEPLOY => deploy(),
+        RS_LIST => err(403, "Forbidden"),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::ReplicaSet, Unread::Forbidden));
+    let branches = resolve(&snapshot);
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::Forbidden)]);
+    assert!(
+        !lines(&trace)
+            .iter()
+            .any(|line| line.starts_with(&format!("GET {PODS_LIST}")))
+    );
+
+    // Pods refused: links and Events stay.
+    let (client, trace) = serve_with(move |path, _| match path {
+        DEPLOY => deploy(),
+        RS_LIST => rs_list(),
+        PODS_LIST => err(403, "Forbidden"),
+        EVENTS => event_list(
+            vec![event(
+                "e.1",
+                json!({"involvedObject": {"kind": "Deployment", "name": "checkout",
+                    "namespace": NS, "uid": "d1"}}),
+            )],
+            None,
+        ),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Forbidden));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f"]);
+    assert_eq!(snapshot.events.newest.len(), 1);
+    assert!(
+        lines(&trace)
+            .iter()
+            .any(|line| line.starts_with(&format!("GET {PODS_LIST}")))
+    );
+
+    // The second page of ReplicaSets fails: the first page's link stays.
+    let (client, _) = serve_with(move |path, query| match path {
+        DEPLOY => deploy(),
+        RS_LIST if query.contains("continue=t1") => err(500, "InternalError"),
+        RS_LIST => ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            Some("t1"),
+        )),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::ReplicaSet, Unread::Incomplete));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f"]);
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::Transient)]);
+
+    // The second page of Pods fails: links stay.
+    let (client, _) = serve_with(move |path, query| match path {
+        DEPLOY => deploy(),
+        RS_LIST => rs_list(),
+        PODS_LIST if query.contains("continue=t1") => err(500, "InternalError"),
+        PODS_LIST => pod_list(vec![rs_owned_pod("checkout-7d9f-abcde", "p1")], Some("t1")),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f"]);
+
+    // Missing Pod kind: no Pod request.
+    let (client, trace) = serve_with(move |path, _| match path {
+        DEPLOY => deploy(),
+        RS_LIST => rs_list(),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let no_pods: Vec<_> = catalog().into_iter().filter(|r| r.kind != "Pod").collect();
+    let snapshot = run(client, source(Kind::Deployment, "checkout", "d1"), no_pods)
+        .await
+        .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::UnavailableKind));
+    assert!(
+        !lines(&trace)
+            .iter()
+            .any(|line| line.starts_with(&format!("GET {PODS_LIST}")))
+    );
+
+    // One Pod that does not parse makes the health incomplete, not the links.
+    let mut broken = rs_owned_pod("checkout-7d9f-broken", "p2");
+    broken["spec"]["containers"] = json!("not-a-list");
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => deploy(),
+        RS_LIST => rs_list(),
+        PODS_LIST => pod_list(
+            vec![rs_owned_pod("checkout-7d9f-abcde", "p1"), broken.clone()],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f"]);
+
+    // A source spec that does not parse leaves links and health unknown.
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => {
+            let mut object =
+                deployment_json(None, Some(selector_labels()), Some(available_status()));
+            object["spec"]["replicas"] = json!("many");
+            ok(object)
+        }
+        RS_LIST => rs_list(),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_health_list_ends_at_the_relationship_deadline() {
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        )),
+        RS_LIST => ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            None,
+        )),
+        PODS_LIST => Reply::Hang,
+        EVENTS => event_list(
+            vec![event(
+                "e.1",
+                json!({"involvedObject": {"kind": "Deployment", "name": "checkout",
+                    "namespace": NS, "uid": "d1"}}),
+            )],
+            None,
+        ),
+        _ => err(404, "NotFound"),
+    });
+    let limit = std::time::Duration::from_secs(1);
+    let start = tokio::time::Instant::now();
+    let snapshot = kybernetra_cluster::kube::read_within(
+        &client,
+        source(Kind::Deployment, "checkout", "d1"),
+        &catalog(),
+        limit,
+    )
+    .await
+    .unwrap();
+    assert_eq!(start.elapsed(), limit);
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f"]);
+    assert_eq!(snapshot.events.newest.len(), 1);
+}
+
+#[tokio::test]
+async fn a_401_on_pods_ends_the_whole_read() {
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        )),
+        RS_LIST => ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            None,
+        )),
+        PODS_LIST => err(401, "Unauthorized"),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let result = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await;
+    assert_eq!(
+        result,
+        Err(TopologyError::Failure(Failure::Unauthorized(
+            kybernetra_cluster::kube::UNAUTHORIZED_TEXT.into(),
+        )))
+    );
+}
+
+#[tokio::test]
+async fn refused_events_leave_the_health_alone() {
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => ok(deployment_json(
+            Some(1),
+            Some(selector_labels()),
+            Some(available_status()),
+        )),
+        RS_LIST => ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            None,
+        )),
+        PODS_LIST => pod_list(vec![rs_owned_pod("checkout-7d9f-abcde", "p1")], None),
+        EVENTS => err(403, "Forbidden"),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.events.issue, Some(IssueKind::Forbidden));
+    let summary = known(&snapshot);
+    assert_eq!((summary.active, summary.ready), (1, 1));
+    assert_eq!(summary.level, Level::Good);
+}
+
+#[tokio::test]
+async fn a_rollout_goes_from_crashing_through_mixed_to_ready() {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reads.clone();
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => {
+            let read = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let status = if read < 3 {
+                updating_status()
+            } else {
+                json!({
+                    "readyReplicas": 2,
+                    "updatedReplicas": 2,
+                    "availableReplicas": 2,
+                    "replicas": 2,
+                    "observedGeneration": 1,
+                    "conditions": [{"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable"}],
+                })
+            };
+            ok(deployment_json(
+                Some(2),
+                Some(selector_labels()),
+                Some(status),
+            ))
+        }
+        RS_LIST => ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            None,
+        )),
+        PODS_LIST => {
+            let read = reads.load(std::sync::atomic::Ordering::SeqCst);
+            let pods = match read {
+                1 => vec![
+                    pod_json(
+                        "checkout-7d9f-a",
+                        "p1",
+                        vec![owner_ref(
+                            "apps/v1",
+                            "ReplicaSet",
+                            "checkout-7d9f",
+                            "rs1",
+                            true,
+                        )],
+                        Some(false),
+                        "Running",
+                        Some("CrashLoopBackOff"),
+                        false,
+                    ),
+                    pod_json(
+                        "checkout-7d9f-b",
+                        "p2",
+                        vec![owner_ref(
+                            "apps/v1",
+                            "ReplicaSet",
+                            "checkout-7d9f",
+                            "rs1",
+                            true,
+                        )],
+                        Some(false),
+                        "Running",
+                        Some("CrashLoopBackOff"),
+                        false,
+                    ),
+                ],
+                2 => vec![
+                    rs_owned_pod("checkout-7d9f-a", "p1"),
+                    pod_json(
+                        "checkout-7d9f-b",
+                        "p2",
+                        vec![owner_ref(
+                            "apps/v1",
+                            "ReplicaSet",
+                            "checkout-7d9f",
+                            "rs1",
+                            true,
+                        )],
+                        Some(false),
+                        "Running",
+                        Some("CrashLoopBackOff"),
+                        false,
+                    ),
+                ],
+                _ => vec![
+                    rs_owned_pod("checkout-7d9f-a", "p1"),
+                    rs_owned_pod("checkout-7d9f-b", "p2"),
+                ],
+            };
+            pod_list(pods, None)
+        }
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let mut levels = vec![];
+    let mut counts = vec![];
+    for _ in 0..3 {
+        let snapshot = run(
+            client.clone(),
+            source(Kind::Deployment, "checkout", "d1"),
+            catalog(),
+        )
+        .await
+        .unwrap();
+        let summary = known(&snapshot);
+        levels.push(summary.level);
+        counts.push((summary.active, summary.ready));
+    }
+    assert_eq!(levels, [Level::Bad, Level::Warning, Level::Good]);
+    assert_eq!(counts, [(2, 0), (2, 1), (2, 2)]);
+}
+
+#[tokio::test]
+async fn debug_of_health_has_no_pod_text() {
+    let (client, _) = serve_with(move |path, _| match path {
+        DEPLOY => {
+            let mut object =
+                deployment_json(Some(1), Some(selector_labels()), Some(available_status()));
+            object["metadata"]["annotations"] = json!({"example/token": SENTINEL});
+            ok(object)
+        }
+        RS_LIST => ok(meta_list(
+            vec![rs_metadata(
+                "checkout-7d9f",
+                "rs1",
+                Some(("apps/v1", "Deployment", "checkout", "d1")),
+            )],
+            None,
+        )),
+        PODS_LIST => pod_list(
+            vec![pod_json(
+                "checkout-7d9f-abcde",
+                "p1",
+                vec![owner_ref(
+                    "apps/v1",
+                    "ReplicaSet",
+                    "checkout-7d9f",
+                    "rs1",
+                    true,
+                )],
+                Some(false),
+                "Running",
+                Some("CrashLoopBackOff"),
+                false,
+            )],
+            None,
+        ),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::Deployment, "checkout", "d1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    let debug = format!("{snapshot:?}");
+    assert!(!debug.contains(SENTINEL), "{debug}");
+    assert!(debug.contains("CrashLoopBackOff"), "{debug}");
+}
+
+#[tokio::test]
+async fn replica_set_incomplete_lists_keep_links_and_skip_the_next_list() {
+    let rs = || {
+        ok(rs_object(
+            "checkout-7d9f",
+            "rs1",
+            1,
+            Some(("apps/v1", "Deployment", "checkout", "d1")),
+        ))
+    };
+    let first = || {
+        ok(meta_list(
+            vec![pod_meta(
+                "checkout-7d9f-abcde",
+                "p1",
+                Some(("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1")),
+            )],
+            None,
+        ))
+    };
+    let health = || pod_list(vec![rs_owned_pod("checkout-7d9f-abcde", "p1")], None);
+
+    // Metadata list refused: no second list.
+    let (client, trace) = serve_with(move |path, query| match path {
+        RS => rs(),
+        PODS_LIST if query.contains("labelSelector=") => health(),
+        PODS_LIST => err(403, "Forbidden"),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::ReplicaSet, "checkout-7d9f", "rs1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Forbidden));
+    let seen = relation_requests(&trace);
+    assert_eq!(seen.len(), 2, "source and refused metadata list");
+    assert_eq!(seen[1].path, PODS_LIST);
+    assert!(!seen.iter().any(|s| s.query.contains("labelSelector=")));
+
+    // Second page of the metadata list fails: the first page's link stays.
+    let (client, trace) = serve_with(move |path, query| match path {
+        RS => rs(),
+        PODS_LIST if query.contains("labelSelector=") => health(),
+        PODS_LIST if query.contains("continue=t1") => err(500, "InternalError"),
+        PODS_LIST => ok(meta_list(
+            vec![pod_meta(
+                "checkout-7d9f-abcde",
+                "p1",
+                Some(("apps/v1", "ReplicaSet", "checkout-7d9f", "rs1")),
+            )],
+            Some("t1"),
+        )),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::ReplicaSet, "checkout-7d9f", "rs1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f-abcde"]);
+    assert!(
+        !relation_requests(&trace)
+            .iter()
+            .any(|s| s.query.contains("labelSelector="))
+    );
+
+    // Health list refused: links stay.
+    let (client, _) = serve_with(move |path, query| match path {
+        RS => rs(),
+        PODS_LIST if query.contains("labelSelector=") => err(403, "Forbidden"),
+        PODS_LIST => first(),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::ReplicaSet, "checkout-7d9f", "rs1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Forbidden));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f-abcde"]);
+
+    // Second page of the health list fails: links stay.
+    let (client, _) = serve_with(move |path, query| match path {
+        RS => rs(),
+        PODS_LIST if query.contains("continue=t1") => err(500, "InternalError"),
+        PODS_LIST if query.contains("labelSelector=") => {
+            pod_list(vec![rs_owned_pod("checkout-7d9f-abcde", "p1")], Some("t1"))
+        }
+        PODS_LIST => first(),
+        EVENTS => empty_events(),
+        _ => err(404, "NotFound"),
+    });
+    let snapshot = run(
+        client,
+        source(Kind::ReplicaSet, "checkout-7d9f", "rs1"),
+        catalog(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+    let branches = resolve(&snapshot);
+    assert_eq!(names(&branches[0]), ["checkout-7d9f-abcde"]);
 }

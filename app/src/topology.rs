@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kybernetra::events::{Events, ObjectEvent};
-use kybernetra::health::{Level, age};
+use kybernetra::health::{Level, PodSummary, age};
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::{DetailState, ListState, Row, Session};
 use kybernetra::topology::{
-    Branch, ContainerKind, Evidence, Facts, Issue, IssueKind, Kind, ObjectRef, Relation,
-    TopologyError,
+    Branch, ContainerKind, Evidence, Facts, Issue, IssueKind, Kind, ObjectRef, PodHealth, Relation,
+    TopologyError, Unread,
 };
 
 use crate::shell::failure_message;
@@ -209,11 +209,75 @@ fn before_events(state: &DetailState) -> Vec<Item> {
             let unread = (!branches.iter().any(own))
                 .then(|| Item::Note(Level::Neutral, NO_RELATIONSHIPS.into()));
             let pod = snapshot.source.pod.iter();
-            pod.flat_map(|pod| pod_state(pod.state.as_ref()))
-                .chain(unread)
-                .chain(branches.iter().flat_map(|b| branch(kind, b)))
-                .collect()
+            let mut items = health_items(snapshot.pod_health.as_ref());
+            items.extend(
+                pod.flat_map(|pod| pod_state(pod.state.as_ref()))
+                    .chain(unread)
+                    .chain(branches.iter().flat_map(|b| branch(kind, b))),
+            );
+            items
         }
+    }
+}
+
+fn health_items(health: Option<&PodHealth>) -> Vec<Item> {
+    let Some(health) = health else {
+        return vec![];
+    };
+    let mut items = vec![Item::Heading("Pod health".into())];
+    match health {
+        PodHealth::Known(summary) => {
+            items.push(Item::Note(summary.level, summary_text(summary)));
+            for (word, count) in &summary.reasons {
+                items.push(Item::Note(Level::Neutral, format!("{count} {word}")));
+            }
+            if !summary.left_out.is_empty() {
+                let groups: Vec<String> = summary
+                    .left_out
+                    .iter()
+                    .map(|(word, count)| format!("{count} {word}"))
+                    .collect();
+                items.push(Item::Note(
+                    Level::Neutral,
+                    format!("Not counted: {}", groups.join(", ")),
+                ));
+            }
+            if let Some(rollout) = &summary.rollout {
+                items.push(Item::Note(Level::Neutral, format!("Deployment: {rollout}")));
+            }
+        }
+        PodHealth::Unknown(kind, unread) => {
+            let kinds = match kind {
+                Kind::Pod => "Pods",
+                Kind::ReplicaSet => "ReplicaSets",
+                _ => "objects",
+            };
+            let text = match unread {
+                Unread::Forbidden => format!("Unknown: {kinds} may not be read"),
+                Unread::Incomplete => format!("Unknown: not all {kinds} could be read"),
+                Unread::UnavailableKind => {
+                    format!("Unknown: this cluster does not serve {kinds}")
+                }
+                Unread::Changed => "Unknown: Pods changed while they were read. Press r".into(),
+            };
+            items.push(Item::Note(Level::Warning, text));
+        }
+    }
+    items
+}
+
+fn summary_text(summary: &PodSummary) -> String {
+    if summary.desired == 0 && summary.active == 0 {
+        "Scaled to 0".into()
+    } else if summary.active == 0 {
+        format!("No Pods, {} desired", summary.desired)
+    } else if summary.active == summary.desired {
+        format!("{} of {} Pods ready", summary.ready, summary.active)
+    } else {
+        format!(
+            "{} of {} Pods ready, {} desired",
+            summary.ready, summary.active, summary.desired
+        )
     }
 }
 

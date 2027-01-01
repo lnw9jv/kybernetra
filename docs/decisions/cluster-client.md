@@ -291,9 +291,11 @@ type comes from `k8s_openapi::serde_json`, which the crate already depends on.
   discovery `Resource` (group, version, kind, plural), never from a short name.
   `get_opt` / `get_metadata_opt` map a 404 to `None`. `list_metadata` and
   `get_metadata_opt` send the `PartialObjectMetadata` Accept header, so
-  ReplicaSet, Pod and ConfigMap reads carry no spec, data or env values.
-  Only the source Pod (volumes and mounts) and the Service list (selectors)
-  are read in full, and only those fields are kept.
+  ReplicaSet, Pod and ConfigMap link lists carry no spec, data or env values.
+  Only the source Pod (volumes and mounts), the source Deployment or ReplicaSet
+  (selector, desired replicas and own status), the Service list (selectors)
+  and the workload health Pod list are read in full, and only those fields are
+  kept.
 - **Paging.** `ListParams::limit(500)` plus `continue_token`, following
   `ListMeta.continue_` until it is empty. A failed later page keeps the pages
   already read and marks the branch `Transient`/`Forbidden`. A server that
@@ -318,10 +320,11 @@ type comes from `k8s_openapi::serde_json`, which the crate already depends on.
   owner is not read to check it first: following compares its UID, so a
   deleted owner says Missing, a recreated one Replaced and a refused one
   Access denied, without a request or permission per panel.
-  A source of any namespaced kind in the catalog is read: a Pod as its whole
-  object, everything else as `PartialObjectMetadata` plus Events, so a Secret
-  owner is never read. A Deployment or ReplicaSet still lists what it owns, as
-  before; a kind outside the topology kinds has no relationships of its own.
+  A source of any namespaced kind in the catalog is read: a Pod, Deployment or
+  ReplicaSet as its whole object, everything else as `PartialObjectMetadata`
+  plus Events, so a Secret owner is never read. A Deployment or ReplicaSet
+  lists what it owns, as before, and adds workload health below; a kind outside
+  the topology kinds has no relationships of its own.
   Service selectors must be non-empty and every pair must match the Pod's
   labels. Direct and projected ConfigMap volumes are followed.
 - **Service endpoints.** A Service source lists EndpointSlices in its namespace
@@ -359,6 +362,38 @@ type comes from `k8s_openapi::serde_json`, which the crate already depends on.
   owner reference has the Pod's UID, as Kubernetes decides it; otherwise it is
   a `NotOwned` conflict. Claims are read after Services because they share the
   same deadline.
+- **Workload health.** A Deployment source is read whole, then its ReplicaSets
+  as metadata for the links and its Pods whole by `spec.selector`; a ReplicaSet
+  source is read whole, then its Pods as metadata for the links and its Pods
+  whole by `spec.selector`. There is never a Pod list per ReplicaSet. The
+  selector must have at least one label or expression, `In` and `NotIn` must
+  have values, and unknown operators are refused; otherwise no Pod list is sent
+  and health is `Unknown` (`Incomplete`). Only a Pod whose `Ready` condition is
+  `True` is ready; absent or `Unknown` is not ready. Status word and level come
+  from the Pod's row (`Running` becomes `Not ready`, or `Readiness unknown`
+  without a known condition), and a non-ready Pod is never `Good`. Only active
+  Pods count; terminating and `Succeeded`/`Failed` Pods are named apart.
+  Ownership is exact by controller UID, group and kind at both steps
+  (ReplicaSet to Deployment, Pod to ReplicaSet); links keep their existing
+  rules, so an owned Pod whose labels no longer match stays a link but is not
+  counted. A Deployment's ReplicaSets list must succeed completely before Pods
+  are listed; a ReplicaSet's Pod metadata list must succeed completely before
+  its health list. Refused, partial, timed-out or unparseable reads become
+  `Unknown` with the cause and keep links and Events; a 401 ends the whole read,
+  and refused Events do not affect health. A changed read is `Unknown` with
+  `Changed` when a health-list active Pod's controller is an `apps` ReplicaSet
+  that the Deployment's earlier list did not contain, or when a ReplicaSet's
+  health-list active Pod is controlled by it but its UID was not in the earlier
+  Pod list. Foreign controllers (Job, StatefulSet, another API group or none)
+  are ignored, a listed ReplicaSet the Deployment does not control is ignored,
+  and a new terminating Pod or an earlier Pod missing from the health list does
+  not make the read changed. Health shares the existing relationships deadline
+  and Events read; it starts no deadline of its own. The UI summarizes desired
+  0 as neutral, never calls a Deployment `Good` when its own status is not
+  `Good`, prevents a non-ready surge Pod from being `Good`, and shows the
+  Deployment's own status when it is not `Good`. This is a snapshot, not live
+  health, rollout progress, metrics or other workload kinds.
+
 - **Object identity.** A row without a UID uses namespace/name only for table
   display. An Apply replaces the previous row at the same namespace and name
   even if its key changes. Delete matches only the event key so an old UID

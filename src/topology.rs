@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::Resource;
 use crate::events::Events;
+use crate::health::PodSummary;
 use crate::pod::{PodState, Quoted};
 use crate::session::Failure;
 
@@ -206,12 +207,29 @@ pub struct Input {
     pub issues: Vec<Issue>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    Forbidden,
+    Incomplete,
+    UnavailableKind,
+    Changed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PodHealth {
+    Known(PodSummary),
+    /// The kind whose list was the cause.
+    Unknown(Kind, Unread),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub source: Facts,
     pub inputs: Vec<Input>,
     /// What the cluster reported about `source` itself.
     pub events: Events,
+    /// Of a Deployment or ReplicaSet only.
+    pub pod_health: Option<PodHealth>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

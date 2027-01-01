@@ -8,7 +8,7 @@ use k8s_openapi::api::apps::v1::{Deployment, DeploymentStatus, ReplicaSet};
 use k8s_openapi::api::core::v1::{ContainerState, ContainerStateTerminated, Pod, PodStatus};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kybernetra::columns::{Column, Extra};
-use kybernetra::health::{Health, Level};
+use kybernetra::health::{Health, Level, PodLife, PodReport};
 
 use super::plain_reason;
 
@@ -47,7 +47,7 @@ fn count(value: Option<i32>) -> u32 {
 }
 
 /// `spec.replicas`, which the API defaults to 1.
-fn desired(replicas: Option<i32>) -> u32 {
+pub(super) fn desired(replicas: Option<i32>) -> u32 {
     count(Some(replicas.unwrap_or(1)))
 }
 
@@ -285,6 +285,41 @@ impl RowSource for Pod {
                 ip.unwrap_or_default(),
             ],
         }
+    }
+}
+
+/// What workload health needs of one Pod, with no message or annotation.
+pub(super) fn pod_report(pod: &Pod) -> PodReport {
+    let status = pod.status.as_ref();
+    let ready = status
+        .and_then(|status| {
+            status
+                .conditions
+                .iter()
+                .flatten()
+                .find(|condition| condition.type_ == "Ready")
+        })
+        .and_then(|condition| match condition.status.as_str() {
+            "True" => Some(true),
+            "False" => Some(false),
+            _ => None,
+        });
+    let phase = status
+        .and_then(|status| status.phase.as_deref())
+        .unwrap_or("");
+    let life = if matches!(phase, "Succeeded" | "Failed") {
+        PodLife::Finished
+    } else if pod.metadata.deletion_timestamp.is_some() {
+        PodLife::Terminating
+    } else {
+        PodLife::Active
+    };
+    let health = RowSource::health(pod).expect("a Pod has health");
+    PodReport {
+        ready,
+        life,
+        status: health.status,
+        level: health.level,
     }
 }
 

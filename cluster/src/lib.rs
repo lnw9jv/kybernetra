@@ -15,7 +15,7 @@ use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Received, Skipped, WatchUpdate};
 use kybernetra::topology::{
     Endpoint, EndpointLink, EndpointTarget, Facts, Input, Issue, IssueKind, Kind, ObjectRef,
-    PodFacts, Relation, Snapshot, TopologyError, claim_uses, controls, mounted_config_maps,
+    PodFacts, Relation, Snapshot, TopologyError, Unread, claim_uses, controls, mounted_config_maps,
 };
 
 pub mod kube;
@@ -61,6 +61,14 @@ fn input(relation: Relation, mut candidates: Vec<Facts>, mut issues: Vec<Issue>)
 
 fn issue(target: Option<String>, kind: IssueKind) -> Issue {
     Issue { target, kind }
+}
+
+pub(crate) fn unread_of(kind: IssueKind) -> Unread {
+    match kind {
+        IssueKind::Forbidden => Unread::Forbidden,
+        IssueKind::UnavailableKind => Unread::UnavailableKind,
+        _ => Unread::Incomplete,
+    }
 }
 
 /// Names worth a GET, and an issue for each that is empty or invalid.

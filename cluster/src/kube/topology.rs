@@ -11,25 +11,31 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use ::kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams, ObjectList};
-use ::kube::core::ObjectMeta;
+use ::kube::core::{ObjectMeta, Selector};
 use ::kube::{Client, Error};
-use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Event, PodStatus};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
+use k8s_openapi::api::core::v1::{
+    ContainerStateTerminated, ContainerStatus, Event, Pod, PodStatus,
+};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, Time};
 use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde_json::{self, Value};
 use kybernetra::catalog::Resource;
 use kybernetra::events::{Events, ObjectEvent};
+use kybernetra::health::{Health, PodLife, PodReport, summarize};
 use kybernetra::logs::clean;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::Failure;
 use kybernetra::topology::{
     ClaimFacts, ClaimRef, ContainerKind, Endpoint, EndpointTarget, Facts, Input, Issue, IssueKind,
-    Kind, Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot, TopologyError, is_claim,
+    Kind, Mount, ObjectRef, Owner, PodFacts, PodHealth, Relation, Snapshot, TopologyError, Unread,
+    is_claim,
 };
 
 use super::discovery::retried;
+use super::status::{RowSource, desired, pod_report};
 use super::{REQUEST_TIMEOUT, classify};
-use crate::{input, issue};
+use crate::{input, issue, unread_of};
 
 const PAGE: u32 = 500;
 /// A server that never stops offering a continuation is treated as failing.
@@ -449,6 +455,95 @@ fn reason(raw: Option<&str>) -> String {
     cut(clean(raw.unwrap_or_default()), LONGEST_REASON)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Controller {
+    uid: String,
+    group: String,
+    kind: String,
+}
+
+impl Controller {
+    fn is(&self, source: &ObjectRef) -> bool {
+        self.uid == source.uid
+            && self.group == source.resource.group
+            && self.kind == source.resource.kind
+    }
+}
+
+fn controller_of(meta: &ObjectMeta) -> Option<Controller> {
+    let owner = meta
+        .owner_references
+        .iter()
+        .flatten()
+        .find(|owner| owner.controller == Some(true))?;
+    Some(Controller {
+        uid: owner.uid.clone(),
+        group: owner
+            .api_version
+            .split_once('/')
+            .map_or("", |(group, _)| group)
+            .into(),
+        kind: owner.kind.clone(),
+    })
+}
+
+struct WorkloadSource {
+    desired: u32,
+    selector: LabelSelector,
+    health: Option<Health>,
+}
+
+fn deployment_source(object: DynamicObject) -> Option<WorkloadSource> {
+    let deployment: Deployment = object.try_parse().ok()?;
+    Some(WorkloadSource {
+        desired: desired(deployment.spec.replicas),
+        selector: deployment.spec.selector.clone(),
+        health: deployment.health(),
+    })
+}
+
+fn replica_set_source(object: DynamicObject) -> Option<WorkloadSource> {
+    let replica_set: ReplicaSet = object.try_parse().ok()?;
+    Some(WorkloadSource {
+        desired: desired(replica_set.spec.replicas),
+        selector: replica_set.spec.selector.clone(),
+        health: None,
+    })
+}
+
+fn pod_selector(selector: &LabelSelector) -> Option<Selector> {
+    let labels = selector
+        .match_labels
+        .as_ref()
+        .is_some_and(|labels| !labels.is_empty());
+    let expressions = selector.match_expressions.as_ref().map_or(0, Vec::len);
+    if !labels && expressions == 0 {
+        return None;
+    }
+    for requirement in selector.match_expressions.iter().flatten() {
+        match requirement.operator.as_str() {
+            "In" | "NotIn" => {
+                if requirement
+                    .values
+                    .as_ref()
+                    .is_none_or(|values| values.is_empty())
+                {
+                    return None;
+                }
+            }
+            "Exists" | "DoesNotExist" => {}
+            _ => return None,
+        }
+    }
+    Selector::try_from(selector.clone()).ok()
+}
+
+struct Listed {
+    input: Input,
+    /// Every listed child with a UID, and its controller when it has one.
+    controllers: BTreeMap<String, Option<Controller>>,
+}
+
 /// Children of `source` named by owner reference: metadata only.
 async fn owns(
     deadline: Instant,
@@ -456,13 +551,16 @@ async fn owns(
     catalog: &[Resource],
     ns: &str,
     child: Kind,
-) -> Result<Input, Failure> {
+) -> Result<Listed, Failure> {
     let Some(resource) = child.find(catalog) else {
-        return Ok(input(
-            Relation::Owns,
-            vec![],
-            vec![issue(None, IssueKind::UnavailableKind)],
-        ));
+        return Ok(Listed {
+            input: input(
+                Relation::Owns,
+                vec![],
+                vec![issue(None, IssueKind::UnavailableKind)],
+            ),
+            controllers: BTreeMap::new(),
+        });
     };
     let api = api(client, resource, ns);
     let action = format!("list {} in {ns}", resource.plural);
@@ -473,14 +571,128 @@ async fn owns(
             let api = &api;
             async move { api.list_metadata(&lp).await }
         },
-        |p| facts(resource, ns, &p.metadata),
+        |p| (facts(resource, ns, &p.metadata), controller_of(&p.metadata)),
     )
     .await;
+    let mut controllers = BTreeMap::new();
+    let candidates: Vec<Facts> = candidates
+        .into_iter()
+        .map(|(facts, controller)| {
+            if !facts.object.uid.is_empty() {
+                controllers.insert(facts.object.uid.clone(), controller);
+            }
+            facts
+        })
+        .collect();
     let issues = match failed {
         Some(failed) => vec![issue(None, failed.issue()?)],
         None => vec![],
     };
-    Ok(input(Relation::Owns, candidates, issues))
+    Ok(Listed {
+        input: input(Relation::Owns, candidates, issues),
+        controllers,
+    })
+}
+
+struct ReportedPod {
+    uid: String,
+    controller: Option<Controller>,
+    report: PodReport,
+}
+
+async fn read_pod_health(
+    deadline: Instant,
+    client: &Client,
+    catalog: &[Resource],
+    ns: &str,
+    source: &ObjectRef,
+    listed: &Listed,
+    workload: Option<&WorkloadSource>,
+) -> Result<PodHealth, Failure> {
+    let Some(workload) = workload else {
+        return Ok(PodHealth::Unknown(Kind::Pod, Unread::Incomplete));
+    };
+    if Kind::Pod.find(catalog).is_none() {
+        return Ok(PodHealth::Unknown(Kind::Pod, Unread::UnavailableKind));
+    }
+    let Some(selector) = pod_selector(&workload.selector) else {
+        return Ok(PodHealth::Unknown(Kind::Pod, Unread::Incomplete));
+    };
+    let selector = selector.to_string();
+    let api: Api<Pod> = Api::namespaced(client.clone(), ns);
+    let action = format!("list pods in {ns}");
+    let mut parsed: Vec<ReportedPod> = Vec::new();
+    let failed = each_page(
+        deadline,
+        &action,
+        |lp| {
+            let api = &api;
+            let selector = selector.clone();
+            async move { api.list(&lp.labels(&selector)).await }
+        },
+        |page| {
+            for pod in page {
+                let controller = controller_of(&pod.metadata);
+                let report = pod_report(&pod);
+                let uid = pod.metadata.uid.clone().unwrap_or_default();
+                parsed.push(ReportedPod {
+                    uid,
+                    controller,
+                    report,
+                });
+            }
+        },
+    )
+    .await;
+    if let Some(failed) = failed {
+        let kind = failed.issue()?;
+        return Ok(PodHealth::Unknown(Kind::Pod, unread_of(kind)));
+    }
+    let source_kind = Kind::of(&source.resource);
+    let mut reports: Vec<PodReport> = Vec::new();
+    for ReportedPod {
+        uid,
+        controller,
+        report,
+    } in parsed
+    {
+        match source_kind {
+            Some(Kind::Deployment) => {
+                let Some(controller) = controller.as_ref() else {
+                    continue;
+                };
+                if controller.group != "apps" || controller.kind != "ReplicaSet" {
+                    continue;
+                }
+                match listed.controllers.get(&controller.uid) {
+                    None if report.life == PodLife::Active => {
+                        return Ok(PodHealth::Unknown(Kind::Pod, Unread::Changed));
+                    }
+                    None => continue,
+                    Some(child) if !child.as_ref().is_some_and(|c| c.is(source)) => continue,
+                    Some(_) => reports.push(report),
+                }
+            }
+            Some(Kind::ReplicaSet) => {
+                let Some(controller) = controller.as_ref() else {
+                    continue;
+                };
+                if !controller.is(source) {
+                    continue;
+                }
+                if report.life == PodLife::Active && !listed.controllers.contains_key(&uid) {
+                    return Ok(PodHealth::Unknown(Kind::Pod, Unread::Changed));
+                }
+                reports.push(report);
+            }
+            _ => {}
+        }
+    }
+    Ok(PodHealth::Known(summarize(
+        workload.desired,
+        workload.health.as_ref(),
+        &reports,
+    )))
 }
 
 /// One `call` per name, with its retries. `project` gets the name asked for and may
@@ -952,8 +1164,9 @@ pub async fn read_within(
     let action = format!("read {} in {ns}", resource.plural);
     let fail = |f: Failed| TopologyError::Failure(f.failure);
 
-    // Only a Pod needs its spec; it is projected here and the raw object is
-    // dropped before any further request.
+    // A Pod needs its spec, and a workload its selector and own health; both
+    // are projected here and the raw object is dropped before any further request.
+    let mut workload = None;
     let (meta, pod) = if kind == Some(Kind::Pod) {
         let get = || api_.get_opt(&source.name);
         let found = call(source_deadline, limit, &action, get)
@@ -966,6 +1179,20 @@ pub async fn read_within(
                 ..pod_facts(&name, &o.data)
             };
             (o.metadata, Some(pod))
+        })
+    } else if matches!(kind, Some(Kind::Deployment | Kind::ReplicaSet)) {
+        let get = || api_.get_opt(&source.name);
+        let found = call(source_deadline, limit, &action, get)
+            .await
+            .map_err(fail)?;
+        found.map(|o| {
+            let meta = o.metadata.clone();
+            workload = if kind == Some(Kind::Deployment) {
+                deployment_source(o)
+            } else {
+                replica_set_source(o)
+            };
+            (meta, None)
         })
     } else {
         let get = || api_.get_metadata_opt(&source.name);
@@ -984,11 +1211,28 @@ pub async fn read_within(
     // Bound each request by the same deadline so completed pages and branches survive.
     let deadline = Instant::now() + limit;
     // `?` after each read: a 401 ends the request before the next one is sent.
-    let inputs = async {
+    let read = async {
+        let mut pod_health = None;
         let mut inputs = match kind {
             Some(kind @ (Kind::Deployment | Kind::ReplicaSet)) => {
                 let child = kind.owned_child().expect("owner kinds have a child");
-                vec![owns(deadline, client, catalog, ns, child).await?]
+                let listed = owns(deadline, client, catalog, ns, child).await?;
+                let health = if let Some(issue) = listed.input.issues.first() {
+                    PodHealth::Unknown(child, unread_of(issue.kind))
+                } else {
+                    read_pod_health(
+                        deadline,
+                        client,
+                        catalog,
+                        ns,
+                        &facts.object,
+                        &listed,
+                        workload.as_ref(),
+                    )
+                    .await?
+                };
+                pod_health = Some(health);
+                vec![listed.input]
             }
             Some(Kind::Pod) => {
                 let none = PodFacts::default();
@@ -1009,13 +1253,15 @@ pub async fn read_within(
             _ => vec![],
         };
         inputs.extend(crate::owned_by(&facts, catalog));
-        Ok(inputs)
+        Ok::<_, Failure>((inputs, pod_health))
     };
     let events = events(deadline, client, ns, &source.name, event_uid(kind, &meta));
-    let (inputs, events) = tokio::try_join!(inputs, events).map_err(TopologyError::Failure)?;
+    let ((inputs, pod_health), events) =
+        tokio::try_join!(read, events).map_err(TopologyError::Failure)?;
     Ok(Snapshot {
         source: facts,
         inputs,
         events,
+        pod_health,
     })
 }

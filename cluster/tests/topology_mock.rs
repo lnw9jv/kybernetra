@@ -4,11 +4,13 @@ use futures::executor::block_on;
 use futures::{FutureExt, StreamExt};
 use kybernetra::catalog::Resource;
 use kybernetra::events::ObjectEvent;
+use kybernetra::health::{Health, Level, PodSummary};
 use kybernetra::pod::{Now, Resources};
-use kybernetra::session::{Failure, WatchUpdate};
+use kybernetra::session::{Failure, Row, WatchUpdate};
 use kybernetra::topology::{
     Branch, ClaimRef, ContainerKind, Endpoint, EndpointTarget, Evidence, Facts, Issue, IssueKind,
-    Kind, ObjectRef, Owner, Relation, Snapshot, TopologyError, is_claim, resolve,
+    Kind, ObjectRef, Owner, PodHealth, Relation, Snapshot, TopologyError, Unread, is_claim,
+    resolve,
 };
 use kybernetra_cluster::mock::{MockCluster, demo};
 use kybernetra_cluster::{Backend, Connector};
@@ -73,6 +75,15 @@ impl Fixture {
 
     fn branches(&self, source: ObjectRef) -> Vec<Branch> {
         resolve(&self.topology_with(source, &self.catalog).expect("snapshot"))
+    }
+
+    fn rows(&self, kind: Kind) -> Vec<Row> {
+        let resource = self.resource(kind);
+        let mut stream = self.backend.watch(&resource, Some("payments"));
+        let Some(WatchUpdate::Snapshot(rows)) = block_on(stream.next()) else {
+            panic!("no snapshot")
+        };
+        rows
     }
 }
 
@@ -1253,4 +1264,335 @@ fn the_demo_says_what_a_pod_runs() {
     let notifier = &state("notifier-58cc-m4wlt").containers[0];
     assert_eq!(notifier.image, "registry.example/notifier:v2");
     assert_eq!(notifier.image_id, "", "it could not be pulled");
+}
+
+fn known(snapshot: &Snapshot) -> &PodSummary {
+    match snapshot.pod_health.as_ref().expect("pod health") {
+        PodHealth::Known(summary) => summary,
+        other => panic!("expected known health, got {other:?}"),
+    }
+}
+
+fn unknown(snapshot: &Snapshot) -> (Kind, Unread) {
+    match snapshot.pod_health.as_ref().expect("pod health") {
+        PodHealth::Unknown(kind, unread) => (*kind, *unread),
+        other => panic!("expected unknown health, got {other:?}"),
+    }
+}
+
+fn ready_of(snapshot: &Snapshot) -> Option<bool> {
+    let state = snapshot.source.pod.as_ref()?.state.as_ref()?;
+    state
+        .conditions
+        .iter()
+        .find(|condition| condition.kind == "Ready")
+        .and_then(|condition| match condition.status.as_str() {
+            "True" => Some(true),
+            "False" => Some(false),
+            _ => None,
+        })
+}
+
+#[test]
+fn demo_workloads_summarize_their_pods() {
+    let f = staging();
+    let snapshot = f
+        .topology_with(f.row(Kind::Deployment, "refunds"), &f.catalog)
+        .unwrap();
+    let refunds = known(&snapshot);
+    assert_eq!((refunds.desired, refunds.active, refunds.ready), (2, 2, 1));
+    assert_eq!(refunds.reasons, [("CrashLoopBackOff".into(), 1)]);
+    assert_eq!(refunds.level, Level::Warning);
+    assert_eq!(refunds.rollout.as_deref(), Some("Degraded"));
+
+    let snapshot = f
+        .topology_with(f.row(Kind::Deployment, "checkout"), &f.catalog)
+        .unwrap();
+    let checkout = known(&snapshot);
+    assert_eq!(
+        (checkout.desired, checkout.active, checkout.ready),
+        (1, 1, 1)
+    );
+    assert_eq!(checkout.level, Level::Good);
+    assert_eq!(checkout.rollout, None);
+
+    let snapshot = f
+        .topology_with(f.row(Kind::Deployment, "reconciler"), &f.catalog)
+        .unwrap();
+    let reconciler = known(&snapshot);
+    assert_eq!(
+        (reconciler.desired, reconciler.active, reconciler.ready),
+        (0, 0, 0)
+    );
+    assert_eq!(reconciler.level, Level::Neutral);
+    assert_eq!(reconciler.rollout, None);
+}
+
+#[test]
+fn every_demo_workload_health_counts_exactly_its_owned_pods() {
+    for context in [0, 1] {
+        let f = fixture(context);
+        for deployment in f.rows(Kind::Deployment) {
+            let source = ObjectRef {
+                resource: f.resource(Kind::Deployment),
+                namespace: "payments".into(),
+                name: deployment.name.clone(),
+                uid: deployment.uid.clone(),
+            };
+            let snapshot = f.topology_with(source.clone(), &f.catalog).unwrap();
+            let summary = known(&snapshot);
+            let branches = resolve(&snapshot);
+            let owned_sets = &branches[0];
+            assert_eq!(owned_sets.relation, Relation::Owns);
+            let mut pods = 0;
+            let mut ready = 0;
+            for rs_link in &owned_sets.links {
+                let rs = rs_link.target.clone();
+                let rs_snapshot = f.topology_with(rs.clone(), &f.catalog).unwrap();
+                assert_eq!(rs_snapshot.source.owners.len(), 1, "{context} {}", rs.name);
+                let owner = &rs_snapshot.source.owners[0];
+                assert_eq!(
+                    (
+                        owner.uid.as_str(),
+                        owner.group.as_str(),
+                        owner.kind.as_str()
+                    ),
+                    (source.uid.as_str(), "apps", "Deployment")
+                );
+                let rs_summary = known(&rs_snapshot);
+                let rs_branches = resolve(&rs_snapshot);
+                let rs_pods = &rs_branches[0];
+                assert_eq!(rs_pods.relation, Relation::Owns);
+                let mut rs_active = 0;
+                let mut rs_ready = 0;
+                for pod_link in &rs_pods.links {
+                    let pod = pod_link.target.clone();
+                    let pod_snapshot = f.topology_with(pod.clone(), &f.catalog).unwrap();
+                    assert_eq!(
+                        pod_snapshot.source.owners.len(),
+                        1,
+                        "{context} {}",
+                        pod.name
+                    );
+                    let owner = &pod_snapshot.source.owners[0];
+                    assert_eq!(
+                        (
+                            owner.uid.as_str(),
+                            owner.group.as_str(),
+                            owner.kind.as_str()
+                        ),
+                        (rs.uid.as_str(), "apps", "ReplicaSet")
+                    );
+                    let pod_branches = resolve(&pod_snapshot);
+                    let owned_by = pod_branches
+                        .iter()
+                        .find(|branch| branch.relation == Relation::OwnedBy)
+                        .expect("owned by");
+                    assert_eq!(owned_by.links.len(), 1);
+                    assert_eq!(owned_by.links[0].target.uid, rs.uid);
+                    pods += 1;
+                    rs_active += 1;
+                    if ready_of(&pod_snapshot) == Some(true) {
+                        ready += 1;
+                        rs_ready += 1;
+                    }
+                }
+                assert_eq!(
+                    (rs_summary.active, rs_summary.ready),
+                    (rs_active, rs_ready),
+                    "{context} {}",
+                    rs.name
+                );
+                let rs_owned_by = rs_branches
+                    .iter()
+                    .find(|branch| branch.relation == Relation::OwnedBy)
+                    .expect("owned by");
+                assert_eq!(rs_owned_by.links.len(), 1);
+                assert_eq!(rs_owned_by.links[0].target.uid, source.uid);
+            }
+            assert_eq!(
+                (summary.active, summary.ready),
+                (pods, ready),
+                "{context} {}",
+                deployment.name
+            );
+        }
+    }
+}
+
+#[test]
+fn forbidden_pods_or_replicasets_are_unknown() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    f.cluster.forbid("", "pods");
+    let snapshot = f.topology_with(deployment.clone(), &f.catalog).unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Forbidden));
+    let branches = resolve(&snapshot);
+    let names: Vec<_> = link_names(&branches[0])
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["checkout-7d9f"]);
+
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    f.cluster.forbid("apps", "replicasets");
+    let snapshot = f.topology_with(deployment, &f.catalog).unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::ReplicaSet, Unread::Forbidden));
+    assert!(resolve(&snapshot)[0].links.is_empty());
+}
+
+#[test]
+fn a_running_row_does_not_override_the_ready_condition() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let mut facts = f.topology_with(pod, &f.catalog).unwrap().source;
+    let rows = f.rows(Kind::Pod);
+    let row = rows
+        .iter()
+        .find(|row| row.name == "checkout-7d9f-abcde")
+        .expect("pod row");
+    assert_eq!(row.health.as_ref().unwrap().status, "Running");
+    assert_eq!(
+        (
+            row.health.as_ref().unwrap().ready,
+            row.health.as_ref().unwrap().desired
+        ),
+        (1, 1)
+    );
+
+    for condition in &mut facts
+        .pod
+        .as_mut()
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()
+        .conditions
+    {
+        if condition.kind == "Ready" {
+            condition.status = "False".into();
+        }
+    }
+    f.cluster.set_facts(Kind::Pod, vec![facts.clone()]);
+    f.cluster.set_rows("", "pods", rows.clone());
+    let snapshot = f.topology_with(deployment.clone(), &f.catalog).unwrap();
+    let summary = known(&snapshot);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.reasons, [("Not ready".into(), 1)]);
+
+    facts
+        .pod
+        .as_mut()
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()
+        .conditions
+        .retain(|condition| condition.kind != "Ready");
+    f.cluster.set_facts(Kind::Pod, vec![facts]);
+    f.cluster.set_rows("", "pods", rows);
+    let snapshot = f.topology_with(deployment, &f.catalog).unwrap();
+    let summary = known(&snapshot);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.reasons, [("Readiness unknown".into(), 1)]);
+}
+
+#[test]
+fn changing_conditions_and_rows_is_seen_by_the_next_read() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    assert_eq!(
+        known(&f.topology_with(deployment.clone(), &f.catalog).unwrap()).level,
+        Level::Good
+    );
+    let mut facts = f.topology_with(pod, &f.catalog).unwrap().source;
+    let mut rows = f.rows(Kind::Pod);
+    let row = rows
+        .iter_mut()
+        .find(|row| row.name == "checkout-7d9f-abcde")
+        .expect("pod row");
+
+    for condition in &mut facts
+        .pod
+        .as_mut()
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()
+        .conditions
+    {
+        if condition.kind == "Ready" {
+            condition.status = "False".into();
+        }
+    }
+    row.health = Some(Health {
+        ready: 0,
+        desired: 1,
+        status: "CrashLoopBackOff".into(),
+        level: Level::Bad,
+    });
+    f.cluster.set_facts(Kind::Pod, vec![facts.clone()]);
+    f.cluster.set_rows("", "pods", rows.clone());
+    let snapshot = f.topology_with(deployment.clone(), &f.catalog).unwrap();
+    let summary = known(&snapshot);
+    assert_eq!(summary.ready, 0);
+    assert_eq!(summary.reasons, [("CrashLoopBackOff".into(), 1)]);
+    assert_eq!(summary.level, Level::Bad);
+
+    for condition in &mut facts
+        .pod
+        .as_mut()
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()
+        .conditions
+    {
+        if condition.kind == "Ready" {
+            condition.status = "True".into();
+        }
+    }
+    let row = rows
+        .iter_mut()
+        .find(|row| row.name == "checkout-7d9f-abcde")
+        .expect("pod row");
+    row.health = Some(Health {
+        ready: 1,
+        desired: 1,
+        status: "Running".into(),
+        level: Level::Good,
+    });
+    f.cluster.set_facts(Kind::Pod, vec![facts]);
+    f.cluster.set_rows("", "pods", rows);
+    let snapshot = f.topology_with(deployment, &f.catalog).unwrap();
+    let summary = known(&snapshot);
+    assert_eq!(summary.ready, 1);
+    assert_eq!(summary.level, Level::Good);
+}
+
+#[test]
+fn a_missing_pod_state_or_row_is_unknown() {
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let mut facts = f.topology_with(pod, &f.catalog).unwrap().source;
+    facts.pod.as_mut().unwrap().state = None;
+    f.cluster.set_facts(Kind::Pod, vec![facts]);
+    let snapshot = f.topology_with(deployment.clone(), &f.catalog).unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    f.cluster.set_rows("", "pods", vec![]);
+    let snapshot = f.topology_with(deployment, &f.catalog).unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
+
+    let f = staging();
+    let deployment = f.row(Kind::Deployment, "checkout");
+    f.cluster.set_rows("apps", "deployments", vec![]);
+    let snapshot = f.topology_with(deployment, &f.catalog).unwrap();
+    assert_eq!(unknown(&snapshot), (Kind::Pod, Unread::Incomplete));
 }

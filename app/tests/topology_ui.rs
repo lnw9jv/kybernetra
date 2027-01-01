@@ -8,13 +8,13 @@ use gpui_kit::{
     TestAppContext, VisualTestContext, point, px,
 };
 use kybernetra::events::{Events, ObjectEvent};
-use kybernetra::health::Level;
+use kybernetra::health::{Health, Level, PodSummary};
 use kybernetra::navigation::Scope;
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::session::{CatalogState, DetailState, Failure, ListState, Row};
 use kybernetra::topology::{
     ContainerKind, Endpoint, EndpointTarget, Evidence, Facts, IssueKind, Kind, ObjectRef, Owner,
-    PodFacts, Relation, Snapshot, TopologyError, resolve,
+    PodFacts, PodHealth, Relation, Snapshot, TopologyError, Unread, resolve,
 };
 use kybernetra_app::shell::Shell;
 use kybernetra_app::topology::{
@@ -1743,6 +1743,7 @@ fn unavailable_and_transient_branches_say_incomplete_and_keep_their_links() {
         },
         inputs: vec![],
         events: Default::default(),
+        pod_health: None,
     };
     let owner = Owner {
         uid: deployment.uid.clone(),
@@ -1828,6 +1829,7 @@ fn an_owner_that_cannot_be_opened_is_a_neutral_note() {
         },
         inputs: vec![],
         events: Default::default(),
+        pod_health: None,
     };
     let state = DetailState::Ready {
         snapshot: Box::new(snapshot),
@@ -2925,6 +2927,7 @@ fn a_transient_issue_with_a_name_says_which() {
         },
         inputs: vec![],
         events: Default::default(),
+        pod_health: None,
     };
     let state = DetailState::Ready {
         snapshot: Box::new(snapshot),
@@ -3839,7 +3842,9 @@ async fn a_pod_without_a_state_says_so(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
-    assert_eq!(texts(&shell, &cx)[0], "Owns ReplicaSets");
+    let texts = texts(&shell, &cx);
+    assert_eq!(texts[0], "Pod health");
+    assert!(texts.iter().any(|text| text == "Owns ReplicaSets"));
 }
 
 /// Gives the opened Pod this `state` the next time it is read.
@@ -4422,4 +4427,369 @@ async fn long_words_wrap_inside_a_narrow_panel(cx: &mut TestAppContext) {
         let (end, list) = places(&mut cx);
         assert!(end > list.top() && end <= list.bottom(), "{end:?} {list:?}");
     }
+}
+
+// ---- workload health -------------------------------------------------------
+
+fn health_state(health: PodHealth) -> DetailState {
+    let resource = kybernetra::catalog::Resource {
+        group: "apps".into(),
+        version: "v1".into(),
+        kind: "Deployment".into(),
+        singular: "deployment".into(),
+        plural: "deployments".into(),
+        short_names: vec![],
+        namespaced: true,
+    };
+    let snapshot = Snapshot {
+        source: Facts {
+            object: ObjectRef {
+                resource,
+                namespace: "payments".into(),
+                name: "web".into(),
+                uid: "d1".into(),
+            },
+            labels: BTreeMap::new(),
+            owners: vec![],
+            pod: None,
+            service_selector: None,
+            endpoint: None,
+            claim: None,
+        },
+        inputs: vec![],
+        events: Default::default(),
+        pod_health: Some(health),
+    };
+    DetailState::Ready {
+        snapshot: Box::new(snapshot),
+        branches: vec![],
+    }
+}
+
+fn health_items(health: PodHealth) -> Vec<Item> {
+    body(&health_state(health))
+}
+
+fn summary(desired: u32, active: u32, ready: u32, level: Level) -> PodSummary {
+    PodSummary {
+        desired,
+        active,
+        ready,
+        reasons: vec![],
+        left_out: vec![],
+        rollout: None,
+        level,
+    }
+}
+
+#[test]
+fn pod_health_texts_cover_every_known_state() {
+    let cases = [
+        (
+            summary(0, 0, 0, Level::Neutral),
+            "Scaled to 0",
+            Level::Neutral,
+        ),
+        (
+            summary(0, 2, 2, Level::Neutral),
+            "2 of 2 Pods ready, 0 desired",
+            Level::Neutral,
+        ),
+        (
+            summary(3, 3, 3, Level::Good),
+            "3 of 3 Pods ready",
+            Level::Good,
+        ),
+        (
+            summary(3, 4, 3, Level::Warning),
+            "3 of 4 Pods ready, 3 desired",
+            Level::Warning,
+        ),
+        (
+            summary(3, 0, 0, Level::Neutral),
+            "No Pods, 3 desired",
+            Level::Neutral,
+        ),
+        (
+            summary(3, 3, 0, Level::Bad),
+            "0 of 3 Pods ready",
+            Level::Bad,
+        ),
+    ];
+    for (summary, text, level) in cases {
+        let items = health_items(PodHealth::Known(summary));
+        assert_eq!(items[0], Item::Heading("Pod health".into()));
+        assert_eq!(items[1], Item::Note(level, text.into()), "{items:?}");
+    }
+
+    let mut detailed = summary(3, 4, 3, Level::Warning);
+    detailed.reasons = vec![("CrashLoopBackOff".into(), 2)];
+    detailed.left_out = vec![("Terminating".into(), 1), ("Evicted".into(), 2)];
+    detailed.rollout = Some("Updating".into());
+    let items = health_items(PodHealth::Known(detailed));
+    assert_eq!(
+        &items[..5],
+        [
+            Item::Heading("Pod health".into()),
+            Item::Note(Level::Warning, "3 of 4 Pods ready, 3 desired".into()),
+            Item::Note(Level::Neutral, "2 CrashLoopBackOff".into()),
+            Item::Note(
+                Level::Neutral,
+                "Not counted: 1 Terminating, 2 Evicted".into()
+            ),
+            Item::Note(Level::Neutral, "Deployment: Updating".into()),
+        ]
+    );
+
+    let mut scaled_with_crash = summary(0, 1, 0, Level::Neutral);
+    scaled_with_crash.reasons = vec![("CrashLoopBackOff".into(), 1)];
+    let items = health_items(PodHealth::Known(scaled_with_crash));
+    assert_eq!(
+        items[1],
+        Item::Note(Level::Neutral, "0 of 1 Pods ready, 0 desired".into())
+    );
+    assert_eq!(
+        items[2],
+        Item::Note(Level::Neutral, "1 CrashLoopBackOff".into())
+    );
+}
+
+#[test]
+fn unknown_pod_health_names_the_list_that_was_not_read() {
+    let cases = [
+        (
+            PodHealth::Unknown(Kind::Pod, Unread::Forbidden),
+            "Unknown: Pods may not be read",
+        ),
+        (
+            PodHealth::Unknown(Kind::ReplicaSet, Unread::Forbidden),
+            "Unknown: ReplicaSets may not be read",
+        ),
+        (
+            PodHealth::Unknown(Kind::Pod, Unread::Incomplete),
+            "Unknown: not all Pods could be read",
+        ),
+        (
+            PodHealth::Unknown(Kind::ReplicaSet, Unread::Incomplete),
+            "Unknown: not all ReplicaSets could be read",
+        ),
+        (
+            PodHealth::Unknown(Kind::Pod, Unread::UnavailableKind),
+            "Unknown: this cluster does not serve Pods",
+        ),
+        (
+            PodHealth::Unknown(Kind::ReplicaSet, Unread::UnavailableKind),
+            "Unknown: this cluster does not serve ReplicaSets",
+        ),
+        (
+            PodHealth::Unknown(Kind::Pod, Unread::Changed),
+            "Unknown: Pods changed while they were read. Press r",
+        ),
+    ];
+    for (health, text) in cases {
+        let items = health_items(health);
+        assert_eq!(items[0], Item::Heading("Pod health".into()));
+        assert_eq!(items[1], Item::Note(Level::Warning, text.into()));
+    }
+}
+
+#[test]
+fn health_is_first_and_the_lines_are_notes_not_links() {
+    use kybernetra::topology::{Branch, Link};
+
+    let mut state = health_state(PodHealth::Known(summary(1, 1, 1, Level::Good)));
+    let target = ObjectRef {
+        resource: kybernetra::catalog::Resource {
+            group: "apps".into(),
+            version: "v1".into(),
+            kind: "ReplicaSet".into(),
+            singular: "replicaset".into(),
+            plural: "replicasets".into(),
+            short_names: vec![],
+            namespaced: true,
+        },
+        namespace: "payments".into(),
+        name: "web-1".into(),
+        uid: "rs1".into(),
+    };
+    let owner = Owner {
+        uid: "d1".into(),
+        group: "apps".into(),
+        kind: "Deployment".into(),
+        name: "web".into(),
+    };
+    {
+        let DetailState::Ready { branches, .. } = &mut state else {
+            unreachable!()
+        };
+        branches.push(Branch {
+            relation: Relation::Owns,
+            links: vec![Link {
+                target: target.clone(),
+                evidence: Evidence::Owner(owner),
+            }],
+            issues: vec![],
+        });
+    }
+    let items = body(&state);
+    assert_eq!(items[0], Item::Heading("Pod health".into()));
+    assert_eq!(
+        items[1],
+        Item::Note(Level::Good, "1 of 1 Pods ready".into())
+    );
+    assert_eq!(items[2], Item::Heading("Owns ReplicaSets".into()));
+    assert!(matches!(&items[3], Item::Link { target: t, .. } if t.name == "web-1"));
+    assert_eq!(
+        links(&state),
+        vec![(Relation::Owns, target)],
+        "notes are not part of the arrow order"
+    );
+}
+
+fn open_deployment_named(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+    shell.update(cx, |shell, cx| {
+        let CatalogState::Ready(items) = shell.session().catalog() else {
+            panic!("catalog not ready")
+        };
+        let deployments = items
+            .iter()
+            .find(|r| r.plural == "deployments")
+            .expect("deployments kind")
+            .clone();
+        shell.select(deployments, cx);
+    });
+    cx.run_until_parked();
+    let source: ObjectRef = shell.read_with(cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no rows")
+        };
+        let row = rows
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap_or_else(|| panic!("deployment {name}"));
+        s.session().object_ref(row).expect("deployment ref")
+    });
+    shell.update(cx, |shell, cx| {
+        let origin = shell.origin().expect("origin");
+        shell.open_object(origin, source, cx);
+    });
+    cx.run_until_parked();
+    focus(shell, cx, |s| s.details_focus());
+}
+
+fn pod_facts_ready(shell: &Entity<Shell>, cx: &VisualTestContext, name: &str) -> Facts {
+    let resource = catalog_resource(shell, cx, "pods");
+    Facts {
+        object: ObjectRef {
+            resource,
+            namespace: "payments".into(),
+            name: name.into(),
+            uid: format!("{name}.pods.core"),
+        },
+        labels: BTreeMap::from([("app".to_string(), "refunds".to_string())]),
+        owners: vec![Owner {
+            uid: "refunds-9c6f.replicasets.apps".into(),
+            group: "apps".into(),
+            kind: "ReplicaSet".into(),
+            name: "refunds-9c6f".into(),
+        }],
+        pod: Some(PodFacts {
+            state: Some(PodState {
+                phase: "Running".into(),
+                conditions: vec![Condition {
+                    kind: "Ready".into(),
+                    status: "True".into(),
+                    reason: String::new(),
+                    message: Quoted(String::new()),
+                    since: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        service_selector: None,
+        endpoint: None,
+        claim: None,
+    }
+}
+
+#[gpui_kit::test]
+async fn refreshing_a_workload_updates_health_and_keeps_the_link_highlight(
+    cx: &mut TestAppContext,
+) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    open_deployment_named(&shell, &mut cx, "refunds");
+    let before = texts(&shell, &cx);
+    assert_eq!(before[0], "Pod health");
+    assert_eq_contains(&before, "1 of 2 Pods ready");
+    assert_eq_contains(&before, "1 CrashLoopBackOff");
+    assert_eq_contains(&before, "Deployment: Degraded");
+
+    cx.simulate_keystrokes("down");
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("refunds-9c6f"));
+
+    let mut rows = shell.read_with(&cx, |s, _| {
+        let ListState::Ready(rows) = s.session().list() else {
+            panic!("no rows")
+        };
+        rows.clone()
+    });
+    let deployment = rows
+        .iter_mut()
+        .find(|row| row.name == "refunds")
+        .expect("refunds row");
+    deployment.health = Some(Health {
+        ready: 2,
+        desired: 2,
+        status: "Available".into(),
+        level: Level::Good,
+    });
+    cluster.set_rows("apps", "deployments", rows);
+    cluster.set_facts(
+        Kind::Pod,
+        vec![
+            pod_facts_ready(&shell, &cx, "refunds-9c6f-h2kqp"),
+            pod_facts_ready(&shell, &cx, "refunds-9c6f-x8vzt"),
+        ],
+    );
+
+    cx.simulate_keystrokes("r");
+    cx.run_until_parked();
+    let after = texts(&shell, &cx);
+    assert_eq!(after[0], "Pod health");
+    assert_eq_contains(&after, "2 of 2 Pods ready");
+    assert!(!after.iter().any(|text| text.contains("CrashLoopBackOff")));
+    assert_eq!(link_highlight(&shell, &cx).as_deref(), Some("refunds-9c6f"));
+}
+
+fn assert_eq_contains(texts: &[String], expected: &str) {
+    assert!(
+        texts.iter().any(|text| text == expected),
+        "expected {expected:?} in {texts:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn back_shows_the_health_of_the_object_returned_to(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster) = common::open_staging(cx).await;
+    open_deployment_named(&shell, &mut cx, "refunds");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("refunds-9c6f"));
+    let replica_set = texts(&shell, &cx);
+    assert_eq_contains(&replica_set, "1 of 2 Pods ready");
+    assert_eq_contains(&replica_set, "1 CrashLoopBackOff");
+    assert!(
+        !replica_set
+            .iter()
+            .any(|text| text.starts_with("Deployment:"))
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(detail_name(&shell, &cx).as_deref(), Some("refunds"));
+    let deployment = texts(&shell, &cx);
+    assert_eq_contains(&deployment, "1 of 2 Pods ready");
+    assert_eq_contains(&deployment, "1 CrashLoopBackOff");
+    assert_eq_contains(&deployment, "Deployment: Degraded");
 }

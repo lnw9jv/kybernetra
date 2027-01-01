@@ -640,6 +640,7 @@ mod detail {
                 issues: vec![],
             }],
             events: Default::default(),
+            pod_health: None,
         }
     }
 
