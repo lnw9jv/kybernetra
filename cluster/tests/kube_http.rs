@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use http_fixture::{CTX_A, CTX_B, CTX_FORBIDDEN, CTX_TOPO, CTX_UNAUTHORIZED, Fixture, HoldOutcome};
 use kybernetra::catalog::Resource;
+use kybernetra::cluster::Identity;
 use kybernetra::logs::{LogEnd, LogEvent, LogRequest};
 use kybernetra::session::{Failure, ListState, Row, Session, WatchUpdate};
 use kybernetra::topology::{Branch, IssueKind, ObjectRef, Relation, TopologyError, resolve};
-use kybernetra_cluster::kube::{self, Io, REQUEST_TIMEOUT};
+use kybernetra_cluster::kube::{self, Io, NO_TLS_TEXT, REQUEST_TIMEOUT};
 use kybernetra_cluster::{Backend, Connector, ContextEntry, Router, mock};
 
 const CHILD_ENV: &str = "KYB_HTTP_CHILD";
@@ -991,6 +992,32 @@ fn logs_stream_from_the_topology_pod_and_refuse_a_recreated_one() {
             );
             watches_closed(&fixture).await;
             drop(topo);
+            fixture.shutdown();
+        });
+    });
+}
+
+#[test]
+fn an_unverified_server_is_not_asked_who_it_is() {
+    let name = "an_unverified_server_is_not_asked_who_it_is";
+    run_scenario(name, || {
+        with_fixture(async |fixture, io| {
+            let (entries, router) = load_router(fixture.kubeconfig_path(), &io);
+            let backend = router
+                .connect(entry(&entries, CTX_A))
+                .await
+                .expect("connect A");
+            assert_eq!(
+                backend.identity().await,
+                Identity::Unclear(NO_TLS_TEXT),
+                "an http server has no verifiable endpoint"
+            );
+            assert_eq!(
+                fixture.total_requests(),
+                0,
+                "no identity request may reach an unverified server:\n{}",
+                fixture.status_report()
+            );
             fixture.shutdown();
         });
     });

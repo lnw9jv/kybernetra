@@ -25,6 +25,7 @@ use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde::de::DeserializeOwned;
 use kybernetra::catalog::Resource;
+use kybernetra::cluster::{EndpointId, Identity};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::health::has_health;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
@@ -50,7 +51,7 @@ const EXPIRED_TEXT: &str =
 
 const INTERACTIVE_TEXT: &str =
     "this context's credential plugin needs an interactive sign-in, which is not supported";
-use crate::{Backend, Connector, ContextEntry, Discovery, Source, Timed};
+use crate::{Backend, Connector, ContextEntry, Discovery, Source, Timed, UNKNOWN_TEXT};
 
 /// Credential-plugin marker files that are live right now.
 type Markers = Arc<Mutex<Vec<PathBuf>>>;
@@ -182,16 +183,20 @@ pub struct KubeBackend {
     client: Client,
     runtime: Handle,
     active: Arc<AtomicUsize>,
+    /// `Err` when this connection cannot say how it reaches the cluster.
+    endpoint: Result<EndpointId, &'static str>,
     #[cfg(unix)]
     _plugin_lifetime: Option<PluginLifetime>,
 }
 
 impl KubeBackend {
+    /// A bare client cannot say how it reaches the cluster.
     pub fn new(client: Client, runtime: Handle) -> Self {
         Self {
             client,
             runtime,
             active: Arc::default(),
+            endpoint: Err(UNKNOWN_TEXT),
             #[cfg(unix)]
             _plugin_lifetime: None,
         }
@@ -279,6 +284,24 @@ impl Backend for KubeBackend {
         } else {
             namespace.into()
         })
+    }
+
+    fn identity(&self) -> BoxFuture<'static, Identity> {
+        let endpoint = match &self.endpoint {
+            Ok(endpoint) => endpoint.clone(),
+            Err(text) => return future::ready(Identity::Unclear(text)).boxed(),
+        };
+        let client = self.client.clone();
+        let active = Active::new(&self.active);
+        let task = AbortOnDrop::spawn(&self.runtime, async move {
+            let _active = active;
+            super::identity::identity(&client, &endpoint).await
+        });
+        async move {
+            task.await
+                .unwrap_or(Identity::Unclear(super::identity::UNREAD_TEXT))
+        }
+        .boxed()
     }
 
     fn discover(&self) -> BoxFuture<'static, Result<Discovery, Failure>> {
@@ -909,6 +932,7 @@ async fn build(
     if !config.accept_invalid_certs && config.root_cert.as_ref().is_some_and(Vec::is_empty) {
         return Err(Failure::Config(CONFIG_TEXT.into()));
     }
+    let endpoint = super::identity::endpoint(&config);
     // The cancellable task owns the file while kube blocks on the plugin.
     // On a timeout `lifetime` is dropped below, which stops a stuck plugin.
     let started = tokio::time::Instant::now();
@@ -918,7 +942,8 @@ async fn build(
         .await
         .map_err(|_| Failure::Disconnected(CONNECT_TIMEOUT_TEXT.into()))??
         .map_err(|e| client_failure(&e, started.elapsed()))?;
-    let backend = KubeBackend::new(client, runtime);
+    let mut backend = KubeBackend::new(client, runtime);
+    backend.endpoint = endpoint;
     #[cfg(unix)]
     let backend = KubeBackend {
         _plugin_lifetime: lifetime,
@@ -982,6 +1007,190 @@ mod abort_tests {
             cancelled,
             Err(Failure::Disconnected("request cancelled".into()))
         );
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use http::Response;
+    use kybernetra::cluster::ClusterId;
+    use serde_json::json;
+
+    /// Synthetic self-signed CA certificates; their keys are not kept.
+    const CA_ONE: &str = "-----BEGIN CERTIFICATE-----
+MIIDCDCCAfCgAwIBAgIUd36/j347YATtJRgli0JLKdAjuXUwDQYJKoZIhvcNAQEL
+BQAwIzEhMB8GA1UEAwwYa3liZXJuZXRyYS1zeW50aGV0aWMtb25lMCAXDTI3MDEw
+MTE0MDU0NFoYDzIxMjYxMjA4MTQwNTQ0WjAjMSEwHwYDVQQDDBhreWJlcm5ldHJh
+LXN5bnRoZXRpYy1vbmUwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC4
+N6g+seUi3sPbZlWs4b7RzHNWTK4sTtm4xMGn+nYzplQIx8AN3G9+6mMryXzH6iwN
+PU8SL1R62npCXpFjfuu2sFqs5fOqILkPurpYrgtZtbgytDHgFolcEdg+fasR5nol
+JErvdlm3mp7g3DsqdF9GEGUhWgHtBzqDiohF2oqSQmaOVxLU+a8V+1N0UD45RO+J
+OdcADnLHuDBWP+04DLIr/aGq+YCPrM01EgOHLqnqsWBMvoX416uxrFHVHYuUzgcG
+Ri95HFfJKzCzZ1S1J8VBAGpPO3nuF8t7rd98dsXusoXoI5mLHUPxzp4tNGhXqdjZ
+Uaz6FinOoONMTlnWYkrbAgMBAAGjMjAwMB0GA1UdDgQWBBS6P0R7k/cjsm73LDjj
+4rIcqPALvTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQB6lOhk
+Mhaa4HSec4l4XKHrguMORY9I/h4fkWChnS2OWA5dtmy3ecI+0l4rd3RmL7oIbm3w
+lHfjacZARgQd3iZh78vVLSwrHCcGqpptBdEe/nvTgRSL1pAIcI7Px/AEcL+U7QOi
+5E+Sasym0pm4EAd/itEP+0lI4Craea2D4sK29icpgGkdHJHzaFkUkqgNKoP4GkZC
+0DMol4SJwx1tD/CiFyhz+HJNnHcGpdKGbC2xtlRd7cCOtokcBQWiWeHhjwsYGG9z
+EW1CXB6C1mW3Sg3JlIGU5WZi4mE4jGCYb22h5JROXKqPZfIqWb64eEW46ndrsLtc
+b9/ysWY+xNBSZokL
+-----END CERTIFICATE-----
+";
+    const CA_TWO: &str = "-----BEGIN CERTIFICATE-----
+MIIDCDCCAfCgAwIBAgIUTs/irZ6PxpvIj7+SAo9Wto41bOEwDQYJKoZIhvcNAQEL
+BQAwIzEhMB8GA1UEAwwYa3liZXJuZXRyYS1zeW50aGV0aWMtdHdvMCAXDTI3MDEw
+MTE0MDU0NFoYDzIxMjYxMjA4MTQwNTQ0WjAjMSEwHwYDVQQDDBhreWJlcm5ldHJh
+LXN5bnRoZXRpYy10d28wggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCr
+4Jv4eDV8Q5NJYSNVF4FRYSHis5+vfrb0ITrg1M6dgXk3js4uux+0dZ+vhJZQkwx9
+NWXTzO7GUawaDtqQNweNVGGg4t9Ov83iREbGkyO6NNt/D3KAQ6TvTj9RItT76phn
+Qd9G4ASf/ExCoIa8SAFtZhxSW4pVN72iWlhA1skBZ84Gea2BFzgFbd+YZmy/2xJl
+ueXS4vYnGlmK6kJxVyVBWY11iCHRAqq/OscTV40Sucg/5zjjvwR+O5/zc63Exjc2
+MgrGxzc+21tJnsW4EYDoNyKCGw8iEKunLJ3MNNnlZPy33eBM8qG5RILZB7hC1aFQ
+HkRxUHpTEYilF4vHMEBrAgMBAAGjMjAwMB0GA1UdDgQWBBTHsjR1UREntLBlYShV
+p4mPDkfNjjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQBUYxKQ
+vWHYfoexuVlEjn7HIJGrSXXXrAjjojriP4s0Q8NNiOvLQ+2kIp4hBuctlriu6B4Z
+P+vot+mdgKV3ITNb/oc3xhOvk+nExmmXSYACnLKffON5DAlubl7z6LEY3bw2nScg
+s52CdCmSW94Xkf4uyIDtwGv5SGteM5TKhuvliIG5wwv4p4l3L/BiQgfdeASVouye
+0SLQzmD1f2ItQmmyTkp1KItvaE91mpkBmj9/w6BzbkfeMvuIiUO7T29/Ul6rvdEL
+SkAIcTNEUSJ5KQ59qfmm7cFQ83Z4btz4DyV8yejumvVhCdHbKnwGGrNspka69hUd
+/IzA5dgwsMP+4jBz
+-----END CERTIFICATE-----
+";
+
+    async fn backend_of(kubeconfig: Kubeconfig, context: &str, runtime: &Handle) -> KubeBackend {
+        build(
+            kubeconfig,
+            context.into(),
+            runtime.clone(),
+            None,
+            Markers::default(),
+            CONNECT_TIMEOUT,
+        )
+        .await
+        .expect("backend builds")
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_sees_a_ca_file_rewritten_in_place() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let ca = dir.path().join("ca.crt");
+        std::fs::write(&ca, CA_ONE).expect("write first CA");
+        let path = dir.path().join("kubeconfig");
+        let yaml = format!(
+            "apiVersion: v1\nkind: Config\ncurrent-context: ctx\n\
+             clusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:1\n    \
+             certificate-authority: {}\n\
+             users:\n- name: u\n  user: {{}}\n\
+             contexts:\n- name: ctx\n  context: {{cluster: c, user: u}}\n",
+            ca.display()
+        );
+        std::fs::write(&path, yaml).expect("write kubeconfig");
+        let listed = load(std::slice::from_ref(&path)).unwrap().unwrap();
+        let entry = contexts(&listed)
+            .into_iter()
+            .find(|entry| entry.name == "ctx")
+            .expect("context listed");
+        let runtime = Handle::current();
+
+        let first = reload(std::slice::from_ref(&path), &entry, &listed).expect("first reload");
+        let before = backend_of(first, &entry.name, &runtime).await;
+        std::fs::write(&ca, CA_TWO).expect("rewrite CA in place");
+        let second = reload(std::slice::from_ref(&path), &entry, &listed).expect("second reload");
+        let after = backend_of(second, &entry.name, &runtime).await;
+
+        let before = before.endpoint.expect("first endpoint");
+        let after = after.endpoint.expect("second endpoint");
+        assert_ne!(before, after);
+    }
+
+    #[tokio::test]
+    async fn contexts_of_one_server_share_its_endpoint() {
+        let one = Kubeconfig::from_yaml(
+            "apiVersion: v1\nkind: Config\n\
+             clusters:\n- name: alpha\n  cluster:\n    server: https://api.example:6443\n\
+             - name: beta\n  cluster:\n    server: https://api.example:6443\n\
+             users:\n- name: one\n  user: {token: a}\n- name: two\n  user: {token: b}\n\
+             contexts:\n- name: ctx-a\n  context: {cluster: alpha, user: one, namespace: payments}\n\
+             - name: ctx-b\n  context: {cluster: beta, user: two, namespace: default}\n",
+        )
+        .expect("fixture parses");
+        let other = Kubeconfig::from_yaml(
+            "apiVersion: v1\nkind: Config\n\
+             clusters:\n- name: alpha\n  cluster:\n    server: https://other.example:6443\n\
+             users:\n- name: one\n  user: {token: a}\n\
+             contexts:\n- name: ctx-a\n  context: {cluster: alpha, user: one}\n",
+        )
+        .expect("fixture parses");
+        let runtime = Handle::current();
+
+        let a = backend_of(one.clone(), "ctx-a", &runtime).await.endpoint;
+        let b = backend_of(one, "ctx-b", &runtime).await.endpoint;
+        let moved = backend_of(other, "ctx-a", &runtime).await.endpoint;
+
+        assert!(a.is_ok(), "endpoint must be known: {a:?}");
+        assert_eq!(a, b);
+        assert!(moved.is_ok(), "endpoint must be known: {moved:?}");
+        assert_ne!(a, moved);
+    }
+
+    fn metadata_response(name: &str, uid: &str) -> Response<Body> {
+        let body = json!({
+            "kind": "PartialObjectMetadata",
+            "apiVersion": "meta.k8s.io/v1",
+            "metadata": {"name": name, "uid": uid},
+        });
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropping_identity_cancels_the_request() {
+        let (service, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let client = Client::new(service, "default");
+        let mut backend = KubeBackend::new(client, Handle::current());
+        let endpoint = EndpointId::new("sha256:synthetic");
+        backend.endpoint = Ok(endpoint.clone());
+        assert_eq!(backend.active_requests(), 0);
+
+        let pending = backend.identity();
+        let (request, send) = handle.next_request().await.expect("request arrives");
+        assert_eq!(request.method(), "GET");
+        assert_eq!(request.uri().path(), "/api/v1/namespaces/kube-system");
+        assert_eq!(backend.active_requests(), 1);
+        drop(pending);
+        drop(send);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while backend.active_requests() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelled identity request stayed active"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), handle.next_request())
+                .await
+                .is_err(),
+            "a second request must not arrive after cancellation"
+        );
+
+        let answered = backend.identity();
+        let (_request, send) = handle.next_request().await.expect("second request");
+        send.send_response(metadata_response("kube-system", "uid-1"));
+        assert_eq!(
+            answered.await,
+            Identity::Known {
+                cluster: ClusterId::new("uid-1"),
+                endpoint,
+            }
+        );
+        assert_eq!(backend.active_requests(), 0);
     }
 }
 

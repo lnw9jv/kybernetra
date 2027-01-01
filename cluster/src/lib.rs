@@ -9,6 +9,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt as _, channel::mpsc};
 use kybernetra::catalog::Resource;
+use kybernetra::cluster::Identity;
 use kybernetra::exec::{ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest, clean};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
@@ -26,6 +27,9 @@ mod router;
 
 pub use merged::watch_together;
 pub use router::Router;
+
+/// What a connection that cannot read an identity says.
+pub const UNKNOWN_TEXT: &str = "this connection does not say which cluster it reaches";
 
 fn validate_source(source: &ObjectRef) -> Result<(), TopologyError> {
     if source.name.is_empty() {
@@ -403,6 +407,10 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
+    /// Which cluster this connection reaches, and the endpoint it was reached
+    /// through. Asks anew on each call.
+    fn identity(&self) -> BoxFuture<'static, Identity>;
+
     /// The cluster's kinds, and the groups that had to be left out.
     fn discover(&self) -> BoxFuture<'static, Result<Discovery, Failure>>;
 
@@ -474,7 +482,7 @@ pub trait Backend: Send + Sync + 'static {
     ) -> BoxStream<'static, ExecEvent>;
 
     /// Open watches, logs and shells plus pending `discover`, `topology`, `containers`,
-    /// `manifest`, `dry_run` and `apply` futures.
+    /// `manifest`, `dry_run`, `apply` and `identity` futures.
     fn active_requests(&self) -> usize;
 }
 
