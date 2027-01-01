@@ -5,6 +5,8 @@ use std::sync::Arc;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use jiff::tz::{TimeZone, offset};
 use jiff::{Timestamp, Zoned};
+use kybernetra::columns::{Column, Extra};
+use kybernetra::session::Row;
 use kybernetra_app::shell::Shell;
 use kybernetra_cluster::mock;
 use kybernetra_cluster::{Connector, ContextEntry};
@@ -80,6 +82,30 @@ pub async fn open_staging(
     });
     cx.run_until_parked();
     (shell, cx, cluster)
+}
+
+/// An Event row as the server prints one, or without any columns.
+pub fn event(name: &str, namespace: &str, kind: Option<&str>) -> Row {
+    let extra = kind.map_or_else(Extra::default, |kind| Extra {
+        columns: ["Last Seen", "Type", "Reason", "Object", "Message"]
+            .map(|title| Column::new(title, false))
+            .into(),
+        cells: vec![
+            "5m".into(),
+            kind.into(),
+            "BackOff".into(),
+            format!("pod/{name}"),
+            "synthetic message".into(),
+        ],
+    });
+    Row {
+        name: name.into(),
+        namespace: Some(namespace.into()),
+        uid: format!("uid-{namespace}-{name}"),
+        created: Some(0),
+        extra,
+        ..Row::default()
+    }
 }
 
 /// The `count`th click of a row of quick ones.

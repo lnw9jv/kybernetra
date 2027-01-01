@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 
+use crate::catalog::Resource;
 use crate::columns::{find, nth};
 use crate::session::Row;
 
@@ -37,7 +38,7 @@ enum Value<'a> {
 #[derive(Default)]
 pub struct TableView {
     terms: Vec<Term>,
-    status: Option<String>,
+    status: Option<(&'static str, String)>,
     /// And whether the largest comes first.
     sort: Option<(SortBy, bool)>,
     /// Indices into the rows. `None` for all of them as they are.
@@ -45,13 +46,20 @@ pub struct TableView {
     len: usize,
 }
 
-/// What a row says its status is, in a column of ours or of the server's.
-fn status(row: &Row) -> Option<&str> {
+/// The title of the column that the filter of this kind reads.
+pub fn filter_title(resource: &Resource) -> &'static str {
+    let is_event =
+        resource.plural == "events" && matches!(resource.group.as_str(), "" | "events.k8s.io");
+    if is_event { "Type" } else { "Status" }
+}
+
+/// What a row says under `title`, in a column of ours or of the server's.
+fn status<'a>(row: &'a Row, title: &str) -> Option<&'a str> {
     if let Some(health) = &row.health {
         return Some(&health.status);
     }
     let mut cells = row.extra.iter();
-    let (_, text) = cells.find(|(column, _)| is_status(&column.title))?;
+    let (_, text) = cells.find(|(column, _)| column.title.eq_ignore_ascii_case(title))?;
     Some(text).filter(|text| !text.is_empty())
 }
 
@@ -60,8 +68,8 @@ fn is_status(title: &str) -> bool {
 }
 
 /// Every status there is, for a kind that has any.
-pub fn statuses(rows: &[Row]) -> Vec<String> {
-    let mut found: Vec<_> = rows.iter().filter_map(status).collect();
+pub fn statuses(rows: &[Row], title: &str) -> Vec<String> {
+    let mut found: Vec<_> = rows.iter().filter_map(|row| status(row, title)).collect();
     found.sort_unstable();
     found.dedup();
     found.into_iter().map(String::from).collect()
@@ -97,7 +105,7 @@ fn value<'a>(row: &'a Row, by: &SortBy) -> Option<Value<'a>> {
         SortBy::Namespace => known(row.namespace.as_deref()?),
         SortBy::Name => known(&row.name),
         SortBy::Ready => health.map(|health| Value::Ready(health.ready, health.desired)),
-        SortBy::Status => known(status(row)?),
+        SortBy::Status => known(status(row, "Status")?),
         // The youngest was created last.
         SortBy::Age => Some(Value::Number(-(row.created? as f64), 0)),
         SortBy::Extra(title, nth) => {
@@ -143,11 +151,11 @@ impl TableView {
     }
 
     pub fn status(&self) -> Option<&str> {
-        self.status.as_deref()
+        self.status.as_ref().map(|(_, status)| status.as_str())
     }
 
-    pub fn set_status(&mut self, status: Option<String>) {
-        self.status = status;
+    pub fn set_status(&mut self, title: &'static str, status: Option<String>) {
+        self.status = status.map(|status| (title, status));
     }
 
     pub fn sort(&self) -> Option<&(SortBy, bool)> {
@@ -218,7 +226,10 @@ impl TableView {
 
     fn matches(&self, row: &Row) -> bool {
         let says = |text: &str, part: &str| text.to_lowercase().contains(part);
-        let status_fits = self.status.is_none() || status(row) == self.status();
+        let status_fits = self
+            .status
+            .as_ref()
+            .is_none_or(|(title, active)| status(row, title) == Some(active.as_str()));
         status_fits
             && self.terms.iter().all(|term| match term {
                 Term::Text(part) => {
@@ -378,24 +389,79 @@ mod tests {
             printed("c", &bound),
             printed("d", &[("Status", false, "")]),
         ];
-        assert_eq!(statuses(&rows), ["Bound", "Pending", "Running"]);
+        assert_eq!(statuses(&rows, "Status"), ["Bound", "Pending", "Running"]);
         let mut view = TableView::default();
         for (status, names) in [
             ("Running", vec!["a"]),
             ("Bound", vec!["c"]),
             ("Gone", vec![]),
         ] {
-            view.set_status(Some(status.into()));
+            view.set_status("Status", Some(status.into()));
             view.rebuild(&rows);
             assert_eq!(shown(&view, &rows), names);
         }
-        view.set_status(Some("Running".into()));
+        view.set_status("Status", Some("Running".into()));
         view.set_query("b");
         view.rebuild(&rows);
         assert!(view.is_empty());
         view.clear_filters();
         view.rebuild(&rows);
         assert_eq!(view.len(), 4);
+    }
+
+    fn resource(group: &str, plural: &str) -> Resource {
+        Resource {
+            group: group.into(),
+            version: "v1".into(),
+            kind: "Event".into(),
+            singular: "event".into(),
+            plural: plural.into(),
+            short_names: vec![],
+            namespaced: true,
+        }
+    }
+
+    #[test]
+    fn only_events_are_filtered_by_type() {
+        assert_eq!(filter_title(&resource("", "events")), "Type");
+        assert_eq!(filter_title(&resource("events.k8s.io", "events")), "Type");
+        for (group, plural) in [
+            ("", "services"),
+            ("", "secrets"),
+            ("", "pods"),
+            ("a.example", "events"),
+        ] {
+            assert_eq!(
+                filter_title(&resource(group, plural)),
+                "Status",
+                "{group}/{plural}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_is_read_from_its_own_column() {
+        let rows = [
+            printed("s", &[("Status", false, "Normal")]),
+            printed(
+                "w",
+                &[("Reason", false, "BackOff"), ("Type", false, "Warning")],
+            ),
+            printed(
+                "n",
+                &[("Type", false, "Normal"), ("Reason", false, "Scheduled")],
+            ),
+            row("ns", "bare"),
+            printed("empty", &[("Type", false, "")]),
+        ];
+        assert_eq!(statuses(&rows, "Type"), ["Normal", "Warning"]);
+        let mut view = TableView::default();
+        view.set_status("Type", Some("Normal".into()));
+        view.rebuild(&rows);
+        assert_eq!(shown(&view, &rows), ["n"]);
+        view.set_status("Type", None);
+        view.rebuild(&rows);
+        assert_eq!(view.len(), 5);
     }
 
     #[test]

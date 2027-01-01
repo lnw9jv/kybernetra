@@ -144,7 +144,9 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   (`kybernetra::events`), read together with the relationships and matched by UID,
   for a static Pod by the one in its mirror annotation. Refused Events are said to be
   so and hide nothing else. An Event's message may quote a container: keep it out of
-  logs, errors and Debug output. The conditions and container states of a Pod
+  logs, errors and Debug output. A printed cell may quote one too, so `Extra` leaves
+  the text of cells out of Debug; do not test that a text is absent through `{rows:?}`.
+  The conditions and container states of a Pod
   (`kybernetra::pod`) come from the same GET as its volumes and stand above the links.
   Their messages are `Quoted`, for the same reason. So are the values of a Pod's
   annotations, which may hold a secret: they belong to the details only, and that of
@@ -158,7 +160,7 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   - Table: `/` searches: words are parts of a name or namespace, `key=value` is an
     exact label, and all must match. In the field letters, `:` and `?` are text; Enter
     goes to the table, Escape clears all filters, then leaves. Escape in the table
-    clears them too. `r` reads the list again. `f` filters by status, `s` sorts, as a click on a heading does, and
+    clears them too. `r` reads the list again. `f` filters by status, Events by type, `s` sorts, as a click on a heading does, and
     `c` copies the name, namespace or UID of the highlighted row. Clearing a filter and
     opening a row take a key pressed anew (`Shell::key_repeats`), whatever it closed.
   - Details: Up/Down highlight a link; Enter or a click follows it; Escape

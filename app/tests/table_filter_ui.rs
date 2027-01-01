@@ -768,3 +768,220 @@ async fn a_sort_brings_the_highlight_into_view(cx: &mut TestAppContext) {
     type_in(&mut cx, "pod-2");
     assert!(cx.debug_bounds("row-pod-299").is_some());
 }
+
+async fn open_events(
+    cx: &mut TestAppContext,
+    rows: Vec<Row>,
+) -> (Entity<Shell>, VisualTestContext, MockCluster) {
+    let (shell, mut cx, cluster) = common::open_staging(cx).await;
+    cluster.set_rows("", "events", rows);
+    keys(&mut cx, ": e v enter");
+    (shell, cx, cluster)
+}
+
+fn type_menu(titles: &[&str], at: usize) -> Option<(Tool, Vec<String>, usize)> {
+    let titles = titles.iter().map(|title| title.to_string()).collect();
+    Some((Tool::Status, titles, at))
+}
+
+#[gpui_kit::test]
+async fn events_are_filtered_by_type(cx: &mut TestAppContext) {
+    let rows = vec![
+        common::event("cart.1", "payments", Some("Warning")),
+        common::event("checkout.2", "payments", Some("Normal")),
+    ];
+    let (shell, mut cx, cluster) = open_events(cx, rows).await;
+    assert_eq!(shown(&shell, &cx), ["cart.1", "checkout.2"]);
+    let asked = cluster.watches();
+
+    keys(&mut cx, "f");
+    assert_eq!(
+        menu(&shell, &cx),
+        type_menu(&["Any type", "Normal", "Warning"], 0)
+    );
+    keys(&mut cx, "down enter");
+    assert_eq!(shown(&shell, &cx), ["checkout.2"]);
+    keys(&mut cx, "f down enter");
+    assert_eq!(shown(&shell, &cx), ["cart.1"]);
+    keys(&mut cx, "escape");
+    assert_eq!(shown(&shell, &cx), ["cart.1", "checkout.2"]);
+    assert_eq!(cluster.watches(), asked);
+}
+
+#[gpui_kit::test]
+async fn the_key_help_names_the_type(cx: &mut TestAppContext) {
+    let rows = vec![common::event("cart.1", "payments", Some("Warning"))];
+    let (shell, mut cx, _) = open_events(cx, rows).await;
+    let has = |cx: &mut VisualTestContext, key: (&str, &str)| {
+        let keys = cx.update(|window, cx| shell.read(cx).key_bar(window, cx));
+        keys.contains(&key)
+    };
+    assert!(has(&mut cx, ("f", "Type")));
+    assert!(!has(&mut cx, ("f", "Status")));
+    keys(&mut cx, ": p o enter");
+    assert!(has(&mut cx, ("f", "Status")));
+    assert!(!has(&mut cx, ("f", "Type")));
+}
+
+#[gpui_kit::test]
+async fn a_type_stays_in_force_as_a_status_does(cx: &mut TestAppContext) {
+    let rows = vec![
+        common::event("cart.1", "payments", Some("Warning")),
+        common::event("checkout.2", "payments", Some("Normal")),
+    ];
+    let (shell, mut cx, cluster) = open_events(cx, rows).await;
+    let filtered = |cx: &mut VisualTestContext| {
+        let keys = cx.update(|window, cx| shell.read(cx).key_bar(window, cx));
+        keys.contains(&("esc", "Clear filters"))
+    };
+
+    keys(&mut cx, "f down enter");
+    assert_eq!(shown(&shell, &cx), ["checkout.2"]);
+    keys(&mut cx, "r");
+    assert_eq!(shown(&shell, &cx), ["checkout.2"]);
+    keys(&mut cx, "cmd-r");
+    assert_eq!(shown(&shell, &cx), ["checkout.2"]);
+
+    cluster.set_rows(
+        "",
+        "events",
+        vec![common::event("cart.1", "payments", Some("Warning"))],
+    );
+    cx.run_until_parked();
+    assert!(shown(&shell, &cx).is_empty());
+    keys(&mut cx, "f");
+    assert_eq!(
+        menu(&shell, &cx),
+        type_menu(&["Any type", "Warning", "Normal"], 2)
+    );
+    keys(&mut cx, "up up enter");
+    assert_eq!(shown(&shell, &cx), ["cart.1"]);
+
+    // Another kind drops it.
+    keys(&mut cx, "f down enter");
+    assert!(filtered(&mut cx));
+    keys(&mut cx, ": p o enter");
+    assert!(!filtered(&mut cx));
+    keys(&mut cx, ": e v enter");
+    assert!(!filtered(&mut cx));
+
+    // Another scope drops it.
+    keys(&mut cx, "f down enter");
+    assert!(filtered(&mut cx));
+    keys(&mut cx, "n up up enter");
+    assert!(!filtered(&mut cx));
+
+    // Another context drops it.
+    keys(&mut cx, "f down enter");
+    assert!(filtered(&mut cx));
+    keys(&mut cx, "cmd-k down enter");
+    assert!(!filtered(&mut cx));
+}
+
+#[gpui_kit::test]
+async fn types_of_all_namespaces_whose_columns_differ(cx: &mut TestAppContext) {
+    for bare in [None, Some("Reason")] {
+        let mut first = common::event("default-bare.1", "default", None);
+        if let Some(title) = bare {
+            first.extra = Extra {
+                columns: [Column::new(title, false)].into(),
+                cells: vec!["BackOff".into()],
+            };
+        }
+        let rows = vec![
+            first,
+            common::event("payments-warning.1", "payments", Some("Warning")),
+            common::event("payments-normal.1", "payments", Some("Normal")),
+        ];
+        let (shell, mut cx, _) = open_events(cx, rows).await;
+        keys(&mut cx, "n up up enter");
+        assert_eq!(shown(&shell, &cx).len(), 3, "{bare:?}");
+        keys(&mut cx, "f");
+        assert_eq!(
+            menu(&shell, &cx),
+            type_menu(&["Any type", "Normal", "Warning"], 0),
+            "{bare:?}"
+        );
+        keys(&mut cx, "down down enter");
+        assert_eq!(shown(&shell, &cx), ["payments-warning.1"], "{bare:?}");
+        keys(&mut cx, "f up up enter");
+        assert_eq!(shown(&shell, &cx).len(), 3, "{bare:?}");
+    }
+}
+
+#[gpui_kit::test]
+async fn events_without_a_type_offer_any_type_and_the_active_one(cx: &mut TestAppContext) {
+    let bare = common::event("bare.1", "payments", None);
+    let (shell, mut cx, cluster) = open_events(cx, vec![bare.clone()]).await;
+    keys(&mut cx, "f");
+    assert_eq!(menu(&shell, &cx), type_menu(&["Any type"], 0));
+    keys(&mut cx, "escape");
+    assert_eq!(shown(&shell, &cx), ["bare.1"]);
+
+    cluster.set_rows(
+        "",
+        "events",
+        vec![
+            common::event("cart.1", "payments", Some("Warning")),
+            common::event("checkout.2", "payments", Some("Normal")),
+        ],
+    );
+    cx.run_until_parked();
+    keys(&mut cx, "f down down enter");
+    assert_eq!(shown(&shell, &cx), ["cart.1"]);
+
+    let active = || type_menu(&["Any type", "Warning"], 1);
+    cluster.set_rows("", "events", vec![]);
+    cx.run_until_parked();
+    assert!(shown(&shell, &cx).is_empty());
+    keys(&mut cx, "f");
+    assert_eq!(menu(&shell, &cx), active());
+    keys(&mut cx, "escape");
+
+    cluster.set_rows("", "events", vec![bare]);
+    cx.run_until_parked();
+    assert!(shown(&shell, &cx).is_empty());
+    keys(&mut cx, "f");
+    assert_eq!(menu(&shell, &cx), active());
+    keys(&mut cx, "up enter");
+    assert_eq!(shown(&shell, &cx), ["bare.1"]);
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn a_narrow_window_filters_by_type_too(cx: &mut TestAppContext) {
+    let long = |name: &str, kind: &str| {
+        let mut row = common::event(name, "payments", Some(kind));
+        row.extra.cells[0] = "2026-01-01".into();
+        row
+    };
+    let warning = long(&"w".repeat(80), "Warning");
+    let normal = long(&"n".repeat(80), "Normal");
+    let (shell, mut cx, _) = open_events(cx, vec![warning, normal]).await;
+
+    cx.simulate_resize(size(px(1_600.), px(600.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sort-type").is_some());
+
+    cx.simulate_resize(size(px(640.), px(480.)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("sort-type").is_none(),
+        "the Type column is gone"
+    );
+    keys(&mut cx, "f down enter");
+    assert_eq!(shown(&shell, &cx), ["n".repeat(80)]);
+}
+
+#[gpui_kit::test]
+async fn a_type_that_is_not_of_an_event_is_no_filter(cx: &mut TestAppContext) {
+    let (shell, mut cx, _) = common::open_staging(cx).await;
+    keys(&mut cx, ": s v c enter");
+    keys(&mut cx, "f");
+    assert_eq!(menu(&shell, &cx), None);
+    let keys = cx.update(|window, cx| shell.read(cx).key_bar(window, cx));
+    assert!(!keys.iter().any(|(key, _)| *key == "f"));
+}

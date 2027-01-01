@@ -58,6 +58,17 @@ fn shown(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
     })
 }
 
+/// The names of the Event rows on screen, filtered or not.
+fn events_shown(shell: &Entity<Shell>, cx: &VisualTestContext) -> Vec<String> {
+    shell.read_with(cx, |shell, _| {
+        shell
+            .visible_rows()
+            .into_iter()
+            .map(|row| row.name.clone())
+            .collect()
+    })
+}
+
 /// `namespace/name` of the object in the panel.
 fn opened(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
     shell.read_with(cx, |shell, _| {
@@ -930,4 +941,68 @@ async fn space_on_all_namespaces_keeps_the_ticks(cx: &mut TestAppContext) {
     assert_eq!(ticked(&shell, &cx), ["orders", "payments"]);
     keys(&mut cx, "enter");
     assert_eq!(shown(&shell, &cx), ["orders", "payments"]);
+}
+
+/// Of three namespaces, two are chosen: the filter reads only what is in them.
+#[gpui_kit::test]
+async fn events_of_two_of_three_namespaces_are_filtered_by_type(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster) = open_three(cx).await;
+    let rows = |extra: &[&str]| -> Vec<Row> {
+        ["default", "orders", "payments"]
+            .into_iter()
+            .flat_map(|ns| {
+                let mut rows = vec![
+                    common::event(&format!("{ns}-warning.1"), ns, Some("Warning")),
+                    common::event(&format!("{ns}-normal.1"), ns, Some("Normal")),
+                ];
+                if extra.contains(&ns) {
+                    rows.push(common::event(
+                        &format!("{ns}-warning.2"),
+                        ns,
+                        Some("Warning"),
+                    ));
+                }
+                rows
+            })
+            .collect()
+    };
+    cluster.set_rows("", "events", rows(&[]));
+    keys(&mut cx, ": e v enter");
+    assert_eq!(
+        events_shown(&shell, &cx),
+        ["payments-warning.1", "payments-normal.1"]
+    );
+
+    keys(&mut cx, "n");
+    type_in(&mut cx, "def");
+    let before = cluster.watches().len();
+    keys(&mut cx, "space enter");
+    wait(&mut cx);
+    assert_eq!(watched(&cluster, before), ["default", "payments"]);
+    assert_eq!(
+        events_shown(&shell, &cx),
+        [
+            "default-warning.1",
+            "default-normal.1",
+            "payments-warning.1",
+            "payments-normal.1"
+        ]
+    );
+
+    keys(&mut cx, "f down down enter");
+    assert_eq!(
+        events_shown(&shell, &cx),
+        ["default-warning.1", "payments-warning.1"]
+    );
+
+    cluster.set_rows("", "events", rows(&["default", "orders"]));
+    wait(&mut cx);
+    assert_eq!(
+        events_shown(&shell, &cx),
+        [
+            "default-warning.1",
+            "default-warning.2",
+            "payments-warning.1"
+        ]
+    );
 }

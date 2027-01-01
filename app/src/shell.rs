@@ -950,7 +950,7 @@ impl Shell {
                 if self.table_view().is_filtered() {
                     keys.push(("esc", "Clear filters"));
                 }
-                keys.extend(self.has_status().then_some(("f", "Status")));
+                keys.extend(self.has_status().then_some(("f", self.filter_title())));
                 keys.push(("s", "Sort"));
                 keys.extend(row.map(|_| ("c", "Copy")));
                 let reading = self.session.is_refreshing()
