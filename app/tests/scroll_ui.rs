@@ -209,6 +209,7 @@ fn services(
                     "app".to_string(),
                     "checkout".to_string(),
                 )])),
+                endpoint: None,
             }
         })
         .collect()

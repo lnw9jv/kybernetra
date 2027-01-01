@@ -60,12 +60,58 @@ pub struct PodFacts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub addresses: Vec<String>,
+    pub ready: Option<bool>,
+    /// Raw `targetRef` values: never cleaned before identity checks.
+    pub target: Option<EndpointTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointTarget {
+    /// Raw `targetRef.apiVersion`; empty when the field is absent, as the
+    /// EndpointSlice controller writes it.
+    pub api_version: String,
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+    /// A field was present with a non-string JSON value. Such a target is
+    /// never linked, even when the fallback values would otherwise match.
+    pub malformed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointLink {
+    pub addresses: Vec<String>,
+    pub ready: Option<bool>,
+}
+
+impl EndpointLink {
+    /// `10.1.2.11, not ready`. `None` is unknown, never ready.
+    pub fn text(&self) -> String {
+        let addresses = if self.addresses.is_empty() {
+            "no address".into()
+        } else {
+            self.addresses.join(", ")
+        };
+        let readiness = match self.ready {
+            Some(true) => "ready",
+            Some(false) => "not ready",
+            None => "readiness unknown",
+        };
+        format!("{addresses}, {readiness}")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
     pub object: ObjectRef,
     pub labels: BTreeMap<String, String>,
     pub owners: Vec<Owner>,
     pub pod: Option<PodFacts>,
     pub service_selector: Option<BTreeMap<String, String>>,
+    pub endpoint: Option<EndpointLink>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +120,7 @@ pub enum Relation {
     Mounts,
     SelectedBy,
     OwnedBy,
+    Endpoints,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +164,7 @@ pub enum Evidence {
     Owner(Owner),
     Mounts(Vec<Mount>),
     Selector(BTreeMap<String, String>),
+    Endpoint(EndpointLink),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +370,12 @@ fn link(
                     && o.name == c.object.name
             })?;
             Evidence::Owner(owner.clone())
+        }
+        Relation::Endpoints => {
+            if !is_service(&s.resource) || !is_pod(&c.object.resource) {
+                return None;
+            }
+            Evidence::Endpoint(c.endpoint.clone()?)
         }
     };
     Some(Link {

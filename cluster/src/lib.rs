@@ -2,7 +2,7 @@
 //! cluster is reached. `mock` is scripted and offline; `kube` reaches a real
 //! cluster through kube-rs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -14,8 +14,8 @@ use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest, clean};
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::{Failure, Received, Skipped, WatchUpdate};
 use kybernetra::topology::{
-    Facts, Input, Issue, IssueKind, ObjectRef, PodFacts, Relation, Snapshot, TopologyError,
-    mounted_config_maps,
+    Endpoint, EndpointLink, EndpointTarget, Facts, Input, Issue, IssueKind, Kind, ObjectRef,
+    PodFacts, Relation, Snapshot, TopologyError, mounted_config_maps,
 };
 
 pub mod kube;
@@ -102,6 +102,155 @@ fn is_subdomain(name: &str) -> bool {
         })
 }
 
+/// The EndpointSlice resource, when the catalog has it. Pods are not required.
+pub(crate) fn endpoint_slice_resource(catalog: &[Resource]) -> Option<&Resource> {
+    catalog
+        .iter()
+        .find(|r| r.namespaced && r.group == "discovery.k8s.io" && r.kind == "EndpointSlice")
+}
+
+fn normalized_endpoint(endpoint: &Endpoint) -> EndpointLink {
+    let mut addresses: Vec<String> = endpoint
+        .addresses
+        .iter()
+        .map(|address| clean(address))
+        .filter(|address| !address.is_empty())
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    EndpointLink {
+        addresses,
+        ready: endpoint.ready,
+    }
+}
+
+fn endpoint_label(target: &EndpointTarget, service_namespace: &str) -> String {
+    let kind = clean(&target.kind);
+    let namespace = clean(&target.namespace);
+    let name = clean(&target.name);
+    if name.is_empty() {
+        return kind;
+    }
+    let same_namespace = target.namespace.is_empty() || target.namespace == service_namespace;
+    if same_namespace {
+        format!("{kind} {name}").trim().to_owned()
+    } else {
+        format!("{kind} {namespace}/{name}").trim().to_owned()
+    }
+}
+
+fn endpoint_note(
+    target: Option<&EndpointTarget>,
+    link: &EndpointLink,
+    service_namespace: &str,
+) -> Issue {
+    let text = match target {
+        Some(target) => format!(
+            "{}: {}",
+            endpoint_label(target, service_namespace),
+            link.text()
+        ),
+        None => link.text(),
+    };
+    issue(Some(text), IssueKind::NotLinked)
+}
+
+/// The endpoints of a Service as one branch. Linkable Pod targets become links;
+/// every other endpoint stays a neutral note with its address and readiness.
+/// With Pods in the catalog, missing Pod identity also reports MissingName/MissingUid.
+pub(crate) fn endpoints(namespace: &str, catalog: &[Resource], endpoints: Vec<Endpoint>) -> Input {
+    struct Merged {
+        addresses: BTreeSet<String>,
+        all_true: bool,
+        all_false: bool,
+    }
+
+    let pods = Kind::Pod.find(catalog);
+    let mut candidates: BTreeMap<(String, String, String), Merged> = BTreeMap::new();
+    let mut issues = Vec::new();
+    for endpoint in endpoints {
+        let link = normalized_endpoint(&endpoint);
+        if pods.is_none() {
+            issues.push(endpoint_note(endpoint.target.as_ref(), &link, namespace));
+            continue;
+        }
+        let Some(target) = endpoint.target.as_ref() else {
+            issues.push(endpoint_note(None, &link, namespace));
+            continue;
+        };
+        let pod_target = !target.malformed && target.kind == "Pod" && target.namespace == namespace;
+        if !pod_target {
+            issues.push(endpoint_note(Some(target), &link, namespace));
+            continue;
+        }
+        if target.name.is_empty() {
+            issues.push(endpoint_note(Some(target), &link, namespace));
+            issues.push(issue(None, IssueKind::MissingName));
+            continue;
+        }
+        if !is_subdomain(&target.name) || !matches!(target.api_version.as_str(), "" | "v1") {
+            issues.push(endpoint_note(Some(target), &link, namespace));
+            continue;
+        }
+        if target.uid.is_empty() {
+            issues.push(endpoint_note(Some(target), &link, namespace));
+            issues.push(issue(Some(clean(&target.name)), IssueKind::MissingUid));
+            continue;
+        }
+        let entry = candidates
+            .entry((
+                target.namespace.clone(),
+                target.name.clone(),
+                target.uid.clone(),
+            ))
+            .or_insert_with(|| Merged {
+                addresses: BTreeSet::new(),
+                all_true: true,
+                all_false: true,
+            });
+        entry.addresses.extend(link.addresses.iter().cloned());
+        if link.ready != Some(true) {
+            entry.all_true = false;
+        }
+        if link.ready != Some(false) {
+            entry.all_false = false;
+        }
+    }
+    let mut facts = Vec::new();
+    if let Some(resource) = pods {
+        for ((namespace, name, uid), merged) in candidates {
+            let ready = if merged.all_true {
+                Some(true)
+            } else if merged.all_false {
+                Some(false)
+            } else {
+                None
+            };
+            facts.push(Facts {
+                object: ObjectRef {
+                    resource: resource.clone(),
+                    namespace,
+                    name,
+                    uid,
+                },
+                labels: Default::default(),
+                owners: vec![],
+                pod: None,
+                service_selector: None,
+                endpoint: Some(EndpointLink {
+                    addresses: merged.addresses.into_iter().collect(),
+                    ready,
+                }),
+            });
+        }
+    }
+    Input {
+        relation: Relation::Endpoints,
+        candidates: facts,
+        issues,
+    }
+}
+
 /// What owns `source`, from its own metadata: nothing is read for it.
 fn owned_by(source: &Facts, catalog: &[Resource]) -> Option<Input> {
     let mut seen = BTreeSet::new();
@@ -126,6 +275,7 @@ fn owned_by(source: &Facts, catalog: &[Resource]) -> Option<Input> {
                 owners: vec![],
                 pod: None,
                 service_selector: None,
+                endpoint: None,
             }),
             _ => {
                 let target = clean(&format!("{} {}", owner.kind, owner.name));

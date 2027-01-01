@@ -226,6 +226,7 @@ fn heading(relation: Relation, source: Option<Kind>) -> &'static str {
         (Relation::Mounts, _) => "Mounts ConfigMaps",
         (Relation::SelectedBy, _) => "Selected by Services",
         (Relation::OwnedBy, _) => "Owned by",
+        (Relation::Endpoints, _) => "Endpoints",
     }
 }
 
@@ -235,7 +236,7 @@ fn branch(source: Option<Kind>, branch: &Branch) -> Vec<Item> {
         branch
             .issues
             .iter()
-            .map(|i| Item::Note(issue_level(i.kind), issue(i))),
+            .map(|i| Item::Note(issue_level(i.kind), issue(branch.relation, i))),
     );
     items.extend(branch.links.iter().map(|link| Item::Link {
         relation: branch.relation,
@@ -245,7 +246,12 @@ fn branch(source: Option<Kind>, branch: &Branch) -> Vec<Item> {
     }));
     // An access problem or a failed read is not "nothing found".
     if branch.links.is_empty() && branch.issues.is_empty() {
-        items.push(Item::Note(Level::Neutral, "No matches".into()));
+        let empty = if branch.relation == Relation::Endpoints {
+            "No endpoints"
+        } else {
+            "No matches"
+        };
+        items.push(Item::Note(Level::Neutral, empty.into()));
     }
     items
 }
@@ -554,8 +560,15 @@ pub fn event_facts(event: &ObjectEvent, now: i64) -> String {
     facts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
-fn issue(issue: &Issue) -> String {
+fn issue(relation: Relation, issue: &Issue) -> String {
     let target = issue.target.as_deref();
+    if relation == Relation::Endpoints {
+        match (issue.kind, target) {
+            (IssueKind::NotLinked, Some(text)) => return text.to_owned(),
+            (IssueKind::NotLinked, None) => return "An endpoint cannot be opened from here".into(),
+            _ => {}
+        }
+    }
     match (issue.kind, target) {
         (IssueKind::Forbidden, Some(name)) => format!("Access denied: cannot read {name}"),
         (IssueKind::Forbidden, None) => "Access denied: cannot list these objects".into(),
@@ -590,5 +603,6 @@ fn evidence(evidence: &Evidence) -> String {
             let pairs: Vec<String> = selector.iter().map(|(k, v)| format!("{k}={v}")).collect();
             format!("selector {}", pairs.join(", "))
         }
+        Evidence::Endpoint(link) => link.text(),
     }
 }

@@ -7,8 +7,8 @@ use kybernetra::events::ObjectEvent;
 use kybernetra::pod::{Now, Resources};
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{
-    Branch, ContainerKind, Evidence, Facts, Issue, IssueKind, Kind, ObjectRef, Owner, Relation,
-    Snapshot, TopologyError, resolve,
+    Branch, ContainerKind, Endpoint, EndpointTarget, Evidence, Facts, Issue, IssueKind, Kind,
+    ObjectRef, Owner, Relation, Snapshot, TopologyError, resolve,
 };
 use kybernetra_cluster::mock::{MockCluster, demo};
 use kybernetra_cluster::{Backend, Connector};
@@ -102,6 +102,28 @@ fn issue(target: Option<&str>, kind: IssueKind) -> Issue {
     }
 }
 
+fn target(api_version: &str, kind: &str, namespace: &str, name: &str, uid: &str) -> EndpointTarget {
+    EndpointTarget {
+        api_version: api_version.into(),
+        kind: kind.into(),
+        namespace: namespace.into(),
+        name: name.into(),
+        uid: uid.into(),
+        malformed: false,
+    }
+}
+
+fn endpoint(addresses: &[&str], ready: Option<bool>, target: Option<EndpointTarget>) -> Endpoint {
+    Endpoint {
+        addresses: addresses
+            .iter()
+            .map(|address| address.to_string())
+            .collect(),
+        ready,
+        target,
+    }
+}
+
 #[test]
 fn checkout_links_reuse_table_uids() {
     let f = staging();
@@ -126,7 +148,7 @@ fn checkout_links_reuse_table_uids() {
         [("checkout-7d9f-abcde", pod.uid.as_str())]
     );
 
-    let branches = f.branches(pod);
+    let branches = f.branches(pod.clone());
     assert_eq!(branches.len(), 3);
     assert_eq!(branches[0].relation, Relation::Mounts);
     assert_eq!(
@@ -143,6 +165,19 @@ fn checkout_links_reuse_table_uids() {
         [("checkout-7d9f", rs.uid.as_str())]
     );
     assert!(branches[2].issues.is_empty());
+
+    let branches = f.branches(svc);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("checkout-7d9f-abcde", pod.uid.as_str())]
+    );
+    assert!(matches!(
+        &branches[0].links[0].evidence,
+        Evidence::Endpoint(link)
+            if link.addresses == vec!["10.1.2.11".to_string()] && link.ready == Some(true)
+    ));
 }
 
 #[test]
@@ -177,13 +212,404 @@ fn unrelated_ledger_workload_stays_separate() {
 }
 
 #[test]
-fn leaf_kinds_have_no_branches() {
+fn a_config_map_has_no_branches() {
     let f = staging();
     assert!(
         f.branches(f.row(Kind::ConfigMap, "checkout-config"))
             .is_empty()
     );
-    assert!(f.branches(f.row(Kind::Service, "checkout")).is_empty());
+}
+
+#[test]
+fn a_service_lists_ready_and_unready_endpoints() {
+    let f = staging();
+    let svc = f.row(Kind::Service, "refunds");
+    let ready = f.row(Kind::Pod, "refunds-9c6f-h2kqp");
+    let unready = f.row(Kind::Pod, "refunds-9c6f-x8vzt");
+
+    let branches = f.branches(svc);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(
+        link_names(&branches[0]),
+        [
+            ("refunds-9c6f-h2kqp", ready.uid.as_str()),
+            ("refunds-9c6f-x8vzt", unready.uid.as_str()),
+        ]
+    );
+    let evidence: Vec<_> = branches[0]
+        .links
+        .iter()
+        .map(|link| match &link.evidence {
+            Evidence::Endpoint(link) => link.text(),
+            other => panic!("unexpected evidence: {other:?}"),
+        })
+        .collect();
+    assert_eq!(evidence, ["10.1.2.14, ready", "10.1.2.15, not ready"]);
+    assert_eq!(f.cluster.endpoint_slice_reads(), 1);
+    assert_eq!(f.cluster.topology_reads(Kind::Service), 1);
+}
+
+#[test]
+fn a_service_that_selects_no_pod_has_no_endpoints() {
+    let f = staging();
+    let branches = f.branches(f.row(Kind::Service, "reconciler"));
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert!(branches[0].links.is_empty());
+    assert!(branches[0].issues.is_empty());
+}
+
+#[test]
+fn endpoint_slices_that_cannot_be_read_are_not_empty() {
+    let f = staging();
+    f.cluster.forbid("discovery.k8s.io", "endpointslices");
+    let branches = f.branches(f.row(Kind::Service, "checkout"));
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(branches[0].issues, [issue(None, IssueKind::Forbidden)]);
+
+    let f = staging();
+    let no_slices: Vec<_> = f
+        .catalog
+        .iter()
+        .filter(|r| r.plural != "endpointslices")
+        .cloned()
+        .collect();
+    let svc = f.row(Kind::Service, "checkout");
+    let branches = resolve(&f.topology_with(svc, &no_slices).unwrap());
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [issue(None, IssueKind::UnavailableKind)]
+    );
+    assert_eq!(f.cluster.endpoint_slice_reads(), 0);
+}
+
+#[test]
+fn endpoint_slices_without_pods_in_the_catalog_are_still_shown() {
+    let f = staging();
+    let no_pods: Vec<_> = f
+        .catalog
+        .iter()
+        .filter(|r| r.plural != "pods")
+        .cloned()
+        .collect();
+    let svc = f.row(Kind::Service, "checkout");
+    let branches = resolve(&f.topology_with(svc.clone(), &no_pods).unwrap());
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [issue(
+            Some("Pod checkout-7d9f-abcde: 10.1.2.11, ready"),
+            IssueKind::NotLinked
+        )]
+    );
+    assert_eq!(f.cluster.endpoint_slice_reads(), 1);
+
+    f.cluster.set_endpoints(
+        "payments",
+        "checkout",
+        vec![endpoint(
+            &["10.1.2.11"],
+            Some(true),
+            Some(target("", "Pod", "payments", "checkout-7d9f-abcde", "")),
+        )],
+    );
+    let branches = resolve(&f.topology_with(svc, &no_pods).unwrap());
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [issue(
+            Some("Pod checkout-7d9f-abcde: 10.1.2.11, ready"),
+            IssueKind::NotLinked
+        )]
+    );
+}
+
+#[test]
+fn a_controller_target_ref_without_api_version_links_its_pod() {
+    let f = staging();
+    let pod = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let svc = f.row(Kind::Service, "checkout");
+    let pod_target = |api_version: &str| {
+        target(
+            api_version,
+            "Pod",
+            "payments",
+            "checkout-7d9f-abcde",
+            &pod.uid,
+        )
+    };
+    f.cluster.set_endpoints(
+        "payments",
+        "checkout",
+        vec![
+            endpoint(&["10.1.2.11"], Some(true), Some(pod_target(""))),
+            endpoint(&["10.1.2.12"], Some(true), Some(pod_target("v1"))),
+            endpoint(&["10.1.2.22"], Some(true), Some(pod_target("/v1"))),
+            endpoint(&["10.1.2.24"], Some(true), Some(pod_target("apps/v1"))),
+        ],
+    );
+
+    let branches = f.branches(svc);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("checkout-7d9f-abcde", pod.uid.as_str())]
+    );
+    assert_eq!(branches[0].links.len(), 1);
+    assert!(matches!(
+        &branches[0].links[0].evidence,
+        Evidence::Endpoint(link)
+            if link.addresses == vec!["10.1.2.11".to_string(), "10.1.2.12".to_string()]
+                && link.ready == Some(true)
+    ));
+    assert_eq!(
+        branches[0].issues,
+        [
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.22, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.24, ready"),
+                IssueKind::NotLinked
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_malformed_target_is_a_note_only() {
+    let f = staging();
+    let svc = f.row(Kind::Service, "checkout");
+    let mut malformed = target("", "Pod", "payments", "checkout-7d9f-abcde", "");
+    malformed.malformed = true;
+    f.cluster.set_endpoints(
+        "payments",
+        "checkout",
+        vec![endpoint(&["10.1.2.11"], Some(true), Some(malformed))],
+    );
+
+    let branches = f.branches(svc);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [issue(
+            Some("Pod checkout-7d9f-abcde: 10.1.2.11, ready"),
+            IssueKind::NotLinked
+        )]
+    );
+}
+
+#[test]
+fn endpoints_without_a_pod_are_notes_and_dual_stack_pods_merge() {
+    let f = staging();
+    let svc = f.row(Kind::Service, "checkout");
+    let checkout = f.row(Kind::Pod, "checkout-7d9f-abcde");
+    let ledger = f.row(Kind::Pod, "ledger-5c4b-fghij");
+    let refunds = f.row(Kind::Pod, "refunds-9c6f-h2kqp");
+    f.cluster.set_endpoints(
+        "payments",
+        "checkout",
+        vec![
+            endpoint(&["10.1.2.99"], Some(true), None),
+            endpoint(
+                &["10.0.0.4"],
+                None,
+                Some(target("", "Node", "", "node-a", "n1")),
+            ),
+            endpoint(
+                &["10.1.2.20"],
+                Some(true),
+                Some(target("", "Pod", "other", "name", "p20")),
+            ),
+            endpoint(
+                &["10.1.2.21"],
+                Some(false),
+                Some(target("", "Pod", "payments", "../../secrets/x", "p21")),
+            ),
+            endpoint(
+                &["10.1.2.22"],
+                Some(true),
+                Some(target(
+                    "/v1",
+                    "Pod",
+                    "payments",
+                    "checkout-7d9f-abcde",
+                    "p22",
+                )),
+            ),
+            endpoint(
+                &["10.1.2.24"],
+                Some(true),
+                Some(target(
+                    "apps/v1",
+                    "Pod",
+                    "payments",
+                    "checkout-7d9f-abcdd",
+                    "p24",
+                )),
+            ),
+            endpoint(
+                &["10.1.2.23"],
+                Some(true),
+                Some(target("", "Pod", "payments", "checkout\u{0007}", "p23")),
+            ),
+            endpoint(
+                &["10.1.2.11"],
+                Some(true),
+                Some(target(
+                    "",
+                    "Pod",
+                    "payments",
+                    "checkout-7d9f-abcde",
+                    &checkout.uid,
+                )),
+            ),
+            endpoint(
+                &["fd00::11"],
+                Some(true),
+                Some(target(
+                    "",
+                    "Pod",
+                    "payments",
+                    "checkout-7d9f-abcde",
+                    &checkout.uid,
+                )),
+            ),
+            endpoint(
+                &["10.1.2.30"],
+                Some(true),
+                Some(target(
+                    "",
+                    "Pod",
+                    "payments",
+                    "ledger-5c4b-fghij",
+                    &ledger.uid,
+                )),
+            ),
+            endpoint(
+                &["10.1.2.31"],
+                Some(false),
+                Some(target(
+                    "",
+                    "Pod",
+                    "payments",
+                    "ledger-5c4b-fghij",
+                    &ledger.uid,
+                )),
+            ),
+            endpoint(
+                &["10.1.2.32"],
+                None,
+                Some(target(
+                    "",
+                    "Pod",
+                    "payments",
+                    "refunds-9c6f-h2kqp",
+                    &refunds.uid,
+                )),
+            ),
+        ],
+    );
+
+    let branches = f.branches(svc);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(
+        link_names(&branches[0]),
+        [
+            ("checkout-7d9f-abcde", checkout.uid.as_str()),
+            ("ledger-5c4b-fghij", ledger.uid.as_str()),
+            ("refunds-9c6f-h2kqp", refunds.uid.as_str()),
+        ]
+    );
+    let evidence = |branch: &Branch| {
+        branch
+            .links
+            .iter()
+            .map(|link| match &link.evidence {
+                Evidence::Endpoint(link) => link.clone(),
+                other => panic!("unexpected evidence: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let links = evidence(&branches[0]);
+    assert_eq!(
+        links[0].addresses,
+        vec!["10.1.2.11".to_string(), "fd00::11".to_string()]
+    );
+    assert_eq!(links[0].ready, Some(true));
+    assert_eq!(links[1].ready, None);
+    assert_eq!(links[2].ready, None);
+    assert_eq!(
+        branches[0].issues,
+        [
+            issue(Some("10.1.2.99, ready"), IssueKind::NotLinked),
+            issue(
+                Some("Node node-a: 10.0.0.4, readiness unknown"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod other/name: 10.1.2.20, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod ../../secrets/x: 10.1.2.21, not ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.22, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(
+                Some("Pod checkout-7d9f-abcdd: 10.1.2.24, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(Some("Pod checkout: 10.1.2.23, ready"), IssueKind::NotLinked),
+        ]
+    );
+}
+
+#[test]
+fn an_endpoint_pod_without_uid_or_name_keeps_its_text() {
+    let f = staging();
+    let svc = f.row(Kind::Service, "checkout");
+    f.cluster.set_endpoints(
+        "payments",
+        "checkout",
+        vec![
+            endpoint(
+                &["10.1.2.11"],
+                Some(true),
+                Some(target("", "Pod", "payments", "checkout-7d9f-abcde", "")),
+            ),
+            endpoint(
+                &["10.1.2.12"],
+                Some(false),
+                Some(target("", "Pod", "payments", "", "p10")),
+            ),
+        ],
+    );
+
+    let branches = f.branches(svc);
+    assert!(branches[0].links.is_empty());
+    assert_eq!(
+        branches[0].issues,
+        [
+            issue(
+                Some("Pod checkout-7d9f-abcde: 10.1.2.11, ready"),
+                IssueKind::NotLinked
+            ),
+            issue(Some("checkout-7d9f-abcde"), IssueKind::MissingUid),
+            issue(Some("Pod: 10.1.2.12, not ready"), IssueKind::NotLinked),
+            issue(None, IssueKind::MissingName),
+        ]
+    );
 }
 
 #[test]
@@ -349,6 +775,7 @@ fn another_namespaced_kind_is_read_from_others() {
         owners,
         pod: None,
         service_selector: None,
+        endpoint: None,
     }]);
 
     let branches = f.branches(other.clone());
@@ -434,7 +861,7 @@ fn the_slow_demo_context_is_one_connected_workload() {
         [("slow-checkout-6b8d-xk2lm", pod.uid.as_str())]
     );
 
-    let branches = f.branches(pod);
+    let branches = f.branches(pod.clone());
     assert_eq!(
         link_names(&branches[0]),
         [("slow-checkout-config", cm.uid.as_str())]
@@ -444,6 +871,18 @@ fn the_slow_demo_context_is_one_connected_workload() {
         [("slow-checkout", svc.uid.as_str())]
     );
     assert!(branches.iter().all(|b| b.issues.is_empty()), "{branches:?}");
+
+    let branches = f.branches(svc);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].relation, Relation::Endpoints);
+    assert_eq!(
+        link_names(&branches[0]),
+        [("slow-checkout-6b8d-xk2lm", pod.uid.as_str())]
+    );
+    assert!(matches!(
+        &branches[0].links[0].evidence,
+        Evidence::Endpoint(link) if link.ready == Some(true)
+    ));
 }
 
 #[test]

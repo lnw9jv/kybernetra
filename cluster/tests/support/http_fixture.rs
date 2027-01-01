@@ -1470,6 +1470,30 @@ fn topo_items(topo: &Topo, group: &str, resource: &str) -> Vec<Value> {
             None,
             json!({"spec": {"selector": {"app": "checkout"}}}),
         )],
+        ("discovery.k8s.io", "endpointslices") => {
+            let mut slice = topo_object(
+                "discovery.k8s.io/v1",
+                "EndpointSlice",
+                "checkout-7d9f",
+                "uid-t-es-checkout-7d9f",
+                None,
+                json!({
+                    "addressType": "IPv4",
+                    "endpoints": [{
+                        "addresses": ["10.1.2.11"],
+                        "conditions": {"ready": true},
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": TOPO_NS,
+                            "name": TOPO_POD,
+                            "uid": topo.pod_uid,
+                        },
+                    }],
+                }),
+            );
+            slice["metadata"]["labels"]["kubernetes.io/service-name"] = json!("checkout");
+            vec![slice]
+        }
         // Every Event of the namespace, whatever the field selector asks for.
         ("", "events") => [
             (TOPO_POD, topo.pod_uid.as_str()),
@@ -1501,6 +1525,7 @@ fn topo_static(resource: &str) -> Option<(&'static str, &'static str)> {
         "pods" => ("pods", "PodList"),
         "configmaps" => ("configmaps", "ConfigMapList"),
         "services" => ("services", "ServiceList"),
+        "endpointslices" => ("endpointslices", "EndpointSliceList"),
         "events" => ("events", "EventList"),
         _ => return None,
     })
@@ -1533,6 +1558,10 @@ async fn handle_topology(
         .or_else(|| {
             path.strip_prefix("/apis/apps/v1/namespaces/payments/")
                 .map(|rest| ("apps", rest))
+        })
+        .or_else(|| {
+            path.strip_prefix("/apis/discovery.k8s.io/v1/namespaces/payments/")
+                .map(|rest| ("discovery.k8s.io", rest))
         }) {
         Some((group, rest)) => (Some(group), rest),
         None => (None, ""),
@@ -1576,11 +1605,21 @@ async fn handle_topology(
         "/apis" => Some(json!({
             "kind": "APIGroupList",
             "apiVersion": "v1",
-            "groups": [{
-                "name": "apps",
-                "versions": [{"groupVersion": "apps/v1", "version": "v1"}],
-                "preferredVersion": {"groupVersion": "apps/v1", "version": "v1"},
-            }],
+            "groups": [
+                {
+                    "name": "apps",
+                    "versions": [{"groupVersion": "apps/v1", "version": "v1"}],
+                    "preferredVersion": {"groupVersion": "apps/v1", "version": "v1"},
+                },
+                {
+                    "name": "discovery.k8s.io",
+                    "versions": [{"groupVersion": "discovery.k8s.io/v1", "version": "v1"}],
+                    "preferredVersion": {
+                        "groupVersion": "discovery.k8s.io/v1",
+                        "version": "v1",
+                    },
+                },
+            ],
         })),
         "/apis/apps/v1" => Some(json!({
             "kind": "APIResourceList",
@@ -1589,6 +1628,14 @@ async fn handle_topology(
             "resources": [
                 resource_entry("deployments", "Deployment", &["deploy"], true),
                 resource_entry("replicasets", "ReplicaSet", &["rs"], true),
+            ],
+        })),
+        "/apis/discovery.k8s.io/v1" => Some(json!({
+            "kind": "APIResourceList",
+            "apiVersion": "v1",
+            "groupVersion": "discovery.k8s.io/v1",
+            "resources": [
+                resource_entry("endpointslices", "EndpointSlice", &["eps"], true),
             ],
         })),
         _ => None,
@@ -1644,11 +1691,11 @@ async fn handle_topology(
             list_kind
         };
         let api_version = if metadata_only {
-            "meta.k8s.io/v1"
+            "meta.k8s.io/v1".to_string()
         } else if group.is_empty() {
-            "v1"
+            "v1".to_string()
         } else {
-            "apps/v1"
+            format!("{group}/v1")
         };
         return full_json(
             StatusCode::OK,

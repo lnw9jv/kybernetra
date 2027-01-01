@@ -138,9 +138,15 @@ not bundle in `icons.rs`, or it is drawn as nothing. Where text is typed, `?` is
   it from its own metadata, with no request; the owner may be of any namespaced
   kind in the catalog. A kind outside the topology kinds is read as metadata and
   Events only; a Pod is read as its whole object; a Deployment or ReplicaSet
-  lists what it owns, as before. A Service or ConfigMap panel shows only where
-  you came from and its owner: its own relationships (a Service's selected Pods)
-  are not read yet. Other kinds do not open from their table. Events are part of the snapshot
+  lists what it owns, as before. A Service panel reads its endpoints from
+  EndpointSlices in its namespace, labels linkable Pod targets and shows their
+  addresses and readiness (`ready`, `not ready`, `readiness unknown`), keeps
+  every other endpoint as a neutral note with its address and readiness
+  (including when Pods are absent from discovery, identity is missing or invalid,
+  or the target is not a Pod), reports missing name/UID alongside that note,
+  says `No endpoints` when none are selected, and says so when the list is
+  refused or unavailable; a ConfigMap panel still shows only where you came
+  from and its owner. Other kinds do not open from their table. Events are part of the snapshot
   (`kybernetra::events`), read together with the relationships and matched by UID,
   for a static Pod by the one in its mirror annotation. Refused Events are said to be
   so and hide nothing else. An Event's message may quote a container: keep it out of

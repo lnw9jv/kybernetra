@@ -324,6 +324,30 @@ type comes from `k8s_openapi::serde_json`, which the crate already depends on.
   before; a kind outside the topology kinds has no relationships of its own.
   Service selectors must be non-empty and every pair must match the Pod's
   labels. Direct and projected ConfigMap volumes are followed.
+- **Service endpoints.** A Service source lists EndpointSlices in its namespace
+  from the catalog's `discovery.k8s.io` `EndpointSlice` resource (any served
+  version) with `labelSelector=kubernetes.io/service-name=<service>`, reading
+  full objects and projecting only addresses, `conditions.ready` and `targetRef`.
+  No Pods are read for this branch, and a missing EndpointSlice kind is
+  `UnavailableKind` with no request. `targetRef` identity is validated from raw
+  values; `clean` is used only for display. An absent or empty `apiVersion`, or
+  `"v1"`, is accepted for a Pod target because the EndpointSlice controller omits
+  it; other values such as `/v1` or `apps/v1` never become a link or core group.
+  A `targetRef` field present with a non-string value marks the target malformed:
+  it stays a neutral note and is never linked, even when fallback values would
+  otherwise match. A link needs the same namespace, a valid DNS-subdomain name
+  and a UID. Pod
+  endpoints in several slices merge by namespace, name and UID, with sorted
+  addresses; readiness is `ready` or `not ready` only when every endpoint agrees
+  and `readiness unknown` otherwise (also when `conditions.ready` is absent).
+  Missing Pod name/UID keeps the address/readiness as a neutral note and also
+  reports `MissingName`/`MissingUid`; other endpoints (non-Pod, another namespace,
+  invalid name or `apiVersion`, or any endpoint when Pods are absent from
+  discovery) stay neutral notes only. An EndpointSlice whose `endpoints` field
+  is present but not a list is reported as incomplete while endpoints from other
+  slices are kept; an absent or null `endpoints` is empty. An empty branch says
+  `No endpoints`; refused or failed lists report their issue and never
+  `No endpoints`. Pod → Service `SelectedBy` still uses Service selectors.
 - **Object identity.** A row without a UID uses namespace/name only for table
   display. An Apply replaces the previous row at the same namespace and name
   even if its key changes. Delete matches only the event key so an old UID

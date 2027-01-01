@@ -380,6 +380,25 @@ async fn demo_aliases_open_rs_and_svc(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn endpointslices_are_reached_by_eps(cx: &mut TestAppContext) {
+    let (shell, mut cx) = common::open_shell(cx).await;
+    focus_table(&shell, &mut cx);
+
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("eps");
+    assert_eq!(picker_plurals(&shell, &cx), ["endpointslices"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        plural_and_group(&shell, &cx),
+        ("endpointslices".into(), "discovery.k8s.io".into())
+    );
+    shell.read_with(&cx, |shell, _| {
+        let nav = shell.navigation().expect("connected");
+        assert_eq!(nav.request_namespaces(), [Some("payments")]);
+    });
+}
+
+#[gpui_kit::test]
 async fn an_empty_catalog_opens_no_picker_that_could_not_close(cx: &mut TestAppContext) {
     use kybernetra_cluster::mock::{MockCluster, MockConnector};
     use kybernetra_cluster::{ContextEntry, Source};
