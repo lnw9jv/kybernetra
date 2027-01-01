@@ -510,3 +510,51 @@ M5.1, namespace navigation:
 Not tried: applying with `cmd-enter` in the native app, as the driver could not
 release Cmd between presses (the button was used, and tests cover the key), and
 the service account limited to the README's Role.
+
+## Release check (2027-01-01)
+
+M7's check at `94f8ff4` in a debug build on macOS 27.3.1 (26C91). The cluster
+was Kubernetes v1.37.0 in a disposable kind 0.33.0 cluster (rootless Podman
+6.2.1, kubectl v1.38.0), one namespace with synthetic workloads only. The app
+ran from the merged `main` with service accounts limited to the Role in the
+README or that Role minus one kind; the admin kubeconfig was used only by
+`kubectl`.
+
+- **Causes.** CrashLoopBackOff, ImagePullBackOff, OOMKilled (last stopped, exit
+  code 137, with the 16Mi limit), Pending for Insufficient cpu (requested cpu
+  64), a claim with an unknown storage class (the Pod's claim link opened the
+  PVC, whose Events said `storageclass.storage.k8s.io "no-such-storage-class"
+  not found`), a Pod naming a missing claim (`Missing: missing-claim was not
+  found` and FailedScheduling), and a bound volume that does not mount
+  (RunContainerError from runc mounting the bound PVC at `/`) were each found
+  without leaving the app.
+- **Health.** Deployment health was compared with `kubectl get ... -o json` at
+  every step. A rollout went from failing (`0 of 2 Pods ready`, `2 Error`,
+  `Deployment: Unavailable`; and `0 of 2 Pods ready`, `2 Not ready`,
+  `Deployment: Updating`) through mixed (`2 of 3 Pods ready, 2 desired`,
+  `1 Not ready`, `Not counted: 2 Terminating`, `Deployment: Updating`) to ready
+  (`2 of 2 Pods ready`, `Not counted: 4 Terminating`, `Available`). A readiness
+  gate kept a Deployment at `0 of 1 Pods ready` and `1 Not ready` with the
+  container ready and `Ready=False (ReadinessGatesNotReady)`; after patching
+  `example.com/ready=True` with `kubectl patch --subresource=status` it showed
+  `1 of 1 Pods ready` and `Available`. Scaling to 0 showed `Scaled to 0` with
+  `Not counted: 2 Terminating`, and a deleted Pod stayed `Not counted: 1
+  Terminating` while its replacement was ready.
+- **Refusals.** Without Pods, health was `Unknown: Pods may not be read`; without
+  ReplicaSets, `Unknown: ReplicaSets may not be read` and the Owns branch said
+  `Access denied`. Both kept the links and Events that could be read. Without
+  Events, health and links stayed and Events said `Access denied: cannot list
+  events`.
+- **Events.** With only `list` on `events`, the Events table listed them but
+  showed `Live updates are off (access denied: cannot watch events in
+  payments)`. With `watch` added, a new Warning Event of another object appeared
+  without `r`, and the Normal filter showed 151 of 178 and hid it. The README
+  now says the Events table needs `watch` on `events` to stay live.
+- **Services.** One Service showed its ready Pod as `ready` and its unready Pod
+  as `not ready`, with addresses; one selecting no Pod said `No endpoints`;
+  without EndpointSlice access a Service said `Access denied: cannot list these
+  objects`, apart from `No endpoints`.
+
+Not tried: several nodes, other workload kinds, live health or rollout progress,
+and the YAML, terminal and log views on this cluster. The Podman machine was
+started for the check and stopped afterwards; the kind node image remains.

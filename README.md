@@ -91,7 +91,9 @@ Bind it to your user or group with a RoleBinding. Any other kind you want to
 list needs `list` and `watch`, through a ClusterRole if it is cluster-scoped.
 Finding out which kinds exist uses API discovery, which Kubernetes allows every
 signed-in user by default. A kind you may not read says "Access denied"; the
-rest keeps working.
+rest keeps working. The table of Events also needs `watch` on `events` to stay
+live; with only `list` it shows the Events read so far and says live updates
+are off.
 
 Showing all namespaces at once needs `list` and `watch` on the kind through a
 ClusterRole and a ClusterRoleBinding. The menu of namespaces needs the same on
