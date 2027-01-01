@@ -349,16 +349,16 @@ async fn another_namespace_in_the_answer_is_unclear() {
 async fn an_invalid_uid_is_unclear() {
     let endpoint = endpoint_id();
     let long = "a".repeat(65);
-    let uids = [
-        None,
-        Some(""),
-        Some(long.as_str()),
-        Some("a b"),
-        Some("a\nb"),
-        Some("demo:x"),
+    let cases = [
+        ("missing", None),
+        ("empty", Some("")),
+        ("too long", Some(long.as_str())),
+        ("space", Some("a b")),
+        ("newline", Some("a\nb")),
+        ("demo prefix", Some("demo:x")),
     ];
-    for uid in uids {
-        let found = answer(200, kube_system(Some("kube-system"), uid), &endpoint).await;
-        assert_eq!(found, Identity::Unclear(NO_UID_TEXT), "uid {uid:?}");
+    for (case, value) in cases {
+        let found = answer(200, kube_system(Some("kube-system"), value), &endpoint).await;
+        assert_eq!(found, Identity::Unclear(NO_UID_TEXT), "{case}");
     }
 }
