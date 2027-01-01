@@ -16,9 +16,9 @@ kybernetra = { path = ".." }
 kybernetra-cluster = { path = "../cluster" }
 kybernetra-terminal = { path = "../terminal" }
 futures = "0.3"
-gpui-kit = { version = "=1.1.0", features = ["tree-sitter-yaml"] }
+gpui-kit = { version = "=1.2.0", features = ["tree-sitter-yaml"] }
 # The version GPUI already builds. For local time.
-jiff = "0.2"
+jiff = "1.1"
 # The version gpui-kit already builds.
 similar = "2.7"
 
@@ -27,7 +27,7 @@ similar = "2.7"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
 
 [dev-dependencies]
-gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+gpui-kit = { version = "=1.2.0", features = ["test-support"] }
 serde_json = "1"
 
 [[example]]

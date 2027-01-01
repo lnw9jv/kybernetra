@@ -24,8 +24,8 @@ use std::collections::BTreeMap;
 
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::topology::{
-    ContainerKind, Endpoint, EndpointTarget, Facts, Input, IssueKind, Kind, Mount, ObjectRef,
-    Owner, PodFacts, Relation, Snapshot, TopologyError,
+    ClaimFacts, ClaimRef, ContainerKind, Endpoint, EndpointTarget, Facts, Input, IssueKind, Kind,
+    Mount, ObjectRef, Owner, PodFacts, Relation, Snapshot, TopologyError, is_claim,
 };
 
 use crate::manifest::{check, notes, render, whole};
@@ -821,13 +821,61 @@ impl MockCluster {
                         Err(kind) => issues.push(crate::issue(None, kind)),
                     }
                 }
-                vec![
-                    crate::input(Relation::Mounts, found, issues),
-                    input(
-                        Relation::SelectedBy,
-                        candidate_facts(&mut state, catalog, &source.namespace, Kind::Service),
-                    ),
-                ]
+                let mounted = crate::input(Relation::Mounts, found, issues);
+                let selected = input(
+                    Relation::SelectedBy,
+                    candidate_facts(&mut state, catalog, &source.namespace, Kind::Service),
+                );
+                let claims = facts
+                    .pod
+                    .as_ref()
+                    .filter(|pod| !pod.claims_by_volume.is_empty())
+                    .map(|pod| {
+                        let (names, mut issues) = crate::claim_targets(pod);
+                        if names.is_empty() {
+                            return crate::claims(&facts, vec![], issues);
+                        }
+                        let Some(resource) = catalog.iter().find(|r| is_claim(r)) else {
+                            issues.push(crate::issue(None, IssueKind::UnavailableKind));
+                            return crate::claims(&facts, vec![], issues);
+                        };
+                        if state.forbidden.contains(&key("", "persistentvolumeclaims")) {
+                            issues.extend(
+                                names
+                                    .into_iter()
+                                    .map(|name| crate::issue(Some(name), IssueKind::Forbidden)),
+                            );
+                            return crate::claims(&facts, vec![], issues);
+                        }
+                        let mut found = vec![];
+                        for name in names {
+                            let claim = state
+                                .others
+                                .iter()
+                                .find(|f| {
+                                    f.object.namespace == source.namespace
+                                        && f.object.name == name
+                                        && is_claim(&f.object.resource)
+                                })
+                                .cloned();
+                            match claim {
+                                Some(mut claim) => {
+                                    claim.object.resource = resource.clone();
+                                    found.push(claim);
+                                }
+                                None => {
+                                    issues.push(crate::issue(Some(name), IssueKind::MissingTarget))
+                                }
+                            }
+                        }
+                        crate::claims(&facts, found, issues)
+                    });
+                let mut inputs = vec![mounted];
+                if let Some(claims) = claims {
+                    inputs.push(claims);
+                }
+                inputs.push(selected);
+                inputs
             }
             Some(Kind::Service) => vec![service_endpoints(
                 &mut state,
@@ -1442,6 +1490,60 @@ fn demo_endpoint_slices(cluster: &MockCluster, catalog: &[Resource], workloads: 
     cluster.set_rows(&resource.group, &resource.plural, rows);
 }
 
+/// The one claim the staging demo has, and the ledger Pod's use of it.
+fn demo_claim(cluster: &MockCluster, catalog: &[Resource]) {
+    let Some(resource) = catalog.iter().find(|r| is_claim(r)) else {
+        return;
+    };
+    let name = "ledger-data";
+    let claim_uid = uid(resource, "payments", name);
+    let mut row = rows(resource, "payments", &[name]).remove(0);
+    row.extra = extra(&[
+        ("Status", "Bound"),
+        ("Volume", "pv-ledger"),
+        ("Capacity", "10Gi"),
+    ]);
+    cluster.set_rows(&resource.group, &resource.plural, vec![row]);
+    cluster.set_others(vec![Facts {
+        object: ObjectRef {
+            resource: resource.clone(),
+            namespace: "payments".into(),
+            name: name.into(),
+            uid: claim_uid,
+        },
+        labels: BTreeMap::new(),
+        owners: vec![],
+        pod: None,
+        service_selector: None,
+        endpoint: None,
+        claim: Some(ClaimFacts {
+            state: "Bound".into(),
+            controller: None,
+        }),
+    }]);
+    let mut state = cluster.state();
+    if let Some(pods) = state.facts.get_mut(&Kind::Pod)
+        && let Some(pod) = pods
+            .iter_mut()
+            .find(|f| f.object.namespace == "payments" && f.object.name == "ledger-5c4b-fghij")
+        && let Some(pod_facts) = pod.pod.as_mut()
+    {
+        pod_facts.claims_by_volume.insert(
+            "data".into(),
+            ClaimRef {
+                name: name.into(),
+                ephemeral: false,
+            },
+        );
+        pod_facts.mounts.push(Mount {
+            container: "app".into(),
+            container_kind: ContainerKind::Regular,
+            volume: "data".into(),
+            path: "/var/lib/ledger".into(),
+        });
+    }
+}
+
 /// The table row's UID. Topology facts reuse it, so a link and a row agree.
 fn uid(resource: &Resource, namespace: &str, name: &str) -> String {
     let group = if resource.group.is_empty() {
@@ -1548,6 +1650,13 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
         kind("apps", "Deployment", "deployments", "deploy", true),
         kind("apps", "ReplicaSet", "replicasets", "rs", true),
         kind("", "Pod", "pods", "po", true),
+        kind(
+            "",
+            "PersistentVolumeClaim",
+            "persistentvolumeclaims",
+            "pvc",
+            true,
+        ),
         kind("", "Service", "services", "svc", true),
         kind("", "Namespace", "namespaces", "ns", false),
         kind("", "Node", "nodes", "no", false),
@@ -1643,6 +1752,7 @@ pub fn demo() -> (Vec<ContextEntry>, MockConnector) {
     demo_nodes(&staging, &staging_catalog);
     let workloads = STAGING;
     seed(&staging, &staging_catalog, &workloads);
+    demo_claim(&staging, &staging_catalog);
     demo_endpoint_slices(&staging, &staging_catalog, &workloads);
     demo_logs(&staging, &workloads);
     demo_events(&staging, &staging_catalog, &workloads);
@@ -1797,6 +1907,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
         pod: None,
         service_selector: None,
         endpoint: None,
+        claim: None,
     };
     let owned = |ns: &str, kind: Kind, name: &str, app: &str, owner: (Kind, &str)| {
         let o = object(ns, owner.0, owner.1);
@@ -1817,6 +1928,7 @@ fn demo_facts(catalog: &[Resource], workloads: &[Workload]) -> Vec<(Kind, Vec<Fa
                 vec![format!("{app}-config")],
             )]),
             optional_config_maps: Default::default(),
+            claims_by_volume: Default::default(),
             mounts: vec![Mount {
                 container: "app".into(),
                 container_kind: ContainerKind::Regular,

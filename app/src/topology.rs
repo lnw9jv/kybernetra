@@ -182,7 +182,8 @@ fn issue_level(kind: IssueKind) -> Level {
         | IssueKind::InvalidName
         | IssueKind::MissingName
         | IssueKind::MissingUid
-        | IssueKind::Transient => Level::Warning,
+        | IssueKind::Transient
+        | IssueKind::NotOwned => Level::Warning,
     }
 }
 
@@ -224,6 +225,7 @@ fn heading(relation: Relation, source: Option<Kind>) -> &'static str {
         (Relation::Owns, Some(Kind::ReplicaSet)) => "Owns Pods",
         (Relation::Owns, _) => "Owns",
         (Relation::Mounts, _) => "Mounts ConfigMaps",
+        (Relation::Claims, _) => "Uses PersistentVolumeClaims",
         (Relation::SelectedBy, _) => "Selected by Services",
         (Relation::OwnedBy, _) => "Owned by",
         (Relation::Endpoints, _) => "Endpoints",
@@ -579,13 +581,23 @@ fn issue(relation: Relation, issue: &Issue) -> String {
         (IssueKind::UnavailableKind, _) => {
             "Unavailable: this cluster does not serve the kind".into()
         }
+        (IssueKind::InvalidName, _) if relation == Relation::Claims => {
+            "Incomplete: invalid PersistentVolumeClaim name".into()
+        }
         (IssueKind::InvalidName, _) => "Incomplete: invalid ConfigMap name".into(),
         (IssueKind::MissingName, _) => "Incomplete: missing object name".into(),
         (IssueKind::MissingUid, Some(name)) => format!("Incomplete: missing UID for {name}"),
         (IssueKind::MissingUid, None) => "Incomplete: missing object UID".into(),
-        (IssueKind::Transient, _) => "Incomplete: some objects could not be read".into(),
+        (IssueKind::Transient, Some(name)) => format!("Incomplete: {name} could not be read"),
+        (IssueKind::Transient, None) => "Incomplete: some objects could not be read".into(),
         (IssueKind::NotLinked, Some(name)) => format!("{name} cannot be opened from here"),
         (IssueKind::NotLinked, None) => "The owner cannot be opened from here".into(),
+        (IssueKind::NotOwned, Some(name)) => {
+            format!("Conflict: {name} was not created for this Pod")
+        }
+        (IssueKind::NotOwned, None) => {
+            "Conflict: this PersistentVolumeClaim was not created for this Pod".into()
+        }
     }
 }
 
@@ -599,6 +611,7 @@ fn evidence(evidence: &Evidence) -> String {
                 paths.into_iter().collect::<Vec<_>>().join(", ")
             )
         }
+        Evidence::Claim(link) => link.text(),
         Evidence::Selector(selector) => {
             let pairs: Vec<String> = selector.iter().map(|(k, v)| format!("{k}={v}")).collect();
             format!("selector {}", pairs.join(", "))
