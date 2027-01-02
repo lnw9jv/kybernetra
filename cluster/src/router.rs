@@ -8,6 +8,7 @@ use kybernetra::session::Failure;
 
 use crate::kube::KubeConnector;
 use crate::mock::MockConnector;
+use crate::settings::Store;
 use crate::{Backend, Connector, ContextEntry, Source};
 
 /// Routes by `entry.source`, never by name, so a kubeconfig context that is
@@ -27,10 +28,11 @@ impl Connector for Router {
     fn connect(
         &self,
         entry: &ContextEntry,
+        store: Store,
     ) -> BoxFuture<'static, Result<Arc<dyn Backend>, Failure>> {
         match (entry.source, &self.kube) {
-            (Source::Demo, _) => self.demo.connect(entry),
-            (Source::Kubeconfig, Some(kube)) => kube.connect(entry),
+            (Source::Demo, _) => self.demo.connect(entry, store),
+            (Source::Kubeconfig, Some(kube)) => kube.connect(entry, store),
             (Source::Kubeconfig, None) => {
                 future::ready(Err(Failure::Config("no kubeconfig loaded".into()))).boxed()
             }

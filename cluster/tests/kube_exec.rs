@@ -1,6 +1,8 @@
 //! A shell over a real WebSocket, against a server on the loopback interface
 //! that plays the API server and what runs in the container.
 
+mod support;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,6 +10,7 @@ use futures::channel::mpsc;
 use futures::stream::BoxStream;
 use futures::{SinkExt as _, StreamExt as _};
 use kybernetra::catalog::Resource;
+use kybernetra::cluster::Revision;
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::session::Failure;
 use kybernetra::topology::ObjectRef;
@@ -50,6 +53,7 @@ struct Seen {
 
 struct Server {
     backend: KubeBackend,
+    revision: Revision,
     seen: Arc<Mutex<Seen>>,
 }
 
@@ -107,8 +111,17 @@ async fn serve(pods: Vec<(u16, Value)>, answer: Answer) -> Server {
     });
     let config = kube::Config::new(format!("http://{address}").parse().unwrap());
     let client = kube::Client::try_from(config).unwrap();
+    let (store, cluster, endpoint, revision) = support::writable();
     Server {
-        backend: KubeBackend::new(client, Handle::current()),
+        backend: KubeBackend::with_identity(
+            client,
+            Handle::current(),
+            cluster,
+            endpoint,
+            store,
+            None,
+        ),
+        revision,
         seen,
     }
 }
@@ -227,7 +240,10 @@ fn open(server: &Server) -> Session {
         container: "app".into(),
     };
     let (keys, input) = mpsc::channel(256);
-    (keys, server.backend.exec(request, input))
+    (
+        keys,
+        server.backend.exec(request, server.revision.clone(), input),
+    )
 }
 
 async fn next(events: &mut BoxStream<'static, ExecEvent>) -> Option<ExecEvent> {

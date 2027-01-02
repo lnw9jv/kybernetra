@@ -4,6 +4,8 @@
 use http::{Request, Response};
 use kube::Client;
 use kube::client::Body;
+use kybernetra::cluster::{Access, ClusterId, EndpointId, Identity, Revision};
+use kybernetra_cluster::settings::Store;
 use serde_json::{Value, json};
 
 pub struct Route {
@@ -83,4 +85,25 @@ pub fn json_response(code: u16, body: &Value) -> Response<Body> {
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(body).unwrap()))
         .unwrap()
+}
+
+/// A temporary store where one synthetic cluster is already writable, and the
+/// identity and revision that made it so.
+pub fn writable() -> (Store, ClusterId, EndpointId, Revision) {
+    let store = Store::temp();
+    let cluster = ClusterId::new("uid-synthetic");
+    let endpoint = EndpointId::new("sha256:synthetic");
+    let identity = Identity::Known {
+        cluster: cluster.clone(),
+        endpoint: endpoint.clone(),
+    };
+    let seen = match store.access(None, &identity) {
+        Access::ReadOnly(seen) => seen,
+        other => panic!("expected read-only before opening, got {other:?}"),
+    };
+    let revision = match store.turn_read_only_off(None, seen.as_ref(), &identity) {
+        Ok(Access::Writable(revision)) => revision,
+        other => panic!("expected writable, got {other:?}"),
+    };
+    (store, cluster, endpoint, revision)
 }

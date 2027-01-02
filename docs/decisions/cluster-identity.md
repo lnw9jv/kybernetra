@@ -70,9 +70,9 @@ Proxy URLs and credentials in the URL are not part of the fingerprint.
 
 ### For #29
 
-#29 treats `Unclear` as read-only: the user may browse, read logs and view
-YAML within their RBAC, but cannot edit, dry run, apply or open a terminal
-until the cause is fixed.
+Implemented in #29. #29 treats `Unclear` as read-only: the user may browse, read
+logs and view YAML within their RBAC, but cannot edit, dry run, apply or open a
+terminal until the cause is fixed.
 
 ## Contract for #31: storage and context history
 

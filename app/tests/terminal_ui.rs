@@ -303,7 +303,8 @@ async fn a_long_context_name_leaves_room_for_the_terminal(cx: &mut TestAppContex
     contexts[0].name = "production-cluster-".repeat(200);
     let mut connector = mock::MockConnector::new();
     connector.add(&contexts[0], cluster);
-    let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+    let store = common::writable_demo_store();
+    let (shell, mut cx) = common::open_with_store(cx, contexts, Arc::new(connector), store).await;
     cx.simulate_resize(MIN_WINDOW);
     shell.update_in(&mut cx, |shell, window, cx| {
         shell.choose_context(0, window, cx)

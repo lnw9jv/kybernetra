@@ -8,6 +8,7 @@ pub mod context_menu;
 mod icons;
 pub mod logs;
 mod namespace_menu;
+mod policy;
 pub mod shell;
 mod sidebar;
 pub mod table;

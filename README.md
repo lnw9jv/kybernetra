@@ -95,6 +95,26 @@ rest keeps working. The table of Events also needs `watch` on `events` to stay
 live; with only `list` it shows the Events read so far and says live updates
 are off.
 
+Kybernetra tells clusters apart by the UID of their `kube-system` Namespace, so
+it asks for one more permission, cluster-wide:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kybernetra-cluster-identity
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [kube-system]
+    verbs: [get]
+```
+
+Bind it with a ClusterRoleBinding. It gives the Namespace object itself, of
+which Kybernetra asks only the metadata, and nothing inside `kube-system`: no
+Pods, Secrets or ConfigMaps. It needs no `list`. Without it the cluster cannot
+be verified, and editing, applying and terminals stay off there.
+
 Showing all namespaces at once needs `list` and `watch` on the kind through a
 ClusterRole and a ClusterRoleBinding. The menu of namespaces needs the same on
 `namespaces`. Without them, choose or type the names of yours: several namespaces are
@@ -133,6 +153,19 @@ rules:
     resources: [pods/exec]
     verbs: [get, create]
 ```
+
+### Read-only
+
+Every cluster starts read-only. Read-only blocks editing, dry runs, applies and
+terminals; browsing, relationships, Events, logs and viewing YAML keep working,
+within your RBAC. Turn it off for all contexts of a cluster from the button in
+the sidebar or the YAML view, or with Cmd-L. The state stands under the active
+context in the sidebar and as a short badge in the top bar of YAML, logs and
+terminals. A preview build made with the `read-only` feature is always
+read-only, whatever the settings say.
+
+A terminal opened before read-only was turned on keeps taking keys until it is
+closed, as ending its shell is #32's work; it has no read-only button yet.
 
 Nodes are cluster-wide, so their table needs a ClusterRole. The Pods column also
 needs to list Pods in all namespaces, and shows a dash without it:

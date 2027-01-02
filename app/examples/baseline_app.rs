@@ -85,7 +85,15 @@ fn main() {
                         seen.set(seen.get() || !visibility.is_visible());
                     })
                     .detach();
-                cx.new(|cx| Shell::new(window, cx, entries, Arc::new(connector)))
+                cx.new(|cx| {
+                    Shell::new(
+                        window,
+                        cx,
+                        entries,
+                        Arc::new(connector),
+                        kybernetra_cluster::settings::Store::temp(),
+                    )
+                })
             });
             cx.activate(true);
             cx.spawn(async move |cx| {

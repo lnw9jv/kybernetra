@@ -22,6 +22,7 @@ use kybernetra_cluster::kube::{
     AbortOnDrop, Io, KubeBackend, KubeConnector, Rows, classify_watch, forward_latest, restarting,
     stamped, update_for,
 };
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{Backend, Connector, ContextEntry, Source, Timed, Told, watch_together};
 use serde_json::{Value, json};
 use support::{client_and_handle, hang, json_response, serve, status};
@@ -1309,7 +1310,7 @@ fn cancelled_connect_with_slow_plugin_is_discarded_and_runtime_stays_free() {
         .unwrap();
     let marker = marker("cancel");
     let connector = test_connector(slow_plugin_kubeconfig(&marker, 5), runtime.handle().clone());
-    let connect = connector.connect(&slow_entry());
+    let connect = connector.connect(&slow_entry(), Store::temp());
     wait_for(&marker, Duration::from_secs(3));
 
     let start = Instant::now();
@@ -1366,7 +1367,7 @@ fn a_plugin_that_never_answers_fails_the_connect_and_is_stopped() {
     .with_connect_timeout(Duration::from_millis(500));
 
     let start = Instant::now();
-    let result = runtime.block_on(connector.connect(&slow_entry()));
+    let result = runtime.block_on(connector.connect(&slow_entry(), Store::temp()));
     assert!(
         matches!(&result, Err(Failure::Disconnected(text)) if text.contains("timed out")),
         "{:?}",
@@ -1419,7 +1420,7 @@ fn plugin_arguments_and_credentials_survive_the_wrapper() {
     let connector = test_connector(config, io.handle());
     assert!(
         io.handle()
-            .block_on(connector.connect(&slow_entry()))
+            .block_on(connector.connect(&slow_entry(), Store::temp()))
             .is_ok()
     );
 }
@@ -1448,7 +1449,7 @@ fn a_plugin_that_fails_on_refresh_is_unauthorized_not_a_network_error() {
     let config = Kubeconfig::from_yaml(&config.to_string()).expect("fixture parses");
     let connector = test_connector(config, runtime.handle().clone());
     let backend = runtime
-        .block_on(connector.connect(&slow_entry()))
+        .block_on(connector.connect(&slow_entry(), Store::temp()))
         .expect("the first token is issued");
     std::fs::write(&broken, "").unwrap();
 
@@ -1512,7 +1513,7 @@ fn a_plugin_is_never_told_it_may_prompt_or_share_stderr() {
     for mode in [None, Some("IfAvailable"), Some("Never")] {
         let out = marker(&format!("info-{}", mode.unwrap_or("unset")));
         let connector = test_connector(exec_info_kubeconfig(&out, mode), runtime.handle().clone());
-        let result = runtime.block_on(connector.connect(&slow_entry()));
+        let result = runtime.block_on(connector.connect(&slow_entry(), Store::temp()));
         assert!(matches!(result, Err(Failure::Unauthorized(_))), "{mode:?}");
 
         let info = std::fs::read_to_string(&out).expect("the plugin ran");
@@ -1553,7 +1554,7 @@ fn building_a_client_runs_the_plugin_three_times_and_four_behind_an_https_proxy(
         let connector = test_connector(kubeconfig, runtime.handle().clone());
 
         runtime
-            .block_on(connector.connect(&slow_entry()))
+            .block_on(connector.connect(&slow_entry(), Store::temp()))
             .expect("connect");
 
         let ran = std::fs::read_to_string(&runs).expect("the plugin ran");
@@ -1576,7 +1577,7 @@ fn an_always_interactive_plugin_is_refused_without_running() {
         runtime.handle().clone(),
     );
 
-    let result = runtime.block_on(connector.connect(&slow_entry()));
+    let result = runtime.block_on(connector.connect(&slow_entry(), Store::temp()));
 
     assert!(
         matches!(result, Err(Failure::Unauthorized(_))),
@@ -1607,7 +1608,7 @@ fn a_cmd_path_auth_provider_is_refused_without_running() {
     let kubeconfig = Kubeconfig::from_yaml(&config.to_string()).expect("fixture parses");
     let connector = test_connector(kubeconfig, runtime.handle().clone());
 
-    let result = runtime.block_on(connector.connect(&slow_entry()));
+    let result = runtime.block_on(connector.connect(&slow_entry(), Store::temp()));
 
     assert!(
         matches!(result, Err(Failure::Config(_))),
@@ -1628,7 +1629,7 @@ fn a_failing_plugin_is_unauthorized_without_its_output() {
     let marker = marker("fails");
     let connector = test_connector(slow_plugin_kubeconfig(&marker, 0), runtime.handle().clone());
 
-    let result = runtime.block_on(connector.connect(&slow_entry()));
+    let result = runtime.block_on(connector.connect(&slow_entry(), Store::temp()));
     assert!(
         matches!(result, Err(Failure::Unauthorized(_))),
         "{:?}",
@@ -1653,7 +1654,7 @@ fn an_unknown_context_is_a_config_failure_with_fixed_text() {
         ..slow_entry()
     };
 
-    let result = runtime.block_on(connector.connect(&missing));
+    let result = runtime.block_on(connector.connect(&missing, Store::temp()));
     assert_eq!(
         result.err(),
         Some(Failure::Config(
@@ -1680,7 +1681,7 @@ fn a_demo_entry_is_rejected_by_the_kube_connector() {
     };
 
     assert!(matches!(
-        runtime.block_on(connector.connect(&demo)),
+        runtime.block_on(connector.connect(&demo, Store::temp())),
         Err(Failure::Config(_))
     ));
     runtime.shutdown_background();
@@ -1692,7 +1693,7 @@ fn io_shutdown_does_not_wait_for_running_plugin() {
     assert!(!io.is_shut_down());
     let marker = marker("shutdown");
     let connector = test_connector(slow_plugin_kubeconfig(&marker, 3), io.handle());
-    let connect = connector.connect(&slow_entry());
+    let connect = connector.connect(&slow_entry(), Store::temp());
     wait_for(&marker, Duration::from_secs(3));
 
     let start = Instant::now();
@@ -1712,7 +1713,7 @@ fn dropping_io_does_not_wait_either() {
     let io = Io::new().expect("runtime");
     let marker = marker("drop-io");
     let connector = test_connector(slow_plugin_kubeconfig(&marker, 3), io.handle());
-    let connect = connector.connect(&slow_entry());
+    let connect = connector.connect(&slow_entry(), Store::temp());
     wait_for(&marker, Duration::from_secs(3));
 
     let start = Instant::now();

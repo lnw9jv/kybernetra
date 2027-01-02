@@ -13,6 +13,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
 use k8s_openapi::serde_json::{self, json};
+use kybernetra::cluster::Revision;
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::LogEnd;
 use kybernetra::session::Failure;
@@ -21,6 +22,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use super::classify;
 use super::logs::{LIMIT, get, status_of};
+use crate::policy::Policy;
 
 /// `bash` where there is one.
 const SHELL: [&str; 3] = [
@@ -48,12 +50,14 @@ const UPGRADE_TEXT: &str =
 pub async fn run(
     client: Client,
     request: ExecRequest,
+    revision: Revision,
     input: input::Receiver<ExecInput>,
     tx: mpsc::Sender<ExecEvent>,
+    policy: Policy,
 ) {
     let end = tokio::select! {
         _ = tx.closed() => return,
-        end = session(&client, &request, input, &tx) => end.unwrap_or_else(|end| end),
+        end = session(&client, &request, &revision, input, &tx, &policy) => end.unwrap_or_else(|end| end),
     };
     let _ = tx.send(ExecEvent::Ended(end)).await;
 }
@@ -61,9 +65,14 @@ pub async fn run(
 async fn session(
     client: &Client,
     request: &ExecRequest,
+    revision: &Revision,
     input: input::Receiver<ExecInput>,
     tx: &mpsc::Sender<ExecEvent>,
+    policy: &Policy,
 ) -> Result<ExecEnd, ExecEnd> {
+    if let Err(access) = policy.still(revision) {
+        return Err(ExecEnd::ReadOnly(access));
+    }
     let ExecRequest { pod, container } = request;
     let api = Api::<Pod>::namespaced(client.clone(), &pod.namespace);
     let running = async || {
@@ -89,6 +98,9 @@ async fn session(
             let text = "the terminal could not be asked for";
             ExecEnd::Failed(Failure::Unavailable(text.into()))
         })?;
+    if let Err(access) = policy.still(revision) {
+        return Err(ExecEnd::ReadOnly(access));
+    }
     let connection = match tokio::time::timeout(LIMIT, client.connect(exec)).await {
         Ok(Ok(connection)) => connection,
         Ok(Err(err)) => {

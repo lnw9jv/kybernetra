@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext as _, QuitMode, TaskExt as _};
 use kybernetra_app::shell::{Shell, failure_message};
 use kybernetra_cluster::kube::{self, Io};
+use kybernetra_cluster::settings::{self, Store};
 use kybernetra_cluster::{Router, mock};
 
 fn main() -> std::io::Result<()> {
@@ -29,6 +30,9 @@ fn main() -> std::io::Result<()> {
         }
     };
     let connector = Arc::new(Router::new(demo, kube));
+    let store = settings::state_dir()
+        .map(Store::new)
+        .unwrap_or_else(|_| Store::unavailable());
 
     gpui_kit::application()
         .with_assets(kybernetra_app::Assets)
@@ -38,7 +42,7 @@ fn main() -> std::io::Result<()> {
             kybernetra_app::shutdown_on_quit(io, cx);
             kybernetra_app::chrome::open_window(cx, |window, cx| {
                 cx.new(|cx| {
-                    let shell = Shell::new(window, cx, contexts, connector);
+                    let shell = Shell::new(window, cx, contexts, connector, store);
                     match notice {
                         Some(text) => shell.with_notice(text),
                         None => shell,

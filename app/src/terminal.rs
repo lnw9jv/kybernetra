@@ -10,23 +10,27 @@ use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, Div, ElementInputHandler, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, Pixels, Render, ScrollEvent, ScrollHandle, Size,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Div, ElementInputHandler,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollEvent, ScrollHandle, Size,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, Task, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, font, point, px, rems, rgb,
     size,
 };
+use kybernetra::cluster::{Access, Revision};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::health::Level;
 use kybernetra::logs::{Container, LogEnd};
 use kybernetra::topology::ObjectRef;
 use kybernetra_cluster::Backend;
+use kybernetra_cluster::policy::refusal;
+use kybernetra_cluster::settings::Store;
 use kybernetra_terminal::{Cell, CellPx, Key, Mods, Point, Rgb, Row, Screen, Scroll, Terminal};
 
 use crate::chooser;
 use crate::logs::end_text as pod_text;
+use crate::policy;
 use crate::shell::{PickCancel, Shell, failure_message, target_text};
 use crate::ui::{icon_button, note, subject, view_head};
 
@@ -80,7 +84,9 @@ pub fn bind_keys(cx: &mut App) {
 /// The question which container to open a terminal in. Nothing is opened yet.
 pub(crate) struct ContainerPick {
     pub context: String,
-    pod: ObjectRef,
+    pub pod: ObjectRef,
+    /// The revision the policy was in when `t` was pressed.
+    pub revision: Option<Revision>,
     pub containers: Vec<Container>,
     highlight: usize,
     scroll: ScrollHandle,
@@ -93,10 +99,11 @@ pub(crate) struct ContainerPick {
 }
 
 impl ContainerPick {
-    pub fn new(context: String, pod: ObjectRef, task: Task<()>) -> Self {
+    pub fn new(context: String, pod: ObjectRef, revision: Revision, task: Task<()>) -> Self {
         ContainerPick {
             context,
             pod,
+            revision: Some(revision),
             containers: Vec::new(),
             highlight: 0,
             scroll: ScrollHandle::new(),
@@ -109,9 +116,15 @@ impl ContainerPick {
     /// Says `reason` instead of asking.
     pub fn refused(context: String, pod: ObjectRef, reason: String) -> Self {
         ContainerPick {
+            context,
+            pod,
+            revision: None,
+            containers: Vec::new(),
+            highlight: 0,
+            scroll: ScrollHandle::new(),
             is_refusal: true,
             failed: Some(reason),
-            ..Self::new(context, pod, Task::ready(()))
+            _task: Task::ready(()),
         }
     }
 
@@ -201,6 +214,8 @@ pub enum TerminalEvent {
     Closed { by_key: bool },
     /// The user left the shell, as with `exit`. A key may still be down.
     Left,
+    /// The terminal was refused for its policy: the shell should read it anew.
+    Refused,
 }
 
 /// What a terminal says, readable without a window.
@@ -210,6 +225,7 @@ pub struct TerminalSummary {
     pub status: String,
     pub level: Level,
     pub screen: Screen,
+    pub access: Access,
 }
 
 enum State {
@@ -224,6 +240,12 @@ pub struct TerminalView {
     context: String,
     /// The connection it was opened on, whatever the app goes to next.
     backend: Arc<dyn Backend>,
+    /// The settings file, for the words shown when it cannot be used.
+    store: Store,
+    /// What this terminal may do, as last read.
+    access: Access,
+    /// The revision this connection began under; `None` before a new start.
+    revision: Option<Revision>,
     state: State,
     term: Terminal,
     input: Option<mpsc::Sender<ExecInput>>,
@@ -265,6 +287,8 @@ impl TerminalView {
         context: String,
         request: ExecRequest,
         backend: Arc<dyn Backend>,
+        store: Store,
+        revision: Revision,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -278,6 +302,9 @@ impl TerminalView {
             request,
             context,
             backend,
+            store,
+            access: Access::Checking,
+            revision: Some(revision),
             state: State::Connecting,
             term: new_terminal(80, 24),
             input: None,
@@ -307,8 +334,34 @@ impl TerminalView {
         (self.asked, self.leaving) = (None, None);
         let (input, receiver) = mpsc::channel(INPUT_QUEUE);
         self.input = Some(input);
-        let mut events = self.backend.exec(self.request.clone(), receiver);
+        let backend = self.backend.clone();
+        let request = self.request.clone();
+        let kept = self.revision.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
+            let access = cx
+                .background_spawn({
+                    let backend = backend.clone();
+                    async move { backend.access().await }
+                })
+                .await;
+            let allowed = match (&access, &kept) {
+                (Access::Writable(revision), Some(kept)) if revision != kept => None,
+                (Access::Writable(revision), _) => Some(revision.clone()),
+                _ => None,
+            };
+            let Some(revision) = allowed else {
+                let _ = this.update(cx, |this, cx| {
+                    this.access = access.clone();
+                    this.apply(vec![ExecEvent::Ended(ExecEnd::ReadOnly(access))], cx);
+                });
+                return;
+            };
+            let mut events = backend.exec(request, revision.clone(), receiver);
+            let _ = this.update(cx, |this, cx| {
+                this.revision = Some(revision.clone());
+                this.access = Access::Writable(revision);
+                cx.notify();
+            });
             let mut over = false;
             while !over {
                 let mut batch = Vec::new();
@@ -364,6 +417,10 @@ impl TerminalView {
                 }
                 ExecEvent::Output(_) => {}
                 ExecEvent::Ended(end) => {
+                    if let ExecEnd::ReadOnly(access) = &end {
+                        self.access = access.clone();
+                        cx.emit(TerminalEvent::Refused);
+                    }
                     // As after Ctrl-D or `exit`. Any other end is explained.
                     let left = match (&end, self.last_sent) {
                         (ExecEnd::Exited(code), Some((byte, at))) => {
@@ -448,6 +505,7 @@ impl TerminalView {
             // Not the Enter that ended it, still held.
             if stroke.key == "enter" && !event.is_held {
                 cx.stop_propagation();
+                self.revision = None; // Enter after an end starts anew
                 self.connect(cx);
             }
             return;
@@ -654,6 +712,9 @@ impl TerminalView {
         let back = self.term.scrolled_back();
         match &self.state {
             State::Connecting => "Connecting\u{2026}".into(),
+            State::Ended(ExecEnd::ReadOnly(_)) => {
+                format!("{} Enter tries again.", refusal(&self.access))
+            }
             State::Ended(end) => end_text(end),
             State::Open if back > 0 => {
                 let lines = if back == 1 { "line" } else { "lines" };
@@ -674,12 +735,18 @@ impl TerminalView {
         }
     }
 
+    /// What this terminal may do, as last read.
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
     pub fn summary(&mut self) -> TerminalSummary {
         TerminalSummary {
             header: self.header(),
             status: self.status(),
             level: self.level(),
             screen: self.term.snapshot(),
+            access: self.access.clone(),
         }
     }
 
@@ -746,6 +813,7 @@ fn end_text(end: &ExecEnd) -> String {
         ExecEnd::Replaced => return pod_text(&LogEnd::Replaced),
         ExecEnd::Lost => "The connection broke. What ran may still be running.".into(),
         ExecEnd::Failed(failure) => format!("{}.", failure_message(failure)),
+        ExecEnd::ReadOnly(_) => return "Read-only.".into(),
     };
     format!("{text} Enter opens a new session.")
 }
@@ -964,6 +1032,12 @@ impl Render for TerminalView {
                             .flex_1()
                             .min_w_0(),
                     )
+                    .child(policy::badge(
+                        "terminal-policy",
+                        &self.access,
+                        &self.store,
+                        cx,
+                    ))
                     .child(close),
             )
             // Always there, or the grid would change size with each message.

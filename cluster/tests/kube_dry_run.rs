@@ -8,9 +8,11 @@ use kybernetra::catalog::Resource;
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::Failure;
 use kybernetra::topology::{ObjectRef, TopologyError};
-use kybernetra_cluster::kube::{apply, dry_run, manifest};
+use kybernetra_cluster::Backend;
+use kybernetra_cluster::kube::KubeBackend;
 use serde_json::{Value, json};
 use support::{client_and_handle, json_response, status};
+use tokio::runtime::Handle;
 
 fn object(kind: &str, plural: &str) -> ObjectRef {
     ObjectRef {
@@ -85,11 +87,15 @@ async fn run(
     draft: impl Fn(&str) -> String,
 ) -> (Result<Review, DraftError>, Vec<Put>) {
     let (client, sent) = serve(gets, puts);
-    let base = manifest(&client, &object).await.unwrap();
-    let result = dry_run(&client, &object, &base, &draft(&base.text)).await;
+    let (store, cluster, endpoint, _) = support::writable();
+    let backend =
+        KubeBackend::with_identity(client, Handle::current(), cluster, endpoint, store, None);
+    let base = backend.manifest(object.clone()).await.unwrap();
+    let text = draft(&base.text);
+    let result = backend.dry_run(object, base, text).await;
     let sent = std::mem::take(&mut *sent.lock().unwrap());
     assert!(sent.iter().all(|put| put.uri.contains("dryRun=All")));
-    (result, sent)
+    (result.map(|reviewed| reviewed.review), sent)
 }
 
 /// `draft` applied.
@@ -100,8 +106,12 @@ async fn run_apply(
     draft: impl Fn(&str) -> String,
 ) -> (Result<Manifest, ApplyError>, Vec<Put>) {
     let (client, sent) = serve(gets, puts);
-    let base = manifest(&client, &object).await.unwrap();
-    let result = apply(&client, &object, &base, &draft(&base.text)).await;
+    let (store, cluster, endpoint, revision) = support::writable();
+    let backend =
+        KubeBackend::with_identity(client, Handle::current(), cluster, endpoint, store, None);
+    let base = backend.manifest(object.clone()).await.unwrap();
+    let text = draft(&base.text);
+    let result = backend.apply(object, base, text, revision).await;
     let sent = std::mem::take(&mut *sent.lock().unwrap());
     (result, sent)
 }

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use kybernetra::session::Failure;
 use kybernetra_cluster::kube::{CONFIG_TEXT, Io, KUBECONFIG_TEXT, from_paths};
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{Connector, Source};
 
 const SECRET: &str = "SYNTHETIC-TOKEN-DO-NOT-LEAK";
@@ -193,7 +194,10 @@ fn a_changed_context_origin_requires_restart() {
     let first = dir.file("first", &shared);
     let second = dir.file("second", &shared);
     let (entries, connector) = from_paths(vec![first, second], &io).unwrap().unwrap();
-    let connect = || io.handle().block_on(connector.connect(&entries[0]));
+    let connect = || {
+        io.handle()
+            .block_on(connector.connect(&entries[0], Store::temp()))
+    };
     assert!(connect().is_ok());
 
     // The second file names the same cluster and server: only the file differs.
@@ -269,7 +273,10 @@ fn every_connect_reads_the_files_again() {
                  command: /bin/false, interactiveMode: Always}}";
     let path = dir.file("config", &single("c1", stale));
     let (entries, connector) = from_paths(vec![path], &io).unwrap().unwrap();
-    let connect = || io.handle().block_on(connector.connect(&entries[0]));
+    let connect = || {
+        io.handle()
+            .block_on(connector.connect(&entries[0], Store::temp()))
+    };
     assert!(matches!(connect(), Err(Failure::Unauthorized(_))));
 
     let renewed = format!("{{token: {SECRET}}}");
@@ -330,7 +337,9 @@ fn a_plugin_folder_that_cannot_be_made_is_not_blamed_on_the_kubeconfig() {
     let (entries, connector) = from_paths(vec![path], &io).unwrap().unwrap();
     let connector = connector.with_plugin_dir(in_the_way.join("plugins"));
 
-    let result = io.handle().block_on(connector.connect(&entries[0]));
+    let result = io
+        .handle()
+        .block_on(connector.connect(&entries[0], Store::temp()));
     assert_eq!(
         result.err(),
         Some(Failure::Config(
@@ -354,7 +363,7 @@ fn shutting_down_removes_the_marker_of_a_live_plugin_session() {
 
     let backend = io
         .handle()
-        .block_on(connector.connect(&entries[0]))
+        .block_on(connector.connect(&entries[0], Store::temp()))
         .expect("connect");
     let held = || fs::read_dir(&markers).unwrap().count();
     assert_eq!(held(), 1);
@@ -379,7 +388,9 @@ fn a_connect_reports_the_namespace_the_file_names_now() {
     let path = dir.file("config", &in_namespace("payments"));
     let (entries, connector) = from_paths(vec![path], &io).unwrap().unwrap();
     let namespace = || {
-        let backend = io.handle().block_on(connector.connect(&entries[0]));
+        let backend = io
+            .handle()
+            .block_on(connector.connect(&entries[0], Store::temp()));
         backend.expect("connect").namespace()
     };
     assert_eq!(namespace().as_deref(), Some("payments"));
@@ -400,7 +411,9 @@ fn an_entry_no_client_can_be_built_from_is_not_a_network_error() {
     let connect = |cluster: &str, user: &str| {
         let path = dir.file("config", &at("c1", cluster, user));
         let (entries, connector) = from_paths(vec![path], &io).unwrap().unwrap();
-        io.handle().block_on(connector.connect(&entries[0])).err()
+        io.handle()
+            .block_on(connector.connect(&entries[0], Store::temp()))
+            .err()
     };
     let broken = Some(Failure::Config(CONFIG_TEXT.into()));
     let token = format!("{{token: {SECRET}}}");

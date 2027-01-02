@@ -17,6 +17,8 @@ icon_assets!(
         Copy,
         FileDiff,
         ListFilter,
+        Lock,
+        LockOpen,
         Pencil,
         RotateCcwClock,
         ScrollText,
@@ -53,6 +55,7 @@ mod tests {
         let views = [
             include_str!("logs.rs"),
             include_str!("namespace_menu.rs"),
+            include_str!("policy.rs"),
             include_str!("shell.rs"),
             include_str!("table_tools.rs"),
             include_str!("terminal.rs"),

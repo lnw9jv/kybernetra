@@ -983,7 +983,9 @@ async fn a_long_context_name_leaves_room_for_the_difference(cx: &mut TestAppCont
         );
         let mut connector = mock::MockConnector::new();
         connector.add(&contexts[0], cluster.clone());
-        let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+        let store = common::writable_demo_store();
+        let (shell, mut cx) =
+            common::open_with_store(cx, contexts, Arc::new(connector), store).await;
         cx.simulate_resize(MIN_WINDOW);
         shell.update_in(&mut cx, |shell, window, cx| {
             shell.choose_context(0, window, cx)
@@ -1216,7 +1218,8 @@ async fn another_context_warns_anew(cx: &mut TestAppContext) {
     for context in &contexts {
         connector.add(context, cluster.clone());
     }
-    let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+    let store = common::writable_demo_store();
+    let (shell, mut cx) = common::open_with_store(cx, contexts, Arc::new(connector), store).await;
     keys(&mut cx, "enter down y e");
     let text = view(&shell, &cx).text + "x: 1\n";
     write(&mut cx, &text);

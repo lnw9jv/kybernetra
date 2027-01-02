@@ -36,7 +36,7 @@ pub use identity::{
     identity,
 };
 pub use logs::{containers, follow};
-pub use manifest::{apply, dry_run, manifest};
+pub use manifest::manifest;
 pub use nodes::{COUNT_EVERY, with_pod_counts};
 pub use status::RowSource;
 pub use topology::{READ_DEADLINE, read_within};

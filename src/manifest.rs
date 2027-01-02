@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::cluster::{Access, Revision};
 use crate::session::Failure;
 use crate::topology::TopologyError;
 
@@ -30,6 +31,13 @@ pub struct Review {
     pub notes: Vec<String>,
 }
 
+/// What a dry run answered, under the revision it began with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewed {
+    pub review: Review,
+    pub revision: Revision,
+}
+
 /// Why a draft was not reviewed. None of these holds a Secret's value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftError {
@@ -43,6 +51,8 @@ pub enum DraftError {
     /// Refused by the server or an admission webhook.
     Rejected(String),
     Read(TopologyError),
+    /// Read-only, or the revision the approval was given under is gone.
+    ReadOnly(Access),
 }
 
 /// Why an apply did not end with the object as stored.

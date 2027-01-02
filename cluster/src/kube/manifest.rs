@@ -5,6 +5,7 @@ use ::kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, PostParams,
 use ::kube::core::Status;
 use ::kube::{Client, Error};
 use k8s_openapi::serde_json::{self, Value};
+use kybernetra::cluster::Revision;
 use kybernetra::logs::clean;
 use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
 use kybernetra::session::Failure;
@@ -14,6 +15,7 @@ use tokio::time::Instant;
 use super::discovery::retried;
 use super::{READ_DEADLINE, classify, is_auth_failure};
 use crate::manifest::{FIELD_MANAGER, check, is_secret, notes, render, whole};
+use crate::policy::Policy;
 
 /// How often an edit is sent again when only the object's status moved.
 const CONFLICT_RETRIES: usize = 3;
@@ -57,8 +59,10 @@ pub async fn dry_run(
     object: &ObjectRef,
     base: &Manifest,
     draft: &str,
+    policy: &Policy,
+    revision: &Revision,
 ) -> Result<Review, DraftError> {
-    match send(client, object, base, draft, true).await {
+    match send(client, object, base, draft, true, policy, revision).await {
         Ok((after, live)) => Ok(Review {
             after: render(after)?,
             notes: notes(&live),
@@ -73,8 +77,10 @@ pub async fn apply(
     object: &ObjectRef,
     base: &Manifest,
     draft: &str,
+    policy: &Policy,
+    revision: &Revision,
 ) -> Result<Manifest, ApplyError> {
-    let (after, _) = send(client, object, base, draft, false).await?;
+    let (after, _) = send(client, object, base, draft, false, policy, revision).await?;
     render(after).map_err(|failure| ApplyError::Lost {
         why: failure.into(),
         now: None,
@@ -89,6 +95,8 @@ async fn send(
     base: &Manifest,
     draft: &str,
     dry_run: bool,
+    policy: &Policy,
+    revision: &Revision,
 ) -> Result<(Value, Value), ApplyError> {
     let draft = check(&base.text, draft)?;
     let (api, place) = api(client, object);
@@ -119,13 +127,26 @@ async fn send(
         }
         let body = serde_json::to_vec(&whole(draft.clone(), &live))
             .map_err(|_| Failure::Unavailable("this draft could not be sent".into()))?;
-        let request = || put(client, &api, &object.name, body.clone(), dry_run);
+        let request = || async {
+            if let Err(access) = policy.still(revision) {
+                return Ok(Err(access));
+            }
+            put(client, &api, &object.name, body.clone(), dry_run)
+                .await
+                .map(Ok)
+        };
         let deadline = Instant::now() + READ_DEADLINE;
         let answer = if dry_run {
             retried(deadline, request).await
         } else {
             // Once: a write whose answer was bad may have been stored.
             tokio::time::timeout_at(deadline, request()).await.ok()
+        };
+        let answer = match answer {
+            Some(Ok(Err(access))) => return Err(DraftError::ReadOnly(access).into()),
+            Some(Ok(Ok(after))) => Some(Ok(after)),
+            Some(Err(err)) => Some(Err(err)),
+            None => None,
         };
         let lost = !dry_run && is_unclear(&answer);
         let why = match answer {

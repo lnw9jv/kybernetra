@@ -23,8 +23,10 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, ZonedDateTime};
 use kybernetra::catalog::{Resource, suggestion_labels};
+use kybernetra::cluster::Access;
 use kybernetra::health::{Level, age};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
+use kybernetra::manifest::{ApplyError, DraftError};
 use kybernetra::navigation::{Navigation, Scope};
 use kybernetra::picker::{Event as PickerEvent, Picker};
 use kybernetra::sections::Group;
@@ -33,6 +35,8 @@ use kybernetra::session::{
     Ticket, Trouble, WatchUpdate, Why,
 };
 use kybernetra::topology::{Kind, ObjectRef, Relation};
+use kybernetra_cluster::policy::{describe, refusal};
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{
     Backend, Connector, ContextEntry, ContextId, Discovery, Source, watch_together,
 };
@@ -41,6 +45,7 @@ use crate::chrome::{self, list_state, place, surface};
 use crate::context_menu::{self, ContextMenu, MenuSummary};
 use crate::logs::{LogPane, LogSummary, Reading, end_text};
 use crate::namespace_menu::{self, NamespaceMenu};
+use crate::policy;
 use crate::sidebar::{self, Groups, Line};
 use crate::table::{self, Layout, ROW, cells, heading, layout, now};
 use crate::table_tools::{
@@ -112,7 +117,8 @@ actions!(
         YamlReview,
         YamlBack,
         YamlContinue,
-        YamlApply
+        YamlApply,
+        ChangePolicy
     ]
 );
 
@@ -144,6 +150,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("?", gpui_kit::NoAction, Some("Yaml > SearchPanel")),
         KeyBinding::new("cmd-k", SwitchContext, Some("Shell")),
         KeyBinding::new("cmd-r", Retry, Some("Shell")),
+        KeyBinding::new("cmd-l", ChangePolicy, Some("ResourceTable")),
+        KeyBinding::new("cmd-l", ChangePolicy, Some("Details")),
+        KeyBinding::new("cmd-l", ChangePolicy, Some("Yaml")),
+        KeyBinding::new("cmd-l", ChangePolicy, Some("YamlDraft")),
+        KeyBinding::new("cmd-l", ChangePolicy, Some("YamlDraft > Input")),
         // Cmd-Shift-[ and Cmd-Shift-], as macOS reports them.
         KeyBinding::new("cmd-{", PreviousTab, Some("Shell")),
         KeyBinding::new("cmd-}", NextTab, Some("Shell")),
@@ -467,6 +478,14 @@ pub struct Shell {
     /// The selector's row that Enter would connect to.
     highlight: Option<usize>,
     backend: Option<Arc<dyn Backend>>,
+    /// What the active connection may do, as last read.
+    access: Access,
+    /// The settings file, for the words shown when it cannot be used.
+    store: Store,
+    /// What the last policy change had to say.
+    policy_notice: Option<String>,
+    /// The read or the policy change that is running.
+    access_task: Option<Task<()>>,
     /// Dropping a task cancels its request, so switching away releases it.
     catalog_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
@@ -626,6 +645,7 @@ impl Shell {
         cx: &mut Context<Self>,
         contexts: Vec<ContextEntry>,
         connector: Arc<dyn Connector>,
+        store: Store,
     ) -> Self {
         // Keyboard-first: the selector takes keys before the first click.
         // Where Tab and Shift-Tab can take the keys.
@@ -720,6 +740,10 @@ impl Shell {
             connector,
             selected: None,
             backend: None,
+            access: Access::Checking,
+            store,
+            policy_notice: None,
+            access_task: None,
             catalog_task: None,
             list_task: None,
             detail_task: None,
@@ -776,6 +800,21 @@ impl Shell {
     pub fn with_notice(mut self, text: impl Into<String>) -> Self {
         self.notice = Some(text.into());
         self
+    }
+
+    /// What the active connection may do, as last read.
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    /// What the sidebar says about the active connection's access.
+    pub fn policy_text(&self) -> String {
+        policy::words(&self.access, &self.store)
+    }
+
+    /// What the last policy change had to say.
+    pub fn policy_notice(&self) -> Option<&str> {
+        self.policy_notice.as_deref()
     }
 
     /// Puts a plain background in the place of the glass, or takes it away.
@@ -850,6 +889,9 @@ impl Shell {
         const CLOSE: (&str, &str) = ("\u{2318}W", "Close");
         const NAMESPACE: (&str, &str) = ("n", "Namespace");
         const CHOOSE: [(&str, &str); 3] = [MOVE, (ENTER, "Choose"), CANCEL];
+        let policy_key = describe(&self.access)
+            .remedy
+            .map(|remedy| ("\u{2318}L", remedy.label()));
         if let Some(terminal) = self.tabs.shown() {
             let terminal = terminal.read(cx);
             let mut keys = vec![("\u{2318}C", "Copy")];
@@ -910,7 +952,10 @@ impl Shell {
                 None => vec![CANCEL],
             };
         } else if let Some(pane) = &self.yaml {
-            keys = pane.keys();
+            keys = pane.keys(&self.access);
+            if pane.stage() != Stage::Review {
+                keys.extend(policy_key);
+            }
         } else if self.details_focus.contains_focused(window, cx) {
             if !self.current_links().is_empty() {
                 keys.push(MOVE);
@@ -922,7 +967,10 @@ impl Shell {
                 keys.push(("\u{21de}\u{21df}", "Scroll"));
             }
             if self.panel_pod().is_some() {
-                keys.extend([("l", "Logs"), ("t", "Terminal")]);
+                keys.push(("l", "Logs"));
+                if matches!(self.access, Access::Writable(_)) {
+                    keys.push(("t", "Terminal"));
+                }
             }
             keys.extend([
                 ("y", "YAML"),
@@ -933,6 +981,7 @@ impl Shell {
                 (":", "Go to kind"),
             ]);
             keys.extend(self.has_namespaces().then_some(NAMESPACE));
+            keys.extend(policy_key);
         } else if self.search_input().focus_handle(cx).is_focused(window) {
             let filtered = self.table_view().is_filtered();
             let escape = if filtered { "Clear filters" } else { "Table" };
@@ -967,6 +1016,7 @@ impl Shell {
                 keys.push((":", "Go to kind"));
             }
             keys.extend(self.has_namespaces().then_some(NAMESPACE));
+            keys.extend(policy_key);
         }
         // Whatever Resources shows.
         keys.extend([("\u{2318}K", "Switch context"), ("\u{2318}R", "Reconnect")]);
@@ -1441,6 +1491,9 @@ impl Shell {
         self.yaml = None;
         self.picking = None;
         self.backend = None;
+        self.access = Access::Checking;
+        self.policy_notice = None;
+        self.access_task = None;
         self.picker = None;
         self.context_menu = None;
         self.namespace_menu = None;
@@ -1462,14 +1515,16 @@ impl Shell {
         #[cfg(feature = "baseline")]
         self.baseline.connects();
         let connector = self.connector.clone();
+        let store = self.store.clone();
         self.catalog_task = Some(cx.spawn(async move |this, cx| {
-            let result: Result<Discovery, Failure> = match connector.connect(&entry).await {
+            let result: Result<Discovery, Failure> = match connector.connect(&entry, store).await {
                 Ok(backend) => {
                     let kept = backend.clone();
                     let namespace = backend.namespace();
                     if this
                         .update(cx, |this, cx| {
                             this.backend = Some(kept);
+                            this.read_access(cx);
                             // The file may have changed since the list was made.
                             if let Some(namespace) = namespace {
                                 this.session.set_namespace(ticket, &namespace);
@@ -1494,6 +1549,78 @@ impl Shell {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Reads what the active connection may do, unless a read or a change is
+    /// already running.
+    fn read_access(&mut self, cx: &mut Context<Self>) {
+        if self.access_task.is_some() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let access = cx
+                .background_spawn({
+                    let backend = backend.clone();
+                    async move { backend.access().await }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .backend
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &backend))
+                {
+                    this.access = access;
+                }
+                this.access_task = None;
+                cx.notify();
+            });
+        });
+        self.access_task = Some(task);
+    }
+
+    /// Runs the one action the current access offers, if any.
+    fn policy_action(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(remedy) = describe(&self.access).remedy else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let (notice, access) = cx
+                .background_spawn({
+                    let backend = backend.clone();
+                    async move { policy::act(backend, remedy).await }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .backend
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &backend))
+                {
+                    this.access = access;
+                    this.policy_notice = notice.clone();
+                    if let Some(pane) = &mut this.yaml {
+                        pane.policy_changed(notice);
+                    }
+                }
+                this.access_task = None;
+                cx.notify();
+            });
+        });
+        self.access_task = Some(task);
+    }
+
+    fn change_policy(&mut self, _: &ChangePolicy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.held.replace('l') == Some('l') {
+            return;
+        }
+        self.policy_action(cx);
     }
 
     fn apply_catalog(
@@ -2146,6 +2273,7 @@ impl Shell {
             .map_or_else(String::new, |target| target.context.clone());
         self.logs = Some(LogPane::new(context, pod));
         self.logs_focus.focus(window, cx);
+        self.read_access(cx);
         self.list_containers(cx);
     }
 
@@ -2243,6 +2371,11 @@ impl Shell {
             ));
             return;
         }
+        let Access::Writable(revision) = &self.access else {
+            self.picking = Some(ContainerPick::refused(context, pod, refusal(&self.access)));
+            return;
+        };
+        let revision = revision.clone();
         let containers = backend.containers(pod.clone());
         let task = cx.spawn_in(window, async move |this, cx| {
             let found = containers.await;
@@ -2260,7 +2393,7 @@ impl Shell {
             })
             .ok();
         });
-        self.picking = Some(ContainerPick::new(context, pod, task));
+        self.picking = Some(ContainerPick::new(context, pod, revision, task));
     }
 
     pub(crate) fn start_terminal(
@@ -2276,7 +2409,15 @@ impl Shell {
             return;
         };
         let context = pick.context.clone();
-        let view = cx.new(|cx| TerminalView::new(context, request, backend, window, cx));
+        let pod = pick.pod.clone();
+        let Access::Writable(revision) = &self.access else {
+            self.picking = Some(ContainerPick::refused(context, pod, refusal(&self.access)));
+            return;
+        };
+        let revision = pick.revision.clone().unwrap_or_else(|| revision.clone());
+        let store = self.store.clone();
+        let view =
+            cx.new(|cx| TerminalView::new(context, request, backend, store, revision, window, cx));
         let events = cx.subscribe_in(&view, window, Self::terminal_event);
         self.picking = None;
         self.panel_had_keys = true; // `t` was pressed there
@@ -2293,6 +2434,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, TerminalEvent::Refused) {
+            // The terminal read a newer access than the shell holds.
+            self.read_access(cx);
+            return;
+        }
         // Closing shows the tab first, so this one's shell ended by itself. What
         // it said last has not been read, so it stays, and its tab says so.
         if self.tabs.shown() != Some(view) {
@@ -2307,6 +2453,7 @@ impl Shell {
                 self.held = by_key.then_some('w');
                 self.focus_resources(window, cx);
             }
+            TerminalEvent::Refused => {}
         }
         cx.notify();
     }
@@ -2677,6 +2824,7 @@ impl Shell {
             return;
         };
         self.yaml = Some(YamlPane::new(target.context.clone(), object, from_details));
+        self.read_access(cx);
         self.read_yaml(window, cx);
     }
 
@@ -2793,7 +2941,7 @@ impl Shell {
     pub(crate) fn yaml_edit(&mut self, _: &YamlEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.yaml_focus.focus(window, cx);
         if let Some(pane) = &mut self.yaml {
-            pane.edit(cx);
+            pane.edit(&self.access, &self.store, cx);
         }
         self.focus_yaml(window, cx);
     }
@@ -2807,6 +2955,14 @@ impl Shell {
         let (Some(backend), Some(pane)) = (self.backend.clone(), self.yaml.as_mut()) else {
             return;
         };
+        if !matches!(self.access, Access::Writable(_)) {
+            if pane.ask(cx).is_some() {
+                pane.reviewed(Err(DraftError::ReadOnly(self.access.clone())), cx);
+            }
+            self.focus_yaml(window, cx);
+            cx.notify();
+            return;
+        }
         let Some((base, draft)) = pane.ask(cx) else {
             return;
         };
@@ -2817,6 +2973,9 @@ impl Shell {
             let result = review.await;
             this.update_in(cx, |this, window, cx| {
                 if let Some(pane) = &mut this.yaml {
+                    if let Err(DraftError::ReadOnly(access)) = &result {
+                        this.access = access.clone();
+                    }
                     pane.reviewed(result, cx);
                 }
                 this.focus_yaml(window, cx);
@@ -2835,15 +2994,27 @@ impl Shell {
         let (Some(backend), Some(pane)) = (self.backend.clone(), self.yaml.as_mut()) else {
             return;
         };
-        let Some((base, draft)) = pane.approve() else {
+        let Some((base, draft, revision)) = pane.approve() else {
             return;
         };
         self.yaml_focus.focus(window, cx);
-        let apply = backend.apply(pane.object.clone(), base, draft);
+        if !matches!(self.access, Access::Writable(_)) {
+            pane.applied(
+                Err(ApplyError::Draft(DraftError::ReadOnly(self.access.clone()))),
+                window,
+                cx,
+            );
+            self.focus_yaml(window, cx);
+            return;
+        }
+        let apply = backend.apply(pane.object.clone(), base, draft, revision);
         pane.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = apply.await;
             this.update_in(cx, |this, window, cx| {
                 if let Some(pane) = &mut this.yaml {
+                    if let Err(ApplyError::Draft(DraftError::ReadOnly(access))) = &result {
+                        this.access = access.clone();
+                    }
                     pane.applied(result, window, cx);
                 }
                 this.focus_yaml(window, cx);
@@ -3234,12 +3405,27 @@ impl Shell {
             ))
             .child(Self::anchor(&self.menu_anchor))
         });
+        let policy_action =
+            policy::action("sidebar-policy-action", &self.access, cx).map(|button| {
+                button.on_click(cx.listener(once(|this, _window, cx| this.policy_action(cx))))
+            });
+        let policy_block = self.backend.is_some().then(|| {
+            policy::block(
+                "sidebar-policy",
+                &self.access,
+                &self.store,
+                self.policy_notice.as_deref(),
+                policy_action,
+                cx,
+            )
+        });
         let sidebar = v_flex()
             .flex_none()
             .w(sidebar_width(window))
             .h_full()
             .px(px(8.))
             .children(context.map(|context| div().flex_none().child(context)))
+            .children(policy_block)
             .child(
                 v_flex()
                     .id("sidebar")
@@ -4010,12 +4196,29 @@ impl Render for Shell {
         let terminal = self.tabs.shown().cloned();
         let tabs = self.tabs.render(cx);
         let quitting = self.quitting.and_then(|_| self.quit_warning(cx));
+        let logs_policy =
+            Some(policy::badge("logs-policy", &self.access, &self.store, cx).into_any_element());
+        let yaml_policy = {
+            let mut row = h_flex().flex_none().items_center().gap(px(8.));
+            row = row.child(policy::badge("yaml-policy", &self.access, &self.store, cx));
+            if self
+                .yaml
+                .as_ref()
+                .is_some_and(|pane| pane.stage() != Stage::Review)
+                && let Some(button) = policy::action("yaml-policy-action", &self.access, cx)
+            {
+                row = row.child(
+                    button.on_click(cx.listener(once(|this, _window, cx| this.policy_action(cx)))),
+                );
+            }
+            Some(row.into_any_element())
+        };
         let main = if let Some(terminal) = terminal {
             div().size_full().child(terminal)
         } else if self.session.target().is_none() {
             self.render_selector(cx)
         } else if let Some(pane) = &self.logs {
-            pane.render(window, cx)
+            pane.render(window, cx, logs_policy)
                 .key_context("Logs")
                 .track_focus(&self.logs_focus)
                 .on_action(cx.listener(Self::logs_close))
@@ -4040,7 +4243,7 @@ impl Render for Shell {
                 .on_action(cx.listener(Self::pick_confirm))
                 .on_action(cx.listener(Self::pick_cancel))
         } else if let Some(pane) = &self.yaml {
-            pane.render(cx)
+            pane.render(cx, yaml_policy)
                 .key_context(match pane.stage() {
                     Stage::View => "Yaml",
                     Stage::Edit => "YamlDraft",
@@ -4062,6 +4265,7 @@ impl Render for Shell {
         v_flex()
             .key_context("Shell")
             .on_action(cx.listener(Self::switch_context_action))
+            .on_action(cx.listener(Self::change_policy))
             .on_action(cx.listener(Self::retry_action))
             .on_action(cx.listener(Self::toggle_key_hints_action))
             .on_action(cx.listener(Self::show_tab_action))

@@ -277,6 +277,10 @@ never by the name of a context or cluster entry, nor by its URL. Treat
 
 Whether a connection may write is asked of `settings::Store` (`docs/decisions/cluster-settings.md`) each time, never kept: another process may have changed it. Call it off the UI thread. Anything but `Writable` is read-only. Never overwrite a settings file that cannot be read, and raise its `version` with any new field.
 
+The policy lives in `kybernetra_cluster::policy` (`Policy`, `describe`, `short`, `refusal`, `sentence`). `Backend::access` reads the identity once per connection (an `Unclear` answer is asked again); `dry_run` returns `Reviewed` with the `Revision` it began under, `apply` and `exec` take that revision. `manifest::send` and `exec::session` check before each PUT and before `client.connect` through `Policy::still`, which uses `Store::check`: the one rule, which refuses a context with no history yet (`UNRECORDED_TEXT`) and never records a visit or waits for the lock; `Store::access` records a first visit and then calls `check`. `KubeBackend` runs `access` and the four setting changes on `spawn_blocking`. `KubeBackend::with_identity` exists only under `test-support`, which the cluster crate turns on for its own tests alone; never name that feature in another manifest. The app keeps `Access`, checks it before every key and button, shows a short badge in view heads and the full sentence in the sidebar, never calls the store on the UI thread, and opens with `Store::unavailable()` when `state_dir()` fails. The 1 s refresh and per-input checks are #32's.
+
+`cmd-l` in the table, details and YAML runs the one action the current access offers, and `?` lists it; it is a Cmd key rather than a letter so typing never changes the setting. Add to the checks `cargo clippy --workspace --all-targets --features read-only -- -D warnings` and `cargo test -p kybernetra-app --features read-only --test read_only`; the other tests need a writable store, which the read-only build never gives, so do not run them with it.
+
 Run these checks from the workspace root as applicable.
 
 ```sh

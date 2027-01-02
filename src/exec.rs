@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::cluster::Access;
 use crate::session::Failure;
 use crate::topology::ObjectRef;
 
@@ -43,6 +44,8 @@ pub enum ExecEnd {
     /// The connection broke. What ran may still be running.
     Lost,
     Failed(Failure),
+    /// Read-only, or the revision the terminal began under is gone.
+    ReadOnly(Access),
 }
 
 // Typed and printed text may hold passwords, so only its length is shown.

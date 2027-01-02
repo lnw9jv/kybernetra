@@ -7,7 +7,7 @@ use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -26,11 +26,11 @@ use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde::de::DeserializeOwned;
 use kybernetra::catalog::Resource;
-use kybernetra::cluster::{EndpointId, Identity, Origin};
+use kybernetra::cluster::{Access, ClusterId, EndpointId, Identity, Origin, Restriction, Revision};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::health::has_health;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
-use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Reviewed};
 use kybernetra::session::{Failure, WatchUpdate};
 use kybernetra::topology::{ObjectRef, Snapshot, TopologyError};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -44,8 +44,10 @@ use super::table::watch_table;
 use super::watch::{RESTART_DELAY, forward_latest, restarting, stamped};
 use super::{CONFIG_TEXT, classify, discover, is_auth_failure};
 use super::{KUBECONFIG_TEXT, contexts, load};
+use crate::policy::Policy;
 #[cfg(unix)]
 use crate::settings::state_dir;
+use crate::settings::{Store, UNREAD_SETTINGS_TEXT, UNSAVED_TEXT};
 
 /// The least time from the opening of a watch to the next.
 const WATCH_PAUSE: Duration = Duration::from_secs(1);
@@ -188,6 +190,10 @@ pub struct KubeBackend {
     active: Arc<AtomicUsize>,
     /// `Err` when this connection cannot say how it reaches the cluster.
     endpoint: Result<EndpointId, &'static str>,
+    store: Option<Store>,
+    origin: Option<Origin>,
+    /// The first `Known` identity read for this connection.
+    identity: Arc<OnceLock<Identity>>,
     #[cfg(unix)]
     _plugin_lifetime: Option<PluginLifetime>,
 }
@@ -200,9 +206,95 @@ impl KubeBackend {
             runtime,
             active: Arc::default(),
             endpoint: Err(UNKNOWN_TEXT),
+            store: None,
+            origin: None,
+            identity: Arc::default(),
             #[cfg(unix)]
             _plugin_lifetime: None,
         }
+    }
+
+    /// A backend that knows its cluster and endpoint, for tests whose server is
+    /// plain HTTP. Takes only a `Known` identity: `Unclear` is never cached.
+    #[cfg(feature = "test-support")]
+    pub fn with_identity(
+        client: Client,
+        runtime: Handle,
+        cluster: ClusterId,
+        endpoint: EndpointId,
+        store: Store,
+        origin: Option<Origin>,
+    ) -> Self {
+        let mut backend = Self::new(client, runtime);
+        backend.endpoint = Ok(endpoint.clone());
+        backend.store = Some(store);
+        backend.origin = origin;
+        let _ = backend.identity.set(Identity::Known { cluster, endpoint });
+        backend
+    }
+
+    /// The connection's identity: the cached `Known` one, or a fresh read.
+    /// Only a `Known` answer is kept.
+    fn identity_future(&self) -> BoxFuture<'static, Identity> {
+        if let Some(known) = self.identity.get() {
+            return future::ready(known.clone()).boxed();
+        }
+        let endpoint = match &self.endpoint {
+            Ok(endpoint) => endpoint.clone(),
+            Err(text) => return future::ready(Identity::Unclear(text)).boxed(),
+        };
+        let client = self.client.clone();
+        let active = Active::new(&self.active);
+        let task = AbortOnDrop::spawn(&self.runtime, async move {
+            let _active = active;
+            super::identity::identity(&client, &endpoint).await
+        });
+        let cache = self.identity.clone();
+        async move {
+            let identity = task
+                .await
+                .unwrap_or(Identity::Unclear(super::identity::UNREAD_TEXT));
+            if matches!(identity, Identity::Known { .. }) {
+                let _ = cache.set(identity.clone());
+            }
+            identity
+        }
+        .boxed()
+    }
+
+    /// The policy for this connection, once its identity is read.
+    fn policy_future(&self) -> Option<BoxFuture<'static, Policy>> {
+        let store = self.store.clone()?;
+        let origin = self.origin.clone();
+        let identity = self.identity_future();
+        Some(
+            async move {
+                let identity = identity.await;
+                Policy::new(store, origin, identity)
+            }
+            .boxed(),
+        )
+    }
+}
+
+/// Runs `work` on the blocking pool, after the connection's identity is read.
+async fn on_blocking<T: Send + 'static>(
+    runtime: Handle,
+    policy: Option<BoxFuture<'static, Policy>>,
+    work: impl FnOnce(Policy) -> T + Send + 'static,
+    no_store: T,
+    failed: T,
+) -> T {
+    let Some(policy) = policy else {
+        return no_store;
+    };
+    let policy = policy.await;
+    let task = AbortOnDrop::spawn(&runtime, async move {
+        tokio::task::spawn_blocking(move || work(policy)).await
+    });
+    match task.await {
+        Ok(Ok(value)) => value,
+        _ => failed,
     }
 }
 
@@ -290,19 +382,91 @@ impl Backend for KubeBackend {
     }
 
     fn identity(&self) -> BoxFuture<'static, Identity> {
-        let endpoint = match &self.endpoint {
-            Ok(endpoint) => endpoint.clone(),
-            Err(text) => return future::ready(Identity::Unclear(text)).boxed(),
-        };
-        let client = self.client.clone();
-        let active = Active::new(&self.active);
-        let task = AbortOnDrop::spawn(&self.runtime, async move {
-            let _active = active;
-            super::identity::identity(&client, &endpoint).await
-        });
+        self.identity_future()
+    }
+
+    fn access(&self) -> BoxFuture<'static, Access> {
+        let runtime = self.runtime.clone();
+        let policy = self.policy_future();
         async move {
-            task.await
-                .unwrap_or(Identity::Unclear(super::identity::UNREAD_TEXT))
+            on_blocking(
+                runtime,
+                policy,
+                |policy| policy.access(),
+                Access::Restricted(Restriction::Unclear(UNKNOWN_TEXT)),
+                Access::Restricted(Restriction::Settings(UNREAD_SETTINGS_TEXT)),
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn turn_read_only_on(&self) -> BoxFuture<'static, Result<(), &'static str>> {
+        let runtime = self.runtime.clone();
+        let policy = self.policy_future();
+        async move {
+            on_blocking(
+                runtime,
+                policy,
+                |policy| policy.turn_read_only_on(),
+                Ok(()),
+                Err(UNSAVED_TEXT),
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn turn_read_only_off(
+        &self,
+        seen: Option<Revision>,
+    ) -> BoxFuture<'static, Result<Access, &'static str>> {
+        let runtime = self.runtime.clone();
+        let policy = self.policy_future();
+        async move {
+            let restricted = Access::Restricted(Restriction::Unclear(UNKNOWN_TEXT));
+            on_blocking(
+                runtime,
+                policy,
+                move |policy| policy.turn_read_only_off(seen),
+                Ok(restricted),
+                Err(UNSAVED_TEXT),
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn confirm_cluster(&self, from: ClusterId) -> BoxFuture<'static, Result<Access, &'static str>> {
+        let runtime = self.runtime.clone();
+        let policy = self.policy_future();
+        async move {
+            let restricted = Access::Restricted(Restriction::Unclear(UNKNOWN_TEXT));
+            on_blocking(
+                runtime,
+                policy,
+                move |policy| policy.confirm_cluster(from),
+                Ok(restricted),
+                Err(UNSAVED_TEXT),
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn confirm_endpoint(&self) -> BoxFuture<'static, Result<Access, &'static str>> {
+        let runtime = self.runtime.clone();
+        let policy = self.policy_future();
+        async move {
+            let restricted = Access::Restricted(Restriction::Unclear(UNKNOWN_TEXT));
+            on_blocking(
+                runtime,
+                policy,
+                |policy| policy.confirm_endpoint(),
+                Ok(restricted),
+                Err(UNSAVED_TEXT),
+            )
+            .await
         }
         .boxed()
     }
@@ -397,17 +561,35 @@ impl Backend for KubeBackend {
         object: ObjectRef,
         base: Manifest,
         draft: String,
-    ) -> BoxFuture<'static, Result<Review, DraftError>> {
+    ) -> BoxFuture<'static, Result<Reviewed, DraftError>> {
+        let Some(policy) = self.policy_future() else {
+            let access = Access::Restricted(Restriction::Unclear(UNKNOWN_TEXT));
+            return future::ready(Err(DraftError::ReadOnly(access))).boxed();
+        };
         let client = self.client.clone();
         let expires = *client.valid_until();
         let active = Active::new(&self.active);
-        let task = AbortOnDrop::spawn(&self.runtime, async move {
-            let _active = active;
-            super::manifest::dry_run(&client, &object, &base, &draft)
-                .await
-                .map_err(|error| expired_draft(error, expires))
-        });
-        async move { task.await.map_err(DraftError::from)? }.boxed()
+        let runtime = self.runtime.clone();
+        async move {
+            let policy = policy.await;
+            let task = AbortOnDrop::spawn(&runtime, async move {
+                let _active = active;
+                let revision = match policy.writable() {
+                    Ok(revision) => revision,
+                    Err(access) => return Err(DraftError::ReadOnly(access)),
+                };
+                let review =
+                    super::manifest::dry_run(&client, &object, &base, &draft, &policy, &revision)
+                        .await
+                        .map_err(|error| expired_draft(error, expires))?;
+                Ok(Reviewed { review, revision })
+            });
+            match task.await {
+                Ok(result) => result,
+                Err(failure) => Err(DraftError::from(failure)),
+            }
+        }
+        .boxed()
     }
 
     fn apply(
@@ -415,28 +597,41 @@ impl Backend for KubeBackend {
         object: ObjectRef,
         base: Manifest,
         draft: String,
+        revision: Revision,
     ) -> BoxFuture<'static, Result<Manifest, ApplyError>> {
+        let Some(policy) = self.policy_future() else {
+            let access = Access::Restricted(Restriction::Unclear(UNKNOWN_TEXT));
+            return future::ready(Err(ApplyError::Draft(DraftError::ReadOnly(access)))).boxed();
+        };
         let client = self.client.clone();
         let expires = *client.valid_until();
         let active = Active::new(&self.active);
-        let task = AbortOnDrop::spawn(&self.runtime, async move {
-            let _active = active;
-            super::manifest::apply(&client, &object, &base, &draft)
-                .await
-                .map_err(|error| match error {
-                    ApplyError::Draft(error) => expired_draft(error, expires).into(),
-                    ApplyError::Lost { why, now } => ApplyError::Lost {
-                        why: expired_draft(why, expires),
-                        now,
-                    },
-                })
-        });
+        let runtime = self.runtime.clone();
         async move {
-            // The task itself broke off, wherever it was.
-            task.await.map_err(|failure| ApplyError::Lost {
-                why: failure.into(),
-                now: None,
-            })?
+            let policy = policy.await;
+            let task = AbortOnDrop::spawn(&runtime, async move {
+                let _active = active;
+                if let Err(access) = policy.still(&revision) {
+                    return Err(ApplyError::Draft(DraftError::ReadOnly(access)));
+                }
+                super::manifest::apply(&client, &object, &base, &draft, &policy, &revision)
+                    .await
+                    .map_err(|error| match error {
+                        ApplyError::Draft(error) => expired_draft(error, expires).into(),
+                        ApplyError::Lost { why, now } => ApplyError::Lost {
+                            why: expired_draft(why, expires),
+                            now,
+                        },
+                    })
+            });
+            match task.await {
+                Ok(result) => result,
+                // The task itself broke off, wherever it was.
+                Err(failure) => Err(ApplyError::Lost {
+                    why: failure.into(),
+                    now: None,
+                }),
+            }
         }
         .boxed()
     }
@@ -462,15 +657,26 @@ impl Backend for KubeBackend {
     fn exec(
         &self,
         request: ExecRequest,
+        revision: Revision,
         input: futures::channel::mpsc::Receiver<ExecInput>,
     ) -> BoxStream<'static, ExecEvent> {
         let client = self.client.clone();
         let expires = *client.valid_until();
         let (tx, mut rx) = mpsc::channel(1);
         let active = Active::new(&self.active);
+        let policy = self.policy_future();
         self.runtime.spawn(async move {
             let _active = active;
-            super::exec::run(client, request, input, tx).await;
+            match policy {
+                Some(policy) => {
+                    let policy = policy.await;
+                    super::exec::run(client, request, revision, input, tx, policy).await;
+                }
+                None => {
+                    let access = Access::Restricted(Restriction::Unclear(UNKNOWN_TEXT));
+                    let _ = tx.send(ExecEvent::Ended(ExecEnd::ReadOnly(access))).await;
+                }
+            }
         });
         // Dropping this stream drops `rx`, which ends the task above.
         stream::poll_fn(move |cx| rx.poll_recv(cx))
@@ -670,19 +876,19 @@ impl KubeConnector {
         self.plugin_dir = Some(dir.into());
         self
     }
-}
 
-impl Connector for KubeConnector {
-    fn connect(
+    fn open(
         &self,
         entry: &ContextEntry,
-    ) -> BoxFuture<'static, Result<Arc<dyn Backend>, Failure>> {
+        store: Store,
+    ) -> BoxFuture<'static, Result<KubeBackend, Failure>> {
         if entry.source != Source::Kubeconfig {
             return future::ready(Err(Failure::Config(CONFIG_TEXT.into()))).boxed();
         }
         let listed = self.kubeconfig.clone();
         let paths = self.paths.clone();
-        let origin = self.origins.get(&entry.name).cloned();
+        let origin_file = self.origins.get(&entry.name).cloned();
+        let origin = self.origin(&entry.name);
         let entry = entry.clone();
         let runtime = self.runtime.clone();
         let plugin_dir = self.plugin_dir.clone();
@@ -690,12 +896,27 @@ impl Connector for KubeConnector {
         let limit = self.connect_timeout;
         let task = AbortOnDrop::spawn(&self.runtime, async move {
             let kubeconfig = match paths {
-                Some(paths) => reload(&paths, &entry, &listed, origin.as_ref())?,
+                Some(paths) => reload(&paths, &entry, &listed, origin_file.as_ref())?,
                 None => listed,
             };
-            build(kubeconfig, entry.name, runtime, plugin_dir, markers, limit).await
+            let mut backend =
+                build(kubeconfig, entry.name, runtime, plugin_dir, markers, limit).await?;
+            backend.store = Some(store);
+            backend.origin = origin;
+            Ok(backend)
         });
-        async move { Ok(Arc::new(task.await??) as Arc<dyn Backend>) }.boxed()
+        async move { task.await? }.boxed()
+    }
+}
+
+impl Connector for KubeConnector {
+    fn connect(
+        &self,
+        entry: &ContextEntry,
+        store: Store,
+    ) -> BoxFuture<'static, Result<Arc<dyn Backend>, Failure>> {
+        let opened = self.open(entry, store);
+        async move { Ok(Arc::new(opened.await?) as Arc<dyn Backend>) }.boxed()
     }
 }
 
@@ -1091,6 +1312,29 @@ SkAIcTNEUSJ5KQ59qfmm7cFQ83Z4btz4DyV8yejumvVhCdHbKnwGGrNspka69hUd
         .expect("backend builds")
     }
 
+    #[test]
+    fn a_connection_keeps_the_origin_of_its_context() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let path = dir.path().join("kubeconfig");
+        std::fs::write(
+            &path,
+            "apiVersion: v1\nkind: Config\ncurrent-context: ctx\n\
+             clusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:1\n\
+             users:\n- name: u\n  user: {token: synthetic}\n\
+             contexts:\n- name: ctx\n  context: {cluster: c, user: u}\n",
+        )
+        .expect("write kubeconfig");
+        let io = Io::new().expect("runtime");
+        let (entries, connector) = crate::kube::from_paths(vec![path], &io)
+            .expect("kubeconfig loads")
+            .expect("a context");
+        let backend = io
+            .handle()
+            .block_on(connector.open(&entries[0], Store::temp()))
+            .expect("backend opens");
+        assert_eq!(backend.origin, connector.origin("ctx"));
+    }
+
     #[tokio::test]
     async fn a_reconnect_sees_a_ca_file_rewritten_in_place() {
         let dir = tempfile::tempdir().expect("scratch dir");
@@ -1367,5 +1611,267 @@ mod wrapper_tests {
             link.is_symlink() && target.path().exists(),
             "links are left alone"
         );
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use http::Response;
+    use k8s_openapi::serde_json::json;
+    use kybernetra::catalog::Resource;
+    use kybernetra::cluster::{
+        Access, ClusterId, EndpointId, Identity, Origin, Restriction, Revision,
+    };
+    use kybernetra::exec::{ExecEnd, ExecEvent, ExecRequest};
+    use kybernetra::manifest::{ApplyError, DraftError, Manifest};
+    use kybernetra::topology::ObjectRef;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::kube::REFUSED_TEXT;
+    use crate::settings::Store;
+
+    fn object() -> ObjectRef {
+        ObjectRef {
+            resource: Resource {
+                group: String::new(),
+                version: "v1".into(),
+                kind: "ConfigMap".into(),
+                singular: "configmap".into(),
+                plural: "configmaps".into(),
+                short_names: vec![],
+                namespaced: true,
+            },
+            namespace: "ns".into(),
+            name: "one".into(),
+            uid: "u1".into(),
+        }
+    }
+
+    fn live() -> k8s_openapi::serde_json::Value {
+        json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "one", "namespace": "ns", "uid": "u1", "resourceVersion": "1"},
+            "data": {"a": "one"}})
+    }
+
+    fn json_response(status: u16, body: &k8s_openapi::serde_json::Value) -> Response<Body> {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Body::from(k8s_openapi::serde_json::to_vec(body).unwrap()))
+            .unwrap()
+    }
+
+    fn forbidden() -> Response<Body> {
+        json_response(
+            403,
+            &json!({"kind": "Status", "apiVersion": "v1", "metadata": {},
+                "status": "Failure", "message": "SENTINEL", "reason": "Forbidden", "code": 403}),
+        )
+    }
+
+    fn metadata(uid: &str) -> Response<Body> {
+        json_response(
+            200,
+            &json!({"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1",
+                "metadata": {"name": "kube-system", "uid": uid}}),
+        )
+    }
+
+    fn backend_over(client: Client, store: Store, origin: Option<Origin>) -> KubeBackend {
+        let mut backend = KubeBackend::new(client, Handle::current());
+        backend.endpoint = Ok(EndpointId::new("sha256:synthetic"));
+        backend.store = Some(store);
+        backend.origin = origin;
+        backend
+    }
+
+    fn known() -> Identity {
+        Identity::Known {
+            cluster: ClusterId::new("uid-a"),
+            endpoint: EndpointId::new("sha256:synthetic"),
+        }
+    }
+
+    fn draft_base() -> Manifest {
+        Manifest {
+            text: String::new(),
+            masked: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_identity_that_is_refused_sends_only_the_identity_get() {
+        let (service, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let client = Client::new(service, "default");
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let record = seen.clone();
+        tokio::spawn(async move {
+            while let Some((request, send)) = handle.next_request().await {
+                record.lock().unwrap().push((
+                    request.method().to_string(),
+                    request.uri().path().to_string(),
+                ));
+                send.send_response(forbidden());
+            }
+        });
+        let backend = backend_over(client, Store::temp(), None);
+        let refused = Access::Restricted(Restriction::Unclear(REFUSED_TEXT));
+        assert_eq!(backend.access().await, refused);
+        assert_eq!(
+            backend.dry_run(object(), draft_base(), String::new()).await,
+            Err(DraftError::ReadOnly(refused.clone()))
+        );
+        assert_eq!(
+            backend
+                .apply(object(), draft_base(), String::new(), Revision::new("rev"))
+                .await,
+            Err(ApplyError::Draft(DraftError::ReadOnly(refused.clone())))
+        );
+        let (_keys, receiver) = futures::channel::mpsc::channel(4);
+        let mut events = backend.exec(
+            ExecRequest {
+                pod: object(),
+                container: "app".into(),
+            },
+            Revision::new("rev"),
+            receiver,
+        );
+        assert_eq!(
+            events.next().await,
+            Some(ExecEvent::Ended(ExecEnd::ReadOnly(refused)))
+        );
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "GET".to_string(),
+                    "/api/v1/namespaces/kube-system".to_string()
+                );
+                4
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_contexts_on_one_cluster_only_the_one_allowed_writes() {
+        let store = Store::temp();
+        let identity = known();
+        assert!(matches!(
+            store.turn_read_only_off(None, None, &identity),
+            Ok(Access::Writable(_))
+        ));
+        let a = Origin {
+            file: std::env::temp_dir().join("kybernetra-policy-a.yaml"),
+            context: "a".into(),
+        };
+        let b = Origin {
+            file: std::env::temp_dir().join("kybernetra-policy-b.yaml"),
+            context: "b".into(),
+        };
+        assert!(matches!(
+            store.access(Some(&a), &identity),
+            Access::Writable(_)
+        ));
+        assert!(matches!(
+            store.access(Some(&b), &identity),
+            Access::Writable(_)
+        ));
+
+        let (service_a, mut handle_a) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let client_a = Client::new(service_a, "default");
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let count_a = calls_a.clone();
+        tokio::spawn(async move {
+            while let Some((_request, send)) = handle_a.next_request().await {
+                count_a.fetch_add(1, Ordering::SeqCst);
+                send.send_response(forbidden());
+            }
+        });
+
+        let (service_b, mut handle_b) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let client_b = Client::new(service_b, "default");
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let count_b = calls_b.clone();
+        tokio::spawn(async move {
+            while let Some((request, send)) = handle_b.next_request().await {
+                count_b.fetch_add(1, Ordering::SeqCst);
+                let path = request.uri().path().to_string();
+                if path == "/api/v1/namespaces/kube-system" {
+                    send.send_response(metadata("uid-a"));
+                } else if request.method() == "GET" {
+                    send.send_response(json_response(200, &live()));
+                } else {
+                    let bytes = http_body_util::BodyExt::collect(request.into_body())
+                        .await
+                        .unwrap()
+                        .to_bytes();
+                    let body: k8s_openapi::serde_json::Value =
+                        k8s_openapi::serde_json::from_slice(&bytes).unwrap();
+                    send.send_response(json_response(200, &body));
+                }
+            }
+        });
+
+        let a_backend = backend_over(client_a, store.clone(), Some(a));
+        let b_backend = backend_over(client_b, store, Some(b));
+        let refused = Access::Restricted(Restriction::Unclear(REFUSED_TEXT));
+        assert_eq!(a_backend.access().await, refused);
+        assert!(matches!(b_backend.access().await, Access::Writable(_)));
+
+        assert_eq!(
+            a_backend
+                .dry_run(object(), draft_base(), String::new())
+                .await,
+            Err(DraftError::ReadOnly(refused))
+        );
+        assert_eq!(
+            calls_a.load(Ordering::SeqCst),
+            2,
+            "only the two identity GETs of context a"
+        );
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1, "the identity GET of b");
+
+        let base = b_backend.manifest(object()).await.unwrap();
+        let draft = base.text.replace("a: one", "a: two");
+        let reviewed = b_backend
+            .dry_run(object(), base, draft)
+            .await
+            .expect("the allowed context dry runs");
+        assert!(reviewed.review.after.text.contains("a: two"));
+        assert!(calls_b.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[tokio::test]
+    async fn retry_after_the_permission_was_granted_evaluates_the_policy_anew() {
+        let store = Store::temp();
+        let identity = known();
+        let revision = match store.turn_read_only_off(None, None, &identity) {
+            Ok(Access::Writable(revision)) => revision,
+            other => panic!("expected writable, got {other:?}"),
+        };
+        let (service, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let client = Client::new(service, "default");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        tokio::spawn(async move {
+            while let Some((_request, send)) = handle.next_request().await {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    send.send_response(forbidden());
+                } else {
+                    send.send_response(metadata("uid-a"));
+                }
+            }
+        });
+        let backend = backend_over(client, store, None);
+        assert_eq!(
+            backend.access().await,
+            Access::Restricted(Restriction::Unclear(REFUSED_TEXT))
+        );
+        assert_eq!(backend.access().await, Access::Writable(revision));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

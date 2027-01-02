@@ -10,6 +10,8 @@ rust-version = "1.100"
 [features]
 # Timing marks for the performance baseline. Never in an ordinary build.
 baseline = ["kybernetra-cluster/baseline"]
+# A preview build that never writes, whatever the settings say.
+read-only = ["kybernetra-cluster/read-only"]
 
 [dependencies]
 kybernetra = { path = ".." }
@@ -37,3 +39,7 @@ required-features = ["baseline"]
 [[test]]
 name = "baseline_ui"
 required-features = ["baseline"]
+
+[[test]]
+name = "read_only"
+required-features = ["read-only"]

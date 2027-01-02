@@ -126,6 +126,12 @@ without waiting for the timer. After `UNSAVED_TEXT` that process still acts as
 if read-only were on and says that other processes and the next launch do not
 know; after `UNSURE_TEXT` it is on for every process.
 
+Issue #29 adds `Access::Checking`, `Restriction::Build`, the
+`kybernetra_cluster::policy` module, `Store::check` (a read that never waits for
+the lock, never records a first visit, and refuses a context with no history
+yet with `UNRECORDED_TEXT`) and the backend checks. Issue #32 adds the 1 s
+reading, per-input checks and the in-process `UNSAVED_TEXT` rule.
+
 ## Known limits
 
 - minikube and others that change their port at a restart ask for confirmation
