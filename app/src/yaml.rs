@@ -221,7 +221,7 @@ impl YamlPane {
             self.policy = Some(policy::words(access, store));
             return;
         }
-        self.policy = None;
+        let policy = self.policy.take();
         let Some(shown) = self.shown() else {
             return;
         };
@@ -241,7 +241,7 @@ impl YamlPane {
         });
         shown.draft = Some(Draft {
             problem: None,
-            policy: None,
+            policy,
             leaving: None,
             let_go: false,
             held: false,
@@ -259,8 +259,62 @@ impl YamlPane {
             return;
         };
         match &mut shown.draft {
-            Some(draft) => draft.policy = notice,
+            Some(draft) => {
+                if notice.is_some() {
+                    draft.leaving = None; // or its warning would hide this
+                }
+                draft.policy = notice;
+            }
             None => self.policy = notice,
+        }
+    }
+
+    /// A newer access: a review that no longer holds is withdrawn, keeping the
+    /// draft. Returns whether a review was withdrawn.
+    pub fn access_changed(&mut self, access: &Access) -> bool {
+        let Some(Ok(shown)) = &mut self.result else {
+            return false;
+        };
+        let Some(draft) = &mut shown.draft else {
+            return false;
+        };
+        let withdraw = match draft.review.as_ref() {
+            Some(Reviewing::Asking(_)) => !matches!(access, Access::Writable(_)),
+            Some(Reviewing::Done { revision, .. }) => {
+                !matches!(access, Access::Writable(seen) if seen == revision)
+            }
+            _ => false,
+        };
+        if !withdraw {
+            return false;
+        }
+        draft.review = None;
+        draft.leaving = None;
+        draft.policy = Some(format!(
+            "{} The review was withdrawn; your draft is kept.",
+            refusal(access)
+        ));
+        self.task = None;
+        true
+    }
+
+    /// Whether `text` is what the view says now.
+    pub fn says(&self, text: &str) -> bool {
+        self.status().as_deref() == Some(text)
+    }
+
+    /// Clears the warning that turning read-only on may end terminals, if that
+    /// is what is shown.
+    pub fn clear_turn_on_warning(&mut self) {
+        let warning = policy::TURN_ON_WARNING;
+        if self.policy.as_deref() == Some(warning) {
+            self.policy = None;
+        }
+        if let Some(Ok(shown)) = &mut self.result
+            && let Some(draft) = &mut shown.draft
+            && draft.policy.as_deref() == Some(warning)
+        {
+            draft.policy = None;
         }
     }
 
@@ -571,15 +625,17 @@ impl YamlPane {
     }
 
     fn status(&self) -> Option<String> {
+        if self.draft().is_none()
+            && let Some(policy) = &self.policy
+        {
+            return Some(policy.clone());
+        }
         let shown = match &self.result {
             None => return Some("Loading\u{2026}".into()),
             Some(Err(error)) => return Some(error_text(error)),
             Some(Ok(shown)) => shown,
         };
         let Some(draft) = &shown.draft else {
-            if let Some(policy) = &self.policy {
-                return Some(policy.clone());
-            }
             return self.notice.as_ref().map(|(_, text)| text.clone());
         };
         if let Some(how) = draft.leaving {
@@ -653,15 +709,15 @@ impl YamlPane {
 
     /// How good or bad the news of [`Self::status`] is.
     fn level(&self) -> Level {
+        if self.draft().is_none() && self.policy.is_some() {
+            return Level::Warning;
+        }
         let shown = match &self.result {
             None => return Level::Neutral,
             Some(Err(_)) => return Level::Bad,
             Some(Ok(shown)) => shown,
         };
         let Some(draft) = &shown.draft else {
-            if self.policy.is_some() {
-                return Level::Warning;
-            }
             return self
                 .notice
                 .as_ref()

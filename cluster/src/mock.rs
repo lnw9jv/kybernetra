@@ -2,6 +2,8 @@
 //! socket, and its failures happen only when a test or the demo asks for them.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -108,6 +110,7 @@ struct State {
     record_exec_input: bool,
     exec_hold: Option<oneshot::Receiver<()>>,
     access_hold: Option<oneshot::Receiver<()>>,
+    save_hold: Option<oneshot::Receiver<()>>,
     watches: Vec<(String, Option<String>)>,
     delay: Option<Duration>,
     connects: usize,
@@ -394,6 +397,13 @@ impl MockCluster {
     pub fn hold_access(&self) -> Gate {
         let (tx, rx) = oneshot::channel();
         self.state().access_hold = Some(rx);
+        Gate { tx }
+    }
+
+    /// The next `save_read_only` waits until the gate is released or dropped.
+    pub fn hold_save_read_only(&self) -> Gate {
+        let (tx, rx) = oneshot::channel();
+        self.state().save_hold = Some(rx);
         Gate { tx }
     }
 
@@ -1090,12 +1100,23 @@ impl Backend for MockCluster {
         .boxed()
     }
 
-    fn turn_read_only_on(&self) -> BoxFuture<'static, Result<(), &'static str>> {
+    fn hold_read_only(&self) -> bool {
+        match &self.policy {
+            Some(policy) => policy.hold_read_only(),
+            None => false,
+        }
+    }
+
+    fn save_read_only(&self) -> BoxFuture<'static, Result<(), &'static str>> {
         let cluster = self.clone();
         async move {
+            let hold = cluster.state().save_hold.take();
+            if let Some(hold) = hold {
+                let _ = hold.await; // released, or the gate was dropped
+            }
             match &cluster.policy {
-                Some(policy) => policy.turn_read_only_on(),
-                None => Ok(()),
+                Some(policy) => policy.save_read_only(),
+                None => Err(crate::settings::UNSAVED_TEXT),
             }
         }
         .boxed()
@@ -1279,6 +1300,9 @@ impl Backend for MockCluster {
                 cluster.answer(state, result)
             };
             let review = answer.await?;
+            if let Err(access) = policy.still(&revision) {
+                return Err(DraftError::ReadOnly(access));
+            }
             Ok(Reviewed { review, revision })
         }
         .boxed()
@@ -1376,6 +1400,13 @@ impl Backend for MockCluster {
                 script,
                 received: received.clone(),
             });
+            let policy = cluster.policy.clone();
+            let revoked = policy.as_ref().map(|policy| {
+                let policy = policy.clone();
+                let revision = revision.clone();
+                Box::pin(async move { policy.revoked(&revision, future::pending::<()>).await })
+                    as Pin<Box<dyn Future<Output = Access> + Send>>
+            });
             shell::Shell {
                 hold: state.exec_hold.take(),
                 out,
@@ -1386,6 +1417,9 @@ impl Backend for MockCluster {
                 size: (0, 0),
                 flood: 0,
                 ended: false,
+                policy,
+                revision,
+                revoked,
                 _pending: Pending::new(&cluster.pending),
             }
             .boxed()

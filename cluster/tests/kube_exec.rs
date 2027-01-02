@@ -1,286 +1,25 @@
 //! A shell over a real WebSocket, against a server on the loopback interface
 //! that plays the API server and what runs in the container.
 
+#[path = "support/loopback.rs"]
+mod loopback;
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::fs;
+use std::sync::Arc;
 use std::time::Duration;
 
-use futures::channel::mpsc;
 use futures::stream::BoxStream;
 use futures::{SinkExt as _, StreamExt as _};
-use kybernetra::catalog::Resource;
-use kybernetra::cluster::Revision;
-use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
+use kybernetra::cluster::{Access, ClusterId, EndpointId, Identity, Restriction};
+use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput};
 use kybernetra::session::Failure;
-use kybernetra::topology::ObjectRef;
 use kybernetra_cluster::Backend as _;
-use kybernetra_cluster::kube::KubeBackend;
+use kybernetra_cluster::policy::ended as end_text;
+use kybernetra_cluster::settings::{DAMAGED_TEXT, Store};
+use loopback::*;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::runtime::Handle;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-
-/// What the server says to an exec.
-#[derive(Clone)]
-enum Answer {
-    /// Frames to send at once, and whether to hang up after them.
-    Frames(Vec<Vec<u8>>, bool),
-    /// Sends typed bytes back; `exit N` and Enter end it.
-    Echo,
-    /// Prints without end, and never reads.
-    Flood,
-    Refuse(u16, &'static str),
-    /// Never answers.
-    Silent,
-    /// Opens, then neither reads nor says anything, as when a network dies.
-    Dead,
-}
-
-#[derive(Default)]
-struct Seen {
-    /// The path and query of each exec.
-    execs: Vec<String>,
-    /// Frames received, channel first.
-    frames: Vec<Vec<u8>>,
-    pings: usize,
-    /// How many exec connections are open.
-    open: usize,
-}
-
-struct Server {
-    backend: KubeBackend,
-    revision: Revision,
-    seen: Arc<Mutex<Seen>>,
-}
-
-/// A Pod whose container `app` is in `state`.
-fn pod(uid: &str, state: Value) -> Value {
-    json!({"apiVersion": "v1", "kind": "Pod",
-        "metadata": {"name": "one", "namespace": "ns", "uid": uid},
-        "spec": {"nodeName": "node", "containers": [{"name": "app"}]},
-        "status": {"containerStatuses": [
-            {"name": "app", "ready": true, "restartCount": 0, "image": "", "imageID": "",
-                "state": state}]}})
-}
-
-fn running(uid: &str) -> (u16, Value) {
-    (200, pod(uid, json!({"running": {}})))
-}
-
-fn status(code: u16, reason: &str) -> (u16, Value) {
-    let body = json!({"kind": "Status", "apiVersion": "v1", "metadata": {},
-        "status": "Failure", "message": "SENTINEL", "reason": reason, "code": code});
-    (code, body)
-}
-
-/// A status on the connection, as the kubelet sends it.
-fn ended(code: i32) -> Vec<u8> {
-    let body = match code {
-        0 => json!({"metadata": {}, "status": "Success"}),
-        code => json!({"metadata": {}, "status": "Failure", "reason": "NonZeroExitCode",
-            "message": format!("command terminated with non-zero exit code: {code}"),
-            "details": {"causes": [{"reason": "ExitCode", "message": code.to_string()}]}}),
-    };
-    [vec![3], body.to_string().into_bytes()].concat()
-}
-
-/// Answers reads of the Pod with `pods` in turn, the last again and again.
-async fn serve(pods: Vec<(u16, Value)>, answer: Answer) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let seen: Arc<Mutex<Seen>> = Arc::default();
-    let shared = seen.clone();
-    tokio::spawn(async move {
-        let mut reads = 0;
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut head = [0; 2048];
-            let read = stream.peek(&mut head).await.unwrap();
-            if String::from_utf8_lossy(&head[..read]).contains("/exec?") {
-                tokio::spawn(exec(stream, answer.clone(), shared.clone()));
-                continue;
-            }
-            let (code, body) = &pods[reads.min(pods.len() - 1)];
-            reads += 1;
-            let _ = stream.read(&mut head).await;
-            respond(&mut stream, *code, body).await;
-        }
-    });
-    let config = kube::Config::new(format!("http://{address}").parse().unwrap());
-    let client = kube::Client::try_from(config).unwrap();
-    let (store, cluster, endpoint, revision) = support::writable();
-    Server {
-        backend: KubeBackend::with_identity(
-            client,
-            Handle::current(),
-            cluster,
-            endpoint,
-            store,
-            None,
-        ),
-        revision,
-        seen,
-    }
-}
-
-async fn respond(stream: &mut TcpStream, code: u16, body: &Value) {
-    let body = body.to_string();
-    let head = format!(
-        "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\nconnection: close\r\n\
-         content-length: {}\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all((head + &body).as_bytes()).await;
-}
-
-async fn exec(mut stream: TcpStream, answer: Answer, seen: Arc<Mutex<Seen>>) {
-    if let Answer::Refuse(code, reason) = answer {
-        let mut head = [0; 2048];
-        let read = stream.read(&mut head).await.unwrap();
-        let line = String::from_utf8_lossy(&head[..read]).into_owned();
-        let path = line.split(' ').nth(1).unwrap().to_owned();
-        seen.lock().unwrap().execs.push(path);
-        return respond(&mut stream, code, &status(code, reason).1).await;
-    }
-    if matches!(answer, Answer::Silent) {
-        return std::future::pending().await;
-    }
-    let record = seen.clone();
-    #[allow(clippy::result_large_err)] // the type is the callback's
-    let accept = move |request: &Request, mut response: Response| {
-        let path = request.uri().path_and_query().unwrap().to_string();
-        record.lock().unwrap().execs.push(path);
-        let protocol = "v5.channel.k8s.io".parse().unwrap();
-        response
-            .headers_mut()
-            .insert("sec-websocket-protocol", protocol);
-        Ok(response)
-    };
-    let socket = tokio_tungstenite::accept_hdr_async(stream, accept).await;
-    seen.lock().unwrap().open += 1;
-    let _ = play(socket.unwrap(), answer, &seen).await;
-    seen.lock().unwrap().open -= 1;
-}
-
-async fn play(
-    mut socket: WebSocketStream<TcpStream>,
-    answer: Answer,
-    seen: &Mutex<Seen>,
-) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    let mut hang_up = false;
-    match &answer {
-        Answer::Frames(frames, then) => {
-            for frame in frames {
-                socket.send(Message::binary(frame.clone())).await?;
-            }
-            hang_up = *then;
-        }
-        Answer::Dead => std::future::pending().await,
-        Answer::Flood => loop {
-            let frame = [vec![1], vec![b'y'; 32 * 1024]].concat();
-            socket.send(Message::binary(frame)).await?;
-        },
-        _ => {}
-    }
-    if hang_up {
-        return Ok(());
-    }
-    let mut line = String::new();
-    while let Some(message) = socket.next().await {
-        let frame = match message? {
-            Message::Binary(frame) => frame,
-            other => {
-                if other.is_ping() {
-                    socket.flush().await?;
-                    seen.lock().unwrap().pings += 1;
-                }
-                continue;
-            }
-        };
-        seen.lock().unwrap().frames.push(frame.to_vec());
-        if frame[0] != 0 {
-            continue;
-        }
-        let back = [&[1], &frame[1..]].concat();
-        socket.send(Message::binary(back)).await?;
-        line += &String::from_utf8_lossy(&frame[1..]);
-        if let Some(code) = line
-            .strip_suffix('\r')
-            .and_then(|l| l.strip_prefix("exit "))
-        {
-            let code = code.parse().unwrap();
-            return socket.send(Message::binary(ended(code))).await;
-        }
-    }
-    Ok(())
-}
-
-type Session = (mpsc::Sender<ExecInput>, BoxStream<'static, ExecEvent>);
-
-fn open(server: &Server) -> Session {
-    let pods = Resource {
-        group: String::new(),
-        version: "v1".into(),
-        kind: "Pod".into(),
-        singular: "pod".into(),
-        plural: "pods".into(),
-        short_names: vec![],
-        namespaced: true,
-    };
-    let request = ExecRequest {
-        pod: ObjectRef {
-            resource: pods,
-            namespace: "ns".into(),
-            name: "one".into(),
-            uid: "u1".into(),
-        },
-        container: "app".into(),
-    };
-    let (keys, input) = mpsc::channel(256);
-    (
-        keys,
-        server.backend.exec(request, server.revision.clone(), input),
-    )
-}
-
-async fn next(events: &mut BoxStream<'static, ExecEvent>) -> Option<ExecEvent> {
-    let limit = Duration::from_secs(5);
-    let event = tokio::time::timeout(limit, events.next()).await;
-    event.expect("an event in time")
-}
-
-/// Everything until the end.
-async fn all(events: &mut BoxStream<'static, ExecEvent>) -> (bool, String, ExecEnd) {
-    let (mut opened, mut text) = (false, Vec::new());
-    loop {
-        match next(events).await.expect("an end") {
-            ExecEvent::Opened => opened = true,
-            ExecEvent::Output(bytes) => text.extend(bytes),
-            ExecEvent::Ended(end) => {
-                assert_eq!(next(events).await, None, "nothing after the end");
-                return (opened, String::from_utf8(text).unwrap(), end);
-            }
-        }
-    }
-}
-
-/// Waits until `check` holds.
-async fn until(check: impl Fn() -> bool) {
-    for _ in 0..500 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("not in time");
-}
-
-fn frame(channel: u8, text: &str) -> Vec<u8> {
-    [&[channel], text.as_bytes()].concat()
-}
+use tokio::sync::Notify;
 
 #[tokio::test]
 async fn keys_sizes_and_output_pass_through() {
@@ -523,4 +262,331 @@ async fn a_dead_network_is_noticed() {
     let took = start.elapsed().as_secs();
     assert!((55..=65).contains(&took), "{took} s");
     drop(keys);
+}
+
+#[tokio::test]
+async fn holding_a_cluster_read_only_ends_an_idle_terminal_at_once() {
+    let server = serve(vec![running("u1")], Answer::Echo).await;
+    let (mut keys, mut events) = open(&server);
+    assert_eq!(next(&mut events).await, Some(ExecEvent::Opened));
+
+    server.store.hold_read_only(&server.cluster);
+    let end = tokio::time::timeout(Duration::from_millis(500), events.next())
+        .await
+        .expect("ended in time");
+    assert_eq!(
+        end,
+        Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::Restricted(
+            Restriction::Unsaved
+        ))))
+    );
+    let _ = keys.send(ExecInput::Bytes(b"x".into())).await;
+    assert_eq!(next(&mut events).await, None);
+    until(|| server.seen.lock().unwrap().open == 0).await;
+    assert!(server.seen.lock().unwrap().frames.is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_settings_lock_does_not_delay_the_end() {
+    let server = serve(vec![running("u1")], Answer::Echo).await;
+    let (keys, mut events) = open(&server);
+    assert_eq!(next(&mut events).await, Some(ExecEvent::Opened));
+    let dir = server.store.path().unwrap().parent().unwrap().to_path_buf();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("clusters.lock"))
+        .unwrap();
+    lock.lock().expect("hold lock");
+
+    assert!(server.backend.hold_read_only());
+    let save = tokio::spawn(server.backend.save_read_only());
+    let end = tokio::time::timeout(Duration::from_millis(500), events.next())
+        .await
+        .expect("ended in time");
+    assert_eq!(
+        end,
+        Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::Restricted(
+            Restriction::Unsaved
+        ))))
+    );
+    assert!(!save.is_finished());
+    drop(lock);
+    assert_eq!(save.await.unwrap(), Ok(()));
+    drop(keys);
+}
+
+#[tokio::test]
+async fn a_key_after_another_window_turned_read_only_on_is_not_sent() {
+    let server = serve(vec![running("u1")], Answer::Echo).await;
+    let (mut keys, mut events) = open(&server);
+    assert_eq!(next(&mut events).await, Some(ExecEvent::Opened));
+    let other = Store::new(server.store.path().unwrap().parent().unwrap());
+    other.turn_read_only_on(&server.cluster).unwrap();
+    keys.send(ExecInput::Bytes(b"x".into())).await.unwrap();
+    let end = next(&mut events).await;
+    assert!(
+        matches!(
+            end,
+            Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::ReadOnly(Some(
+                _
+            )))))
+        ),
+        "{end:?}"
+    );
+    until(|| server.seen.lock().unwrap().open == 0).await;
+    assert!(server.seen.lock().unwrap().frames.is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_terminal_ends_soon_after_another_window_turned_read_only_on() {
+    let server = serve(vec![running("u1")], Answer::Echo).await;
+    let (_keys, mut events) = open(&server);
+    assert_eq!(next(&mut events).await, Some(ExecEvent::Opened));
+    let other = Store::new(server.store.path().unwrap().parent().unwrap());
+    other.turn_read_only_on(&server.cluster).unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await
+        .expect("ended in time");
+    assert!(
+        matches!(
+            end,
+            Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::ReadOnly(Some(
+                _
+            )))))
+        ),
+        "{end:?}"
+    );
+    until(|| server.seen.lock().unwrap().open == 0).await;
+}
+
+#[tokio::test]
+async fn an_idle_terminal_ends_after_on_and_off_before_the_next_look() {
+    let server = serve(vec![running("u1")], Answer::Echo).await;
+    let (_keys, mut events) = open(&server);
+    assert_eq!(next(&mut events).await, Some(ExecEvent::Opened));
+    let other = Store::new(server.store.path().unwrap().parent().unwrap());
+    let identity = Identity::Known {
+        cluster: server.cluster.clone(),
+        endpoint: server.endpoint.clone(),
+    };
+    other.turn_read_only_on(&server.cluster).unwrap();
+    let seen = match other.access(None, &identity) {
+        Access::ReadOnly(seen) => seen,
+        other => panic!("expected read-only, got {other:?}"),
+    };
+    let new = match other.turn_read_only_off(None, seen.as_ref(), &identity) {
+        Ok(Access::Writable(new)) => new,
+        other => panic!("expected writable, got {other:?}"),
+    };
+    assert_ne!(new, server.revision);
+    let end = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await
+        .expect("ended in time");
+    assert_eq!(
+        end,
+        Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::Writable(new))))
+    );
+    until(|| server.seen.lock().unwrap().open == 0).await;
+    assert!(server.seen.lock().unwrap().frames.is_empty());
+}
+
+#[tokio::test]
+async fn damaged_settings_end_a_terminal_with_that_reason() {
+    let server = serve(vec![running("u1")], Answer::Silent).await;
+    let (_keys, mut events) = open(&server);
+    fs::write(server.store.path().unwrap(), b"{").unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await
+        .expect("ended in time");
+    let Some(ExecEvent::Ended(ExecEnd::ReadOnly(access))) = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(
+        access,
+        Access::Restricted(Restriction::Settings(DAMAGED_TEXT))
+    );
+    let text = end_text(&access);
+    assert!(text.contains("damaged"), "{text}");
+    assert!(!text.contains("Read-only was turned on"), "{text}");
+}
+
+#[tokio::test]
+async fn a_blocked_or_flooded_terminal_ends_too() {
+    let server = serve(vec![running("u1")], Answer::Dead).await;
+    let (mut keys, mut events) = open(&server);
+    assert_eq!(next(&mut events).await, Some(ExecEvent::Opened));
+    keys.send(ExecInput::Bytes(vec![b'x'; 16 * 1024 * 1024]))
+        .await
+        .unwrap();
+    keys.send(ExecInput::Bytes(b"y".into())).await.unwrap();
+    server.store.hold_read_only(&server.cluster);
+    let end = tokio::time::timeout(Duration::from_millis(500), events.next())
+        .await
+        .expect("ended in time");
+    assert!(
+        matches!(end, Some(ExecEvent::Ended(ExecEnd::ReadOnly(_)))),
+        "{end:?}"
+    );
+
+    let server = serve(vec![running("u1")], Answer::Flood).await;
+    let (_keys, mut events) = open(&server);
+    assert_eq_opened(&mut events).await;
+    server.store.hold_read_only(&server.cluster);
+    let end = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match events.next().await {
+                Some(ExecEvent::Ended(end)) => return end,
+                Some(_) => continue,
+                None => panic!("ended without a reason"),
+            }
+        }
+    })
+    .await
+    .expect("ended in time");
+    assert!(matches!(end, ExecEnd::ReadOnly(_)), "{end:?}");
+}
+
+async fn assert_eq_opened(events: &mut BoxStream<'static, ExecEvent>) {
+    assert_eq!(next(events).await, Some(ExecEvent::Opened));
+}
+
+#[tokio::test]
+async fn a_terminal_still_connecting_is_cancelled() {
+    let server = serve(vec![running("u1")], Answer::Silent).await;
+    let (_keys, mut events) = open(&server);
+    assert!(server.backend.hold_read_only());
+    let end = tokio::time::timeout(Duration::from_millis(500), events.next())
+        .await
+        .expect("ended in time");
+    assert_eq!(
+        end,
+        Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::Restricted(
+            Restriction::Unsaved
+        ))))
+    );
+    assert_eq!(events.next().await, None);
+}
+
+#[tokio::test]
+async fn another_process_turning_read_only_on_cancels_a_connecting_terminal() {
+    let server = serve(vec![running("u1")], Answer::Silent).await;
+    let (_keys, mut events) = open(&server);
+    let other = Store::new(server.store.path().unwrap().parent().unwrap());
+    other.turn_read_only_on(&server.cluster).unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await
+        .expect("ended in time");
+    assert!(
+        matches!(
+            end,
+            Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::ReadOnly(Some(
+                _
+            )))))
+        ),
+        "{end:?}"
+    );
+    assert_eq!(events.next().await, None);
+    assert!(server.seen.lock().unwrap().frames.is_empty());
+}
+
+#[tokio::test]
+async fn a_connecting_terminal_that_finishes_after_another_process_turned_it_on_is_not_opened() {
+    let notify = Arc::new(Notify::new());
+    let server = serve(
+        vec![running("u1"), running("u1")],
+        Answer::Stalled(notify.clone()),
+    )
+    .await;
+    let (_keys, mut events) = open(&server);
+    until(|| server.seen.lock().unwrap().stalled == 1).await;
+    let other = Store::new(server.store.path().unwrap().parent().unwrap());
+    other.turn_read_only_on(&server.cluster).unwrap();
+    notify.notify_one();
+    let end = next(&mut events).await;
+    assert!(
+        matches!(
+            end,
+            Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::ReadOnly(Some(
+                _
+            )))))
+        ),
+        "{end:?}"
+    );
+    assert_eq!(events.next().await, None);
+    until(|| server.seen.lock().unwrap().open == 0).await;
+    assert!(server.seen.lock().unwrap().frames.is_empty());
+}
+
+#[tokio::test]
+async fn another_cluster_keeps_its_terminal() {
+    let store = Store::temp();
+    let endpoint = EndpointId::new("sha256:synthetic");
+    let a = ClusterId::new("uid-a");
+    let b = ClusterId::new("uid-b");
+    let identity = |cluster: &ClusterId| Identity::Known {
+        cluster: cluster.clone(),
+        endpoint: endpoint.clone(),
+    };
+    let mut revisions = Vec::new();
+    for cluster in [&a, &b] {
+        let seen = match store.access(None, &identity(cluster)) {
+            Access::ReadOnly(seen) => seen,
+            other => panic!("expected read-only before opening, got {other:?}"),
+        };
+        let revision = match store.turn_read_only_off(None, seen.as_ref(), &identity(cluster)) {
+            Ok(Access::Writable(revision)) => revision,
+            other => panic!("expected writable, got {other:?}"),
+        };
+        revisions.push(revision);
+    }
+    let server_a = serve_with(
+        vec![running("u1")],
+        Answer::Echo,
+        store.clone(),
+        a.clone(),
+        endpoint.clone(),
+        revisions[0].clone(),
+        "a",
+    )
+    .await;
+    let server_b = serve_with(
+        vec![running("u1")],
+        Answer::Echo,
+        store.clone(),
+        b.clone(),
+        endpoint.clone(),
+        revisions[1].clone(),
+        "b",
+    )
+    .await;
+    let (_keys_a, mut events_a) = open(&server_a);
+    let (mut keys_b, mut events_b) = open(&server_b);
+    assert_eq!(next(&mut events_a).await, Some(ExecEvent::Opened));
+    assert_eq!(next(&mut events_b).await, Some(ExecEvent::Opened));
+
+    store.turn_read_only_on(&a).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        matches!(
+            next(&mut events_a).await,
+            Some(ExecEvent::Ended(ExecEnd::ReadOnly(Access::ReadOnly(Some(
+                _
+            )))))
+        ),
+        "the cluster that was turned read-only ends"
+    );
+    keys_b
+        .send(ExecInput::Bytes(b"echo hi\r".into()))
+        .await
+        .unwrap();
+    let mut back = Vec::new();
+    while !String::from_utf8_lossy(&back).contains("hi") {
+        match next(&mut events_b).await {
+            Some(ExecEvent::Output(bytes)) => back.extend(bytes),
+            event => panic!("{event:?}"),
+        }
+    }
 }

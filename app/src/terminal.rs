@@ -24,7 +24,7 @@ use kybernetra::health::Level;
 use kybernetra::logs::{Container, LogEnd};
 use kybernetra::topology::ObjectRef;
 use kybernetra_cluster::Backend;
-use kybernetra_cluster::policy::refusal;
+use kybernetra_cluster::policy::{ended, refusal};
 use kybernetra_cluster::settings::Store;
 use kybernetra_terminal::{Cell, CellPx, Key, Mods, Point, Rgb, Row, Screen, Scroll, Terminal};
 
@@ -244,6 +244,8 @@ pub struct TerminalView {
     store: Store,
     /// What this terminal may do, as last read.
     access: Access,
+    /// Whether the session opened in this run.
+    opened: bool,
     /// The revision this connection began under; `None` before a new start.
     revision: Option<Revision>,
     state: State,
@@ -304,6 +306,7 @@ impl TerminalView {
             backend,
             store,
             access: Access::Checking,
+            opened: false,
             revision: Some(revision),
             state: State::Connecting,
             term: new_terminal(80, 24),
@@ -329,6 +332,7 @@ impl TerminalView {
     /// Opens a session in the same container of the same Pod.
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.state = State::Connecting;
+        self.opened = false;
         self.last_sent = None;
         (self.told, self.notice) = (None, None);
         (self.asked, self.leaving) = (None, None);
@@ -408,6 +412,7 @@ impl TerminalView {
                     let (columns, rows) = self.term.size();
                     self.term = new_terminal(columns, rows);
                     self.drag = None;
+                    self.opened = true;
                     self.state = State::Open;
                     self.tell_size();
                 }
@@ -713,7 +718,12 @@ impl TerminalView {
         match &self.state {
             State::Connecting => "Connecting\u{2026}".into(),
             State::Ended(ExecEnd::ReadOnly(_)) => {
-                format!("{} Enter tries again.", refusal(&self.access))
+                let why = if self.opened {
+                    ended(&self.access)
+                } else {
+                    refusal(&self.access)
+                };
+                format!("{why} Enter tries again.")
             }
             State::Ended(end) => end_text(end),
             State::Open if back > 0 => {

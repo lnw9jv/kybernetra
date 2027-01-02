@@ -164,8 +164,14 @@ context in the sidebar and as a short badge in the top bar of YAML, logs and
 terminals. A preview build made with the `read-only` feature is always
 read-only, whatever the settings say.
 
-A terminal opened before read-only was turned on keeps taking keys until it is
-closed, as ending its shell is #32's work; it has no read-only button yet.
+Turning read-only on asks first: press the button or Cmd-L twice, except `Save
+read-only` for a change already held. The first press says that it ends every
+open terminal of that cluster, in every window, and that what runs in them may
+go on. After the second press it ends every open terminal of that cluster, in
+every window, at once or within a second; the screen stays. An edit keeps its
+draft but needs a new review; a change already sent cannot be taken back. If
+the setting could not be saved it holds only in this window, which says so and
+offers `Save read-only`.
 
 Nodes are cluster-wide, so their table needs a ClusterRole. The Pods column also
 needs to list Pods in all namespaces, and shows a dash without it:
@@ -194,6 +200,8 @@ are.
 - Columns that `kubectl get` shows only with `-o wide` are left out. In a narrow
   window, so are those there is no room for.
 - The Pods of a node are counted every 30 seconds, without those that have finished.
+- The demo's synthetic terminal has no one-second check: if another window turns
+  read-only on, an idle demo terminal ends only on its next key.
 - The table lists up to ten namespaces, or all of them. The choice is forgotten when
   the app closes.
 - Relationships are read for Deployments, ReplicaSets, Pods and Services. They

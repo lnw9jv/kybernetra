@@ -18,7 +18,7 @@ use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::LogEnd;
 use kybernetra::session::Failure;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::classify;
 use super::logs::{LIMIT, get, status_of};
@@ -42,6 +42,9 @@ const MAX_FRAME: usize = 32 * 1024;
 /// connection that was quiet for 50 seconds, and a network may die unnoticed.
 const PING: Duration = Duration::from_secs(5);
 const SILENCE: Duration = Duration::from_secs(60);
+/// How often a terminal that is idle looks at the settings file, for a change
+/// another process made.
+const LOOK: Duration = Duration::from_secs(1);
 const UPGRADE_TEXT: &str =
     "the server did not open a terminal connection; a proxy may be in the way";
 
@@ -56,7 +59,11 @@ pub async fn run(
     policy: Policy,
 ) {
     let end = tokio::select! {
+        biased;
         _ = tx.closed() => return,
+        access = policy.revoked(&revision, || tokio::time::sleep(LOOK)) => {
+            ExecEnd::ReadOnly(access)
+        }
         end = session(&client, &request, &revision, input, &tx, &policy) => end.unwrap_or_else(|end| end),
     };
     let _ = tx.send(ExecEvent::Ended(end)).await;
@@ -125,11 +132,14 @@ async fn session(
     // Nothing is sent or shown until the name is known to still mean this Pod.
     // Its shell may be over by now, which its own status tells better.
     get(&api, pod).await.map_err(end_of)?;
+    if let Err(access) = policy.still(revision) {
+        return Err(ExecEnd::ReadOnly(access));
+    }
     if tx.send(ExecEvent::Opened).await.is_err() {
         return Ok(ExecEnd::Lost); // nobody is listening any more
     }
     let mut typed = false;
-    match relay(connection, input, &mut typed, tx).await? {
+    match relay(connection, input, &mut typed, tx, policy, revision).await? {
         Some(status) => Ok(exit(&status, typed)),
         // The connection ended without a word. Perhaps the Pod knows why.
         None => {
@@ -149,6 +159,8 @@ async fn relay(
     mut input: input::Receiver<ExecInput>,
     typed: &mut bool,
     tx: &mpsc::Sender<ExecEvent>,
+    policy: &Policy,
+    revision: &Revision,
 ) -> Result<Option<Status>, ExecEnd> {
     let (mut to, mut from) = connection.into_stream().split();
     let reading = async {
@@ -180,7 +192,7 @@ async fn relay(
             let input = tokio::select! {
                 Some(input) = input.next() => input,
                 _ = ping.tick() => {
-                    to.send(Message::Ping(Default::default())).await?;
+                    to.send(Message::Ping(Default::default())).await.map_err(|_| None)?;
                     continue;
                 }
             };
@@ -188,24 +200,35 @@ async fn relay(
                 ExecInput::Bytes(bytes) => {
                     *typed = true;
                     for part in bytes.chunks(MAX_FRAME) {
-                        to.send(frame(INPUT, part)).await?;
+                        if let Err(access) = policy.still(revision) {
+                            return Err(Some(ExecEnd::ReadOnly(access)));
+                        }
+                        to.send(frame(INPUT, part)).await.map_err(|_| None)?;
                     }
                 }
                 ExecInput::Resize { columns, rows } => {
+                    if let Err(access) = policy.still(revision) {
+                        return Err(Some(ExecEnd::ReadOnly(access)));
+                    }
                     let size = json!({"Width": columns, "Height": rows}).to_string();
-                    to.send(frame(RESIZE, size.as_bytes())).await?;
+                    to.send(frame(RESIZE, size.as_bytes()))
+                        .await
+                        .map_err(|_| None)?;
                 }
             }
         }
     };
     let writing = async {
         // Only the other side tells the end, and why.
-        let _: Result<Infallible, tungstenite::Error> = writing.await;
-        std::future::pending::<Infallible>().await
+        let result: Result<Infallible, Option<ExecEnd>> = writing.await;
+        match result {
+            Err(Some(end)) => Err(end),
+            _ => std::future::pending().await,
+        }
     };
     tokio::select! {
         status = reading => status,
-        never = writing => match never {},
+        end = writing => end,
     }
 }
 

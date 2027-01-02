@@ -395,6 +395,165 @@ fn version_1_is_stable() {
 }
 
 #[test]
+fn holding_a_cluster_is_immediate_and_writes_nothing() {
+    let (dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    let revision = open(&store, &a);
+    let cluster = ClusterId::new("uid-a");
+    let bytes = fs::read(file(&dir)).unwrap();
+    let other = Store::new(dir.path());
+
+    store.hold_read_only(&cluster);
+    assert_eq!(
+        store.check(None, &a),
+        Access::Restricted(Restriction::Unsaved)
+    );
+    assert_eq!(other.access(None, &a), Access::Writable(revision));
+    assert_eq!(fs::read(file(&dir)).unwrap(), bytes);
+
+    assert_eq!(store.save_read_only(&cluster), Ok(()));
+    assert!(matches!(store.access(None, &a), Access::ReadOnly(Some(_))));
+    assert_eq!(store.access(None, &a), other.access(None, &a));
+}
+
+#[test]
+fn while_it_waits_to_be_saved_it_is_read_only_here() {
+    let (dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    let revision = open(&store, &a);
+    let cluster = ClusterId::new("uid-a");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_file(&dir))
+        .unwrap();
+    held.lock().expect("hold lock");
+    let other = Store::new(dir.path());
+
+    let saving = {
+        let store = store.clone();
+        let cluster = cluster.clone();
+        thread::spawn(move || store.turn_read_only_on(&cluster))
+    };
+    let start = Instant::now();
+    loop {
+        if store.check(None, &a) == Access::Restricted(Restriction::Unsaved) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "not held in time"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(other.access(None, &a), Access::Writable(revision));
+
+    drop(held);
+    assert_eq!(saving.join().expect("saving thread"), Ok(()));
+    assert!(matches!(store.access(None, &a), Access::ReadOnly(Some(_))));
+    assert_eq!(store.access(None, &a), other.access(None, &a));
+}
+
+#[test]
+fn a_change_that_was_not_saved_still_holds_here() {
+    let (dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    let b = known("uid-b", "sha256:two");
+    let first = open(&store, &a);
+    let b_revision = open(&store, &b);
+    let cluster = ClusterId::new("uid-a");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_file(&dir))
+        .unwrap();
+    held.lock().expect("hold lock");
+    let other = Store::new(dir.path());
+    let bytes = fs::read(file(&dir)).unwrap();
+
+    assert_eq!(store.turn_read_only_on(&cluster), Err(UNSAVED_TEXT));
+    assert_eq!(
+        store.access(None, &a),
+        Access::Restricted(Restriction::Unsaved)
+    );
+    assert_eq!(other.access(None, &a), Access::Writable(first.clone()));
+    assert_eq!(
+        store.turn_read_only_off(None, Some(&first), &a),
+        Ok(Access::Restricted(Restriction::Unsaved))
+    );
+    assert_eq!(fs::read(file(&dir)).unwrap(), bytes);
+    assert_eq!(other.access(None, &b), Access::Writable(b_revision));
+
+    drop(held);
+    assert_eq!(store.turn_read_only_on(&cluster), Ok(()));
+    let read_only = seen(&store, &a);
+    assert_eq!(
+        other.access(None, &a),
+        Access::ReadOnly(Some(read_only.clone()))
+    );
+    let second = turn_off(&store, &a, Some(&read_only));
+    assert_ne!(second, first);
+    assert_eq!(other.access(None, &a), Access::Writable(second));
+}
+
+#[test]
+fn a_cluster_turned_off_is_no_longer_held() {
+    let (dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    open(&store, &a);
+    let cluster = ClusterId::new("uid-a");
+    fs::remove_file(lock_file(&dir)).unwrap();
+    fs::create_dir(lock_file(&dir)).unwrap();
+    assert_eq!(store.turn_read_only_on(&cluster), Err(UNSAVED_TEXT));
+    assert_eq!(
+        store.access(None, &a),
+        Access::Restricted(Restriction::Unsaved)
+    );
+    fs::remove_dir(lock_file(&dir)).unwrap();
+
+    let other = Store::new(dir.path());
+    assert_eq!(other.turn_read_only_on(&cluster), Ok(()));
+    let read_only = seen(&store, &a);
+    assert!(matches!(
+        store.turn_read_only_off(None, Some(&read_only), &a),
+        Ok(Access::Writable(_))
+    ));
+    assert!(matches!(store.access(None, &a), Access::Writable(_)));
+
+    assert_eq!(other.turn_read_only_on(&cluster), Ok(()));
+    assert!(matches!(store.access(None, &a), Access::ReadOnly(Some(_))));
+}
+
+#[test]
+fn confirming_while_held_is_not_writable() {
+    let (_dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    let b_one = known("uid-b", "sha256:one");
+    let b_two = known("uid-b", "sha256:two");
+    let dev = origin("dev");
+    open(&store, &b_one);
+    assert_eq!(store.access(Some(&dev), &a), Access::ReadOnly(None));
+    store.hold_read_only(&ClusterId::new("uid-b"));
+
+    assert_eq!(
+        store.confirm_cluster(&dev, &ClusterId::new("uid-a"), &b_one),
+        Ok(Access::Restricted(Restriction::Unsaved))
+    );
+    assert_eq!(
+        store.confirm_endpoint(None, &b_two),
+        Ok(Access::Restricted(Restriction::Unsaved))
+    );
+    assert_eq!(
+        store.check(None, &b_two),
+        Access::Restricted(Restriction::Unsaved)
+    );
+}
+
+#[test]
 fn a_lock_that_is_never_released_fails_the_change() {
     let (dir, store) = store();
     let a = known("uid-a", "sha256:one");
@@ -416,8 +575,15 @@ fn a_lock_that_is_never_released_fails_the_change() {
     assert!(start.elapsed() < Duration::from_secs(10));
 
     let start = Instant::now();
-    assert_eq!(store.access(None, &a), Access::Writable(revision));
+    assert_eq!(
+        store.access(None, &a),
+        Access::Restricted(Restriction::Unsaved)
+    );
     assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        Store::new(dir.path()).access(None, &a),
+        Access::Writable(revision)
+    );
 }
 
 #[test]
@@ -445,7 +611,14 @@ fn settings_that_cannot_be_locked_open_nothing() {
     assert!(start.elapsed() < Duration::from_secs(1));
 
     fs::remove_dir(lock_file(&dir)).unwrap();
-    assert_eq!(store.access(None, &a), Access::Writable(revision));
+    assert_eq!(
+        store.access(None, &a),
+        Access::Restricted(Restriction::Unsaved)
+    );
+    assert_eq!(
+        Store::new(dir.path()).access(None, &a),
+        Access::Writable(revision)
+    );
 }
 
 #[cfg(unix)]
@@ -489,6 +662,7 @@ fn a_failure_after_the_replacement_is_not_called_unsaved() {
         store.turn_read_only_on(&ClusterId::new("uid-a")),
         Err(UNSURE_TEXT)
     );
+    assert!(matches!(store.access(None, &a), Access::ReadOnly(Some(_))));
     assert!(matches!(other.access(None, &a), Access::ReadOnly(Some(_))));
 }
 

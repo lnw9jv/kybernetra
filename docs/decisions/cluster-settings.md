@@ -130,7 +130,21 @@ Issue #29 adds `Access::Checking`, `Restriction::Build`, the
 `kybernetra_cluster::policy` module, `Store::check` (a read that never waits for
 the lock, never records a first visit, and refuses a context with no history
 yet with `UNRECORDED_TEXT`) and the backend checks. Issue #32 adds the 1 s
-reading, per-input checks and the in-process `UNSAVED_TEXT` rule.
+reading, per-input checks and the in-process rule. `Restriction::Unsaved` is a
+cluster held read-only in this process while the file does not say so; it says
+other windows and the next start do not know, and offers `Save read-only`.
+`Store::hold_read_only` changes only the in-memory set (`Store.held`) and is
+safe on the UI thread; `Store::save_read_only` writes the file on the blocking
+pool and clears the hold on `Ok` or `UNSURE_TEXT`, leaving it on any other
+error. `Store::check` checks the hold before reading, again after reading, and
+again after `can_share_lock`, immediately before answering `Writable`.
+`turn_read_only_off` refuses with `Unsaved` only while the file still says
+`Writable`, and clears the hold once the file changes. `Policy::revoked` looks
+whenever this process turns read-only on and once a second, and `exec::run`
+ends its session when it returns; `relay` checks `still` before each input
+frame and `dry_run` after the answer. The app asks twice before turning
+read-only on, holds synchronously on the second press, withdraws a review when
+the revision changes, and keeps only the draft in `Asking`.
 
 ## Known limits
 

@@ -597,3 +597,89 @@ async fn after_closing_by_mouse_cmd_w_counts(cx: &mut TestAppContext) {
     keys(&mut cx, "cmd-w");
     assert!(shell.read_with(&cx, |s, _| s.session().detail().is_none()));
 }
+
+#[gpui_kit::test]
+async fn turning_on_ends_every_terminal_of_the_cluster_and_no_other(cx: &mut TestAppContext) {
+    let (contexts, connector) = mock::demo();
+    let clusters = [0, 1].map(|ix| connector.cluster(&contexts[ix]).unwrap());
+    clusters.iter().for_each(MockCluster::record_exec_input);
+    clusters[1].set_identity(mock::demo_identity("staging"));
+    clusters[1].delay(Default::default());
+    let store = common::writable_demo_store();
+    let (shell, mut cx) = common::open_with_store(cx, contexts, Arc::new(connector), store).await;
+    keys(&mut cx, "enter");
+    go_to_pod(&mut cx, 2);
+    keys(&mut cx, "t cmd-1 cmd-k down enter");
+    go_to_pod(&mut cx, 1);
+    keys(&mut cx, "t");
+    assert_eq!(shown(&shell, &cx), 2);
+
+    keys(&mut cx, "cmd-1");
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(
+        shell.read_with(&cx, |s, _| s.access().clone()),
+        kybernetra::cluster::Access::Writable(_)
+    ));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(
+        shell.read_with(&cx, |s, _| s.access().clone()),
+        kybernetra::cluster::Access::ReadOnly(Some(_))
+    ));
+
+    let ended = "Read-only was turned on. This terminal ended; what ran may still be running. Enter tries again.";
+    let (labels, _) = tabs(&shell, &cx);
+    assert!(labels[1].contains("ended, "), "{:?}", labels);
+    assert!(labels[2].contains("ended, "), "{:?}", labels);
+    keys(&mut cx, "cmd-2");
+    let (_, status, screen) = terminal(&shell, &mut cx);
+    assert_eq!(status, ended);
+    assert!(screen.contains("Synthetic shell"), "{screen}");
+    keys(&mut cx, "cmd-3");
+    let (_, status, screen) = terminal(&shell, &mut cx);
+    assert_eq!(status, ended);
+    assert!(screen.contains("Synthetic shell"), "{screen}");
+    assert_eq!(typed(&clusters[0], 0), "");
+    assert_eq!(typed(&clusters[1], 0), "");
+
+    // Turning it off leaves them ended and opens nothing.
+    keys(&mut cx, "cmd-1 cmd-l");
+    assert!(matches!(
+        shell.read_with(&cx, |s, _| s.access().clone()),
+        kybernetra::cluster::Access::Writable(_)
+    ));
+    assert_eq!(clusters[0].exec_requests().len(), 1);
+    assert_eq!(clusters[1].exec_requests().len(), 1);
+    keys(&mut cx, "cmd-2");
+    assert!(terminal(&shell, &mut cx).1.contains("ended"));
+
+    // Enter opens one again.
+    keys(&mut cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(clusters[0].exec_requests().len(), 2);
+    assert_eq!(clusters[1].exec_requests().len(), 1);
+}
+
+#[gpui_kit::test]
+async fn another_cluster_keeps_its_terminals(cx: &mut TestAppContext) {
+    let (shell, mut cx, [staging, slow]) = two(cx).await;
+    keys(&mut cx, "cmd-1");
+    keys(&mut cx, "cmd-l");
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(
+        shell.read_with(&cx, |s, _| s.access().clone()),
+        kybernetra::cluster::Access::ReadOnly(Some(_))
+    ));
+
+    keys(&mut cx, "cmd-2");
+    cx.simulate_input("a");
+    cx.run_until_parked();
+    assert_eq!(typed(&staging, 0), "a");
+    assert!(!terminal(&shell, &mut cx).1.contains("ended"));
+    keys(&mut cx, "cmd-3");
+    assert!(
+        terminal(&shell, &mut cx)
+            .1
+            .contains("Read-only was turned on.")
+    );
+    assert_eq!(typed(&slow, 0), "");
+}

@@ -2,6 +2,8 @@
 //! cluster identity the connection read, plus the words for what it allows.
 //! Blocking file I/O: never call on the UI thread.
 
+use std::future::Future;
+
 use kybernetra::cluster::{Access, ClusterId, Identity, Origin, Restriction, Revision};
 
 use crate::UNKNOWN_TEXT;
@@ -16,6 +18,7 @@ pub enum Remedy {
     ConfirmEndpoint,
     TurnReadOnlyOff { seen: Option<Revision> },
     TurnReadOnlyOn,
+    SaveReadOnly,
 }
 
 impl Remedy {
@@ -26,6 +29,7 @@ impl Remedy {
             Remedy::ConfirmEndpoint => "Confirm the new endpoint",
             Remedy::TurnReadOnlyOff { .. } => "Turn off read-only",
             Remedy::TurnReadOnlyOn => "Turn read-only on",
+            Remedy::SaveReadOnly => "Save read-only",
         }
     }
 }
@@ -86,6 +90,12 @@ pub fn describe(access: &Access) -> Words {
             "Read-only. This cluster is reached through a new address or certificate.".into(),
             Some(Remedy::ConfirmEndpoint),
         ),
+        Access::Restricted(Restriction::Unsaved) => (
+            "Read-only in this window. Until that is saved, other windows and the next start \
+             do not know."
+                .into(),
+            Some(Remedy::SaveReadOnly),
+        ),
         Access::Restricted(Restriction::Build) => {
             ("This build of Kybernetra is read-only.".into(), None)
         }
@@ -128,6 +138,18 @@ pub fn refusal(access: &Access) -> String {
         }
         other => describe(other).text,
     }
+}
+
+/// Why an open terminal ended.
+pub fn ended(access: &Access) -> String {
+    let why = match access {
+        Access::ReadOnly(Some(_)) | Access::Restricted(Restriction::Unsaved) => {
+            "Read-only was turned on.".to_owned()
+        }
+        Access::Writable(_) => "This cluster's read-only setting changed.".to_owned(),
+        other => describe(other).text,
+    };
+    format!("{why} This terminal ended; what ran may still be running.")
 }
 
 /// One connection's policy: the settings file, the context's origin and the
@@ -175,10 +197,42 @@ impl Policy {
         }
     }
 
-    pub fn turn_read_only_on(&self) -> Result<(), &'static str> {
+    /// Holds the cluster read-only in this process: memory only, no file I/O.
+    /// `false` when this connection cannot say which cluster it is.
+    pub fn hold_read_only(&self) -> bool {
+        match &self.identity {
+            Identity::Unclear(_) => false,
+            Identity::Known { cluster, .. } => {
+                self.store.hold_read_only(cluster);
+                true
+            }
+        }
+    }
+
+    /// Writes the setting to the file. Blocking: call on the blocking pool.
+    pub fn save_read_only(&self) -> Result<(), &'static str> {
         match &self.identity {
             Identity::Unclear(_) => Ok(()),
-            Identity::Known { cluster, .. } => self.store.turn_read_only_on(cluster),
+            Identity::Known { cluster, .. } => self.store.save_read_only(cluster),
+        }
+    }
+
+    /// Waits until `revision` no longer allows writing, and returns what holds
+    /// then. Looks whenever this process turns read-only on, and when `again` is over.
+    pub(crate) async fn revoked<F: Future<Output = ()>>(
+        &self,
+        revision: &Revision,
+        again: impl Fn() -> F,
+    ) -> Access {
+        let mut changes = self.store.changes();
+        loop {
+            if let Err(access) = self.still(revision) {
+                return access;
+            }
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = again() => {}
+            }
         }
     }
 

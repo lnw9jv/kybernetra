@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, ZonedDateTime};
 use kybernetra::catalog::{Resource, suggestion_labels};
-use kybernetra::cluster::Access;
+use kybernetra::cluster::{Access, Restriction, Revision};
 use kybernetra::health::{Level, age};
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogRequest};
 use kybernetra::manifest::{ApplyError, DraftError};
@@ -35,7 +35,7 @@ use kybernetra::session::{
     Ticket, Trouble, WatchUpdate, Why,
 };
 use kybernetra::topology::{Kind, ObjectRef, Relation};
-use kybernetra_cluster::policy::{describe, refusal};
+use kybernetra_cluster::policy::{Remedy, describe, refusal};
 use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{
     Backend, Connector, ContextEntry, ContextId, Discovery, Source, watch_together,
@@ -484,8 +484,12 @@ pub struct Shell {
     store: Store,
     /// What the last policy change had to say.
     policy_notice: Option<String>,
+    /// The revision a first press asked to turn read-only on under.
+    policy_asked: Option<Revision>,
     /// The read or the policy change that is running.
     access_task: Option<Task<()>>,
+    /// Looks at the access once a second while a draft is open.
+    look_task: Option<Task<()>>,
     /// Dropping a task cancels its request, so switching away releases it.
     catalog_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
@@ -668,6 +672,9 @@ impl Shell {
             let escape = event.keystroke.key == "escape";
             let asks = event.keystroke.key == "?" || event.keystroke.key == "/";
             let held = shell.update(cx, |shell, cx| {
+                if escape {
+                    shell.clear_policy_asked(cx);
+                }
                 if shell.quitting.take().is_some() {
                     cx.notify();
                 }
@@ -743,7 +750,9 @@ impl Shell {
             access: Access::Checking,
             store,
             policy_notice: None,
+            policy_asked: None,
             access_task: None,
+            look_task: None,
             catalog_task: None,
             list_task: None,
             detail_task: None,
@@ -1066,7 +1075,7 @@ impl Shell {
         self.selected = Some(entry.id());
         self.reset_tools(cx);
         self.highlight = Some(index);
-        self.connect(entry, ticket, cx);
+        self.connect(entry, ticket, window, cx);
         // The selector is about to disappear and the table is where the arrows
         // belong; without this, Up/Down and Enter would be dead.
         self.table_focus.focus(window, cx);
@@ -1097,7 +1106,7 @@ impl Shell {
             || self.logs.is_some()
             || self.yaml.is_some()
             || self.picking.is_some();
-        self.connect(entry, ticket, cx);
+        self.connect(entry, ticket, window, cx);
         if lost_focus {
             self.table_focus.focus(window, cx);
         }
@@ -1493,7 +1502,9 @@ impl Shell {
         self.backend = None;
         self.access = Access::Checking;
         self.policy_notice = None;
+        self.policy_asked = None;
         self.access_task = None;
+        self.look_task = None;
         self.picker = None;
         self.context_menu = None;
         self.namespace_menu = None;
@@ -1509,22 +1520,28 @@ impl Shell {
     }
 
     /// Cancels what ran for any earlier choice, then connects and discovers.
-    fn connect(&mut self, entry: ContextEntry, ticket: Ticket, cx: &mut Context<Self>) {
+    fn connect(
+        &mut self,
+        entry: ContextEntry,
+        ticket: Ticket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.release_context();
 
         #[cfg(feature = "baseline")]
         self.baseline.connects();
         let connector = self.connector.clone();
         let store = self.store.clone();
-        self.catalog_task = Some(cx.spawn(async move |this, cx| {
+        self.catalog_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result: Result<Discovery, Failure> = match connector.connect(&entry, store).await {
                 Ok(backend) => {
                     let kept = backend.clone();
                     let namespace = backend.namespace();
                     if this
-                        .update(cx, |this, cx| {
+                        .update_in(cx, |this, window, cx| {
                             this.backend = Some(kept);
-                            this.read_access(cx);
+                            this.read_access(window, cx);
                             // The file may have changed since the list was made.
                             if let Some(namespace) = namespace {
                                 this.session.set_namespace(ticket, &namespace);
@@ -1551,61 +1568,159 @@ impl Shell {
         cx.notify();
     }
 
+    /// The one place for an access that was read or set. Returns whether a
+    /// review was withdrawn.
+    pub(crate) fn set_access(
+        &mut self,
+        access: Access,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let same = matches!(
+            (&self.access, &access),
+            (Access::Writable(was), Access::Writable(now)) if was == now
+        );
+        let changed = self.access != access;
+        self.access = access;
+        let withdrawn = self
+            .yaml
+            .as_mut()
+            .is_some_and(|pane| pane.access_changed(&self.access));
+        if !same {
+            self.clear_policy_asked(cx);
+        }
+        if withdrawn {
+            self.focus_yaml(window, cx);
+        }
+        if changed || withdrawn {
+            cx.notify();
+        }
+        withdrawn
+    }
+
+    /// Clears a pending confirmation to turn read-only on and its warning.
+    fn clear_policy_asked(&mut self, cx: &mut Context<Self>) {
+        let asked = self.policy_asked.take().is_some();
+        let warned = self.policy_notice.as_deref() == Some(policy::TURN_ON_WARNING);
+        if warned {
+            self.policy_notice = None;
+        }
+        if let Some(pane) = &mut self.yaml {
+            pane.clear_turn_on_warning();
+        }
+        if asked || warned {
+            cx.notify();
+        }
+    }
+
     /// Reads what the active connection may do, unless a read or a change is
     /// already running.
-    fn read_access(&mut self, cx: &mut Context<Self>) {
+    fn read_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.access_task.is_some() {
             return;
         }
+        self.replace_access_read(window, cx);
+    }
+
+    /// Replaces whatever access read or change is running with a fresh read.
+    fn replace_access_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let access = cx
                 .background_spawn({
                     let backend = backend.clone();
                     async move { backend.access().await }
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this
                     .backend
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &backend))
                 {
-                    this.access = access;
+                    this.set_access(access, window, cx);
                 }
                 this.access_task = None;
-                cx.notify();
             });
         });
         self.access_task = Some(task);
     }
 
-    /// Runs the one action the current access offers, if any.
-    fn policy_action(&mut self, cx: &mut Context<Self>) {
+    /// Runs the one action the current access offers, if any. Turning
+    /// read-only on is asked twice; the second press holds at once.
+    fn policy_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
         let Some(remedy) = describe(&self.access).remedy else {
             return;
         };
-        let task = cx.spawn(async move |this, cx| {
+        let asked = self.policy_asked.take();
+        // Only a warning on screen right now counts as the first press.
+        let warned = match &self.yaml {
+            Some(pane) => pane.says(policy::TURN_ON_WARNING),
+            None => self.policy_notice.as_deref() == Some(policy::TURN_ON_WARNING),
+        };
+        let confirmed = matches!(&remedy, Remedy::TurnReadOnlyOn)
+            && warned
+            && matches!(
+                (&self.access, &asked),
+                (Access::Writable(revision), Some(asked)) if revision == asked
+            );
+        self.clear_policy_asked(cx);
+        if let Remedy::TurnReadOnlyOn = remedy {
+            let Access::Writable(revision) = &self.access else {
+                return;
+            };
+            if !confirmed {
+                self.policy_asked = Some(revision.clone());
+                self.policy_notice = Some(policy::TURN_ON_WARNING.to_owned());
+                if let Some(pane) = &mut self.yaml {
+                    pane.policy_changed(Some(policy::TURN_ON_WARNING.to_owned()));
+                }
+                cx.notify();
+                return;
+            }
+            // The cluster is held before any background work starts.
+            if !backend.hold_read_only() {
+                self.replace_access_read(window, cx);
+                return;
+            }
+            self.set_access(Access::Restricted(Restriction::Unsaved), window, cx);
+            self.start_policy_action(backend, remedy, window, cx);
+            return;
+        }
+        self.start_policy_action(backend, remedy, window, cx);
+    }
+
+    /// Runs `remedy` on the background executor and applies its result.
+    fn start_policy_action(
+        &mut self,
+        backend: Arc<dyn Backend>,
+        remedy: Remedy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let (notice, access) = cx
                 .background_spawn({
                     let backend = backend.clone();
                     async move { policy::act(backend, remedy).await }
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this
                     .backend
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &backend))
                 {
-                    this.access = access;
+                    let withdrawn = this.set_access(access, window, cx);
                     this.policy_notice = notice.clone();
-                    if let Some(pane) = &mut this.yaml {
+                    if (notice.is_some() || !withdrawn)
+                        && let Some(pane) = &mut this.yaml
+                    {
                         pane.policy_changed(notice);
                     }
                 }
@@ -1616,11 +1731,11 @@ impl Shell {
         self.access_task = Some(task);
     }
 
-    fn change_policy(&mut self, _: &ChangePolicy, _: &mut Window, cx: &mut Context<Self>) {
+    fn change_policy(&mut self, _: &ChangePolicy, window: &mut Window, cx: &mut Context<Self>) {
         if self.held.replace('l') == Some('l') {
             return;
         }
-        self.policy_action(cx);
+        self.policy_action(window, cx);
     }
 
     fn apply_catalog(
@@ -2273,7 +2388,7 @@ impl Shell {
             .map_or_else(String::new, |target| target.context.clone());
         self.logs = Some(LogPane::new(context, pod));
         self.logs_focus.focus(window, cx);
-        self.read_access(cx);
+        self.read_access(window, cx);
         self.list_containers(cx);
     }
 
@@ -2436,7 +2551,7 @@ impl Shell {
     ) {
         if matches!(event, TerminalEvent::Refused) {
             // The terminal read a newer access than the shell holds.
-            self.read_access(cx);
+            self.read_access(window, cx);
             return;
         }
         // Closing shows the tab first, so this one's shell ended by itself. What
@@ -2824,7 +2939,7 @@ impl Shell {
             return;
         };
         self.yaml = Some(YamlPane::new(target.context.clone(), object, from_details));
-        self.read_access(cx);
+        self.read_access(window, cx);
         self.read_yaml(window, cx);
     }
 
@@ -2944,6 +3059,39 @@ impl Shell {
             pane.edit(&self.access, &self.store, cx);
         }
         self.focus_yaml(window, cx);
+        if self.look_task.is_none()
+            && self
+                .yaml
+                .as_ref()
+                .is_some_and(|pane| pane.stage() != Stage::View)
+        {
+            self.start_look(window, cx);
+        }
+    }
+
+    /// Looks at the access once a second while a draft is open.
+    fn start_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let looking = this.update_in(cx, |this, window, cx| {
+                    if this
+                        .yaml
+                        .as_ref()
+                        .is_none_or(|pane| pane.stage() == Stage::View)
+                    {
+                        this.look_task = None;
+                        return false;
+                    }
+                    this.read_access(window, cx);
+                    true
+                });
+                if !matches!(looking, Ok(true)) {
+                    return;
+                }
+            }
+        });
+        self.look_task = Some(task);
     }
 
     pub(crate) fn yaml_review(
@@ -2972,11 +3120,15 @@ impl Shell {
         pane.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = review.await;
             this.update_in(cx, |this, window, cx| {
+                let refused = match &result {
+                    Err(DraftError::ReadOnly(access)) => Some(access.clone()),
+                    _ => None,
+                };
                 if let Some(pane) = &mut this.yaml {
-                    if let Err(DraftError::ReadOnly(access)) = &result {
-                        this.access = access.clone();
-                    }
                     pane.reviewed(result, cx);
+                }
+                if let Some(access) = refused {
+                    this.set_access(access, window, cx);
                 }
                 this.focus_yaml(window, cx);
             })
@@ -3011,11 +3163,15 @@ impl Shell {
         pane.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = apply.await;
             this.update_in(cx, |this, window, cx| {
+                let refused = match &result {
+                    Err(ApplyError::Draft(DraftError::ReadOnly(access))) => Some(access.clone()),
+                    _ => None,
+                };
                 if let Some(pane) = &mut this.yaml {
-                    if let Err(ApplyError::Draft(DraftError::ReadOnly(access))) = &result {
-                        this.access = access.clone();
-                    }
                     pane.applied(result, window, cx);
+                }
+                if let Some(access) = refused {
+                    this.set_access(access, window, cx);
                 }
                 this.focus_yaml(window, cx);
             })
@@ -3407,7 +3563,8 @@ impl Shell {
         });
         let policy_action =
             policy::action("sidebar-policy-action", &self.access, cx).map(|button| {
-                button.on_click(cx.listener(once(|this, _window, cx| this.policy_action(cx))))
+                button
+                    .on_click(cx.listener(once(|this, window, cx| this.policy_action(window, cx))))
             });
         let policy_block = self.backend.is_some().then(|| {
             policy::block(
@@ -4207,9 +4364,9 @@ impl Render for Shell {
                 .is_some_and(|pane| pane.stage() != Stage::Review)
                 && let Some(button) = policy::action("yaml-policy-action", &self.access, cx)
             {
-                row = row.child(
-                    button.on_click(cx.listener(once(|this, _window, cx| this.policy_action(cx)))),
-                );
+                row = row.child(button.on_click(
+                    cx.listener(once(|this, window, cx| this.policy_action(window, cx))),
+                ));
             }
             Some(row.into_any_element())
         };
