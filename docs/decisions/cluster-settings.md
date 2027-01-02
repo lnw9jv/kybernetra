@@ -28,16 +28,17 @@ keeps on this computer:
 This is a state folder, not `$XDG_CONFIG_HOME`: a write-access decision must
 not travel with dotfiles between computers.
 
-### Format, version 1
+### Format, version 2
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "clusters": {
     "<ClusterId>": {
       "read_only": false,
       "revision": "<32 lowercase hex digits>",
-      "endpoints": ["<EndpointId>"]
+      "endpoints": ["<EndpointId>"],
+      "production": false
     }
   },
   "contexts": {
@@ -48,9 +49,11 @@ not travel with dotfiles between computers.
 }
 ```
 
-A new field raises `version`, so an older build refuses the file instead of
-dropping the field. Unknown fields are refused. Valid JSON of this shape is
-still damaged, as a whole, when it could grant access or hide a move:
+Version 1 and version 2 are both read; a missing `production` is `false`, and
+the next change writes version 2. A new field raises `version`, so an older
+build refuses the file instead of dropping the field. Unknown fields and wrong
+types are refused. Valid JSON of this shape is still damaged, as a whole, when
+it could grant access or hide a move:
 
 - a key occurs twice in `clusters`, in `contexts` or in one file's contexts:
   the last would win, and it may be the writable one;
@@ -89,6 +92,18 @@ while waiting for the lock, nothing is written and the user must ask again.
 A cluster with no entry yet is `ReadOnly(None)`; if another process creates
 one meanwhile, the old request is stale.
 
+### Production mark
+
+The mark is the entry's `production` field, shared by every context of the
+cluster. It is a label, not access: changing it leaves the revision alone,
+changes no access and withdraws no review. Marking a cluster with no entry
+creates it read-only, with a new revision and the endpoint it was reached
+through. The app shows the mark in words and with a warning symbol in the
+sidebar and in the view heads of YAML, logs, terminals and the container
+picker, and sets it with the sidebar button or `cmd-p` in the table and details
+only (not YAML, a review or a terminal). The read-only build reads the mark but
+does not write the file. Revisit when a cluster needs more than a mark.
+
 ### Storage and concurrency
 
 Every check reads the file anew; no process acts on an old copy. A change
@@ -125,6 +140,11 @@ turns read-only on. In the process where read-only is turned on, sessions end
 without waiting for the timer. After `UNSAVED_TEXT` that process still acts as
 if read-only were on and says that other processes and the next launch do not
 know; after `UNSURE_TEXT` it is on for every process.
+
+The production mark is read with access: on connecting, when YAML or logs
+opens, when a terminal's tab is shown, after a policy action, after a mark
+change, and once a second while a draft is open. The container picker shows
+the shell's last read, and a new terminal reads the mark when it opens.
 
 Issue #29 adds `Access::Checking`, `Restriction::Build`, the
 `kybernetra_cluster::policy` module, `Store::check` (a read that never waits for

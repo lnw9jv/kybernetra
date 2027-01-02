@@ -419,6 +419,15 @@ pub trait Backend: Send + Sync + 'static {
     /// What this connection may do now. Blocking file I/O: never on the UI thread.
     fn access(&self) -> BoxFuture<'static, Access>;
 
+    /// Whether the cluster is marked as production. Blocking file I/O: never on
+    /// the UI thread. `false` until the connection's identity is known: read it
+    /// after `access`.
+    fn production(&self) -> BoxFuture<'static, bool>;
+
+    /// Writes the production mark to the settings file. Blocking: never on the
+    /// UI thread.
+    fn set_production(&self, on: bool) -> BoxFuture<'static, Result<(), &'static str>>;
+
     /// Holds this cluster read-only in this process at once: memory only, no
     /// file I/O, safe on the UI thread. `false` when this connection cannot
     /// say which cluster it reaches.

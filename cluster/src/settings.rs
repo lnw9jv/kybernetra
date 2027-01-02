@@ -33,6 +33,7 @@ const FILE_NAME: &str = "clusters.json";
 const LOCK_NAME: &str = "clusters.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const LOCK_RETRY: Duration = Duration::from_millis(10);
+const VERSION: u32 = 2;
 
 /// The folder for what Kybernetra keeps on this computer.
 pub fn state_dir() -> io::Result<PathBuf> {
@@ -267,6 +268,7 @@ impl Store {
                         read_only: false,
                         revision: revision.clone(),
                         endpoints: [endpoint.as_str().to_owned()].into(),
+                        production: false,
                     },
                 );
             }
@@ -276,6 +278,57 @@ impl Store {
             self.release(cluster);
         }
         result
+    }
+
+    /// Whether the cluster is marked as production. `false` when the identity
+    /// is unclear, the file cannot be read, or the cluster has no entry.
+    pub fn production(&self, identity: &Identity) -> bool {
+        let Identity::Known { cluster, .. } = identity else {
+            return false;
+        };
+        self.read()
+            .ok()
+            .and_then(|stored| {
+                stored
+                    .clusters
+                    .0
+                    .get(cluster.as_str())
+                    .map(|entry| entry.production)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Changes only the mark. For a cluster with no entry, marking creates it
+    /// read-only with a new revision and the endpoint. Blocking: never on the
+    /// UI thread.
+    pub fn set_production(&self, identity: &Identity, on: bool) -> Result<(), &'static str> {
+        if self.read_only_build {
+            return Ok(());
+        }
+        let (cluster, endpoint) = match identity {
+            Identity::Known { cluster, endpoint } => (cluster, endpoint),
+            Identity::Unclear(text) => return Err(text),
+        };
+        self.update(|stored| {
+            if let Some(entry) = stored.clusters.0.get_mut(cluster.as_str()) {
+                let changed = entry.production != on;
+                entry.production = on;
+                return Ok((changed, ()));
+            }
+            if !on {
+                return Ok((false, ()));
+            }
+            stored.clusters.0.insert(
+                cluster.as_str().to_owned(),
+                ClusterEntry {
+                    read_only: true,
+                    revision: new_revision()?,
+                    endpoints: [endpoint.as_str().to_owned()].into(),
+                    production: true,
+                },
+            );
+            Ok((true, ()))
+        })
     }
 
     /// The user accepts that `origin`, which reached `from` before, now reaches this
@@ -495,13 +548,14 @@ fn record_history(stored: &mut Stored, origin: &Origin, cluster: &ClusterId) {
 
 fn parse(bytes: &[u8]) -> Result<Stored, &'static str> {
     let version: Version = serde_json::from_slice(bytes).map_err(|_| DAMAGED_TEXT)?;
-    if version.version > 1 {
+    if version.version > u64::from(VERSION) {
         return Err(NEWER_TEXT);
     }
-    if version.version != 1 {
+    if version.version < 1 {
         return Err(DAMAGED_TEXT);
     }
-    let stored: Stored = serde_json::from_slice(bytes).map_err(|_| DAMAGED_TEXT)?;
+    let mut stored: Stored = serde_json::from_slice(bytes).map_err(|_| DAMAGED_TEXT)?;
+    stored.version = VERSION;
     stored.validate()?;
     Ok(stored)
 }
@@ -522,7 +576,7 @@ struct Stored {
 impl Stored {
     fn empty() -> Self {
         Self {
-            version: 1,
+            version: VERSION,
             clusters: Unique(BTreeMap::new()),
             contexts: Unique(BTreeMap::new()),
         }
@@ -549,6 +603,8 @@ struct ClusterEntry {
     read_only: bool,
     revision: String,
     endpoints: BTreeSet<String>,
+    #[serde(default)]
+    production: bool,
 }
 
 fn valid_revision(text: &str) -> bool {
@@ -633,6 +689,7 @@ mod tests {
             store.turn_read_only_off(None, None, &a),
             Ok(Access::Writable(_))
         ));
+        assert_eq!(store.set_production(&a, true), Ok(()));
         let path = store.path().unwrap();
         let bytes = fs::read(&path).unwrap();
 
@@ -661,6 +718,9 @@ mod tests {
             Ok(Access::Restricted(Restriction::Build))
         );
         assert_eq!(build.turn_read_only_on(&ClusterId::new("uid-a")), Ok(()));
+        assert!(build.production(&a));
+        assert_eq!(build.set_production(&a, false), Ok(()));
+        assert!(build.production(&a));
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 

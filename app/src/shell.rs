@@ -118,7 +118,8 @@ actions!(
         YamlBack,
         YamlContinue,
         YamlApply,
-        ChangePolicy
+        ChangePolicy,
+        ChangeProduction
     ]
 );
 
@@ -155,6 +156,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-l", ChangePolicy, Some("Yaml")),
         KeyBinding::new("cmd-l", ChangePolicy, Some("YamlDraft")),
         KeyBinding::new("cmd-l", ChangePolicy, Some("YamlDraft > Input")),
+        KeyBinding::new("cmd-p", ChangeProduction, Some("ResourceTable")),
+        KeyBinding::new("cmd-p", ChangeProduction, Some("Details")),
         // Cmd-Shift-[ and Cmd-Shift-], as macOS reports them.
         KeyBinding::new("cmd-{", PreviousTab, Some("Shell")),
         KeyBinding::new("cmd-}", NextTab, Some("Shell")),
@@ -480,6 +483,8 @@ pub struct Shell {
     backend: Option<Arc<dyn Backend>>,
     /// What the active connection may do, as last read.
     access: Access,
+    /// Whether the cluster is marked as production, as last read.
+    production: bool,
     /// The settings file, for the words shown when it cannot be used.
     store: Store,
     /// What the last policy change had to say.
@@ -748,6 +753,7 @@ impl Shell {
             selected: None,
             backend: None,
             access: Access::Checking,
+            production: false,
             store,
             policy_notice: None,
             policy_asked: None,
@@ -814,6 +820,11 @@ impl Shell {
     /// What the active connection may do, as last read.
     pub fn access(&self) -> &Access {
         &self.access
+    }
+
+    /// Whether the cluster is marked as production, as last read.
+    pub fn production(&self) -> bool {
+        self.production
     }
 
     /// What the sidebar says about the active connection's access.
@@ -901,6 +912,9 @@ impl Shell {
         let policy_key = describe(&self.access)
             .remedy
             .map(|remedy| ("\u{2318}L", remedy.label()));
+        let production_key = (self.backend.is_some()
+            && !matches!(self.access, Access::Restricted(Restriction::Build)))
+        .then_some(("\u{2318}P", Remedy::SetProduction(!self.production).label()));
         if let Some(terminal) = self.tabs.shown() {
             let terminal = terminal.read(cx);
             let mut keys = vec![("\u{2318}C", "Copy")];
@@ -991,6 +1005,7 @@ impl Shell {
             ]);
             keys.extend(self.has_namespaces().then_some(NAMESPACE));
             keys.extend(policy_key);
+            keys.extend(production_key);
         } else if self.search_input().focus_handle(cx).is_focused(window) {
             let filtered = self.table_view().is_filtered();
             let escape = if filtered { "Clear filters" } else { "Table" };
@@ -1026,6 +1041,7 @@ impl Shell {
             }
             keys.extend(self.has_namespaces().then_some(NAMESPACE));
             keys.extend(policy_key);
+            keys.extend(production_key);
         }
         // Whatever Resources shows.
         keys.extend([("\u{2318}K", "Switch context"), ("\u{2318}R", "Reconnect")]);
@@ -1501,6 +1517,7 @@ impl Shell {
         self.picking = None;
         self.backend = None;
         self.access = Access::Checking;
+        self.production = false;
         self.policy_notice = None;
         self.policy_asked = None;
         self.access_task = None;
@@ -1568,6 +1585,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// Keeps the production mark as last read, notifying when it differs.
+    fn set_production(&mut self, production: bool, cx: &mut Context<Self>) {
+        if self.production != production {
+            self.production = production;
+            cx.notify();
+        }
+    }
+
     /// The one place for an access that was read or set.
     pub(crate) fn set_access(
         &mut self,
@@ -1632,10 +1657,10 @@ impl Shell {
             return;
         };
         let task = cx.spawn_in(window, async move |this, cx| {
-            let access = cx
+            let (access, production) = cx
                 .background_spawn({
                     let backend = backend.clone();
-                    async move { backend.access().await }
+                    async move { (backend.access().await, backend.production().await) }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1644,6 +1669,7 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &backend))
                 {
+                    this.set_production(production, cx);
                     this.set_access(access, window, cx);
                 }
                 this.access_task = None;
@@ -1708,10 +1734,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let task = cx.spawn_in(window, async move |this, cx| {
-            let (notice, access) = cx
+            let (notice, access, production) = cx
                 .background_spawn({
                     let backend = backend.clone();
-                    async move { policy::act(backend, remedy).await }
+                    async move {
+                        let (notice, access) = policy::act(backend.clone(), remedy).await;
+                        (notice, access, backend.production().await)
+                    }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1720,6 +1749,7 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &backend))
                 {
+                    this.set_production(production, cx);
                     this.set_access(access, window, cx);
                     this.policy_notice = notice.clone();
                     if notice.is_some()
@@ -1740,6 +1770,30 @@ impl Shell {
             return;
         }
         self.policy_action(window, cx);
+    }
+
+    /// Sets or clears the production mark of the cluster.
+    fn production_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if matches!(self.access, Access::Restricted(Restriction::Build)) {
+            return;
+        }
+        self.clear_policy_asked(cx);
+        self.start_policy_action(backend, Remedy::SetProduction(!self.production), window, cx);
+    }
+
+    fn change_production(
+        &mut self,
+        _: &ChangeProduction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.held.replace('p') == Some('p') {
+            return;
+        }
+        self.production_action(window, cx);
     }
 
     fn apply_catalog(
@@ -3565,6 +3619,19 @@ impl Shell {
                 button
                     .on_click(cx.listener(once(|this, window, cx| this.policy_action(window, cx))))
             });
+        let production_block =
+            if self.backend.is_some() {
+                let production_action =
+                    (!matches!(self.access, Access::Restricted(Restriction::Build))).then(|| {
+                        policy::production_action("sidebar-production-action", self.production, cx)
+                            .on_click(cx.listener(once(|this, window, cx| {
+                                this.production_action(window, cx)
+                            })))
+                    });
+                policy::production_block("sidebar-policy", self.production, production_action, cx)
+            } else {
+                None
+            };
         let policy_block = self.backend.is_some().then(|| {
             policy::block(
                 "sidebar-policy",
@@ -3581,6 +3648,7 @@ impl Shell {
             .h_full()
             .px(px(8.))
             .children(context.map(|context| div().flex_none().child(context)))
+            .children(production_block)
             .children(policy_block)
             .child(
                 v_flex()
@@ -4352,10 +4420,26 @@ impl Render for Shell {
         let terminal = self.tabs.shown().cloned();
         let tabs = self.tabs.render(cx);
         let quitting = self.quitting.and_then(|_| self.quit_warning(cx));
-        let logs_policy =
-            Some(policy::badge("logs-policy", &self.access, &self.store, cx).into_any_element());
+        let logs_policy = Some(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .children(policy::production_badge(
+                    "logs-production",
+                    self.production,
+                    cx,
+                ))
+                .child(policy::badge("logs-policy", &self.access, &self.store, cx))
+                .into_any_element(),
+        );
         let yaml_policy = {
             let mut row = h_flex().flex_none().items_center().gap(px(8.));
+            row = row.children(policy::production_badge(
+                "yaml-production",
+                self.production,
+                cx,
+            ));
             row = row.child(policy::badge("yaml-policy", &self.access, &self.store, cx));
             if self
                 .yaml
@@ -4391,7 +4475,7 @@ impl Render for Shell {
                 .on_action(cx.listener(Self::logs_left))
                 .on_action(cx.listener(Self::logs_right))
         } else if let Some(pick) = &self.picking {
-            pick.render(cx)
+            pick.render(self.production, cx)
                 .key_context("ContainerPick")
                 .track_focus(&self.pick_focus)
                 .on_action(cx.listener(Self::pick_up))
@@ -4422,6 +4506,7 @@ impl Render for Shell {
             .key_context("Shell")
             .on_action(cx.listener(Self::switch_context_action))
             .on_action(cx.listener(Self::change_policy))
+            .on_action(cx.listener(Self::change_production))
             .on_action(cx.listener(Self::retry_action))
             .on_action(cx.listener(Self::toggle_key_hints_action))
             .on_action(cx.listener(Self::show_tab_action))

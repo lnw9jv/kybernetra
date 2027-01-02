@@ -22,6 +22,9 @@ use crate::ui::{button, symbol};
 pub(crate) const TURN_ON_WARNING: &str = "Not turned on yet: this ends every open terminal of \
     this cluster, also in other windows. What runs in them may go on. Press again to turn it on.";
 
+pub(crate) const PRODUCTION: &str = "Production";
+pub(crate) const PRODUCTION_TIP: &str = "This cluster is marked as production.";
+
 pub(crate) fn level(access: &Access) -> Level {
     match access {
         Access::Writable(_) => Level::Good,
@@ -54,8 +57,67 @@ pub(crate) fn action(id: &'static str, access: &Access, cx: &App) -> Option<Stat
         Remedy::ConfirmCluster { .. } | Remedy::ConfirmEndpoint => IconName::Check,
         Remedy::TurnReadOnlyOff { .. } => IconName::LockOpen,
         Remedy::TurnReadOnlyOn | Remedy::SaveReadOnly => IconName::Lock,
+        Remedy::SetProduction(_) => IconName::TriangleAlert,
     };
     Some(button(id, icon, remedy.label(), Some("\u{2318}L"), cx))
+}
+
+pub(crate) fn production_action(id: &'static str, production: bool, cx: &App) -> Stateful<Div> {
+    button(
+        id,
+        IconName::TriangleAlert,
+        Remedy::SetProduction(!production).label(),
+        Some("\u{2318}P"),
+        cx,
+    )
+}
+
+/// Sidebar block above the status words: the mark when set, and the button
+/// that sets or clears it. Turning read-only off changes only what is below.
+pub(crate) fn production_block(
+    id: &'static str,
+    production: bool,
+    action: Option<Stateful<Div>>,
+    cx: &App,
+) -> Option<Div> {
+    if !production && action.is_none() {
+        return None;
+    }
+    let color = rgb(palette(cx).glass_dim);
+    let mut block = v_flex().gap(px(4.)).px(px(12.)).pt(px(6.));
+    if production {
+        block = block.child(
+            h_flex()
+                .debug_selector(move || format!("{id}-production"))
+                .items_start()
+                .gap(px(6.))
+                .child(symbol(Level::Warning, cx).text_color(color))
+                .child(div().flex_1().min_w_0().text_color(color).child(PRODUCTION)),
+        );
+    }
+    Some(block.children(action))
+}
+
+/// View-head mark: warning symbol and `Production`, with a tooltip.
+pub(crate) fn production_badge(
+    id: &'static str,
+    production: bool,
+    cx: &App,
+) -> Option<Stateful<Div>> {
+    if !production {
+        return None;
+    }
+    Some(
+        h_flex()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .child(symbol(Level::Warning, cx))
+            .child(div().child(PRODUCTION))
+            .tooltip(|window, cx| Tooltip::new(PRODUCTION_TIP).build(window, cx)),
+    )
 }
 
 /// Sidebar block: symbol, full words, action, and the notice when one is set.
@@ -136,6 +198,10 @@ pub(crate) async fn act(backend: Arc<dyn Backend>, remedy: Remedy) -> (Option<St
             Err(text) => Some(sentence(text)),
         },
         Remedy::TurnReadOnlyOn | Remedy::SaveReadOnly => match backend.save_read_only().await {
+            Ok(()) => None,
+            Err(text) => Some(sentence(text)),
+        },
+        Remedy::SetProduction(on) => match backend.set_production(*on).await {
             Ok(()) => None,
             Err(text) => Some(sentence(text)),
         },

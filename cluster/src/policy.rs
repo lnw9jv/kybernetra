@@ -19,6 +19,7 @@ pub enum Remedy {
     TurnReadOnlyOff { seen: Option<Revision> },
     TurnReadOnlyOn,
     SaveReadOnly,
+    SetProduction(bool),
 }
 
 impl Remedy {
@@ -30,6 +31,8 @@ impl Remedy {
             Remedy::TurnReadOnlyOff { .. } => "Turn off read-only",
             Remedy::TurnReadOnlyOn => "Turn read-only on",
             Remedy::SaveReadOnly => "Save read-only",
+            Remedy::SetProduction(true) => "Mark as production",
+            Remedy::SetProduction(false) => "Remove production mark",
         }
     }
 }
@@ -251,5 +254,15 @@ impl Policy {
     pub fn confirm_endpoint(&self) -> Result<Access, &'static str> {
         self.store
             .confirm_endpoint(self.origin.as_ref(), &self.identity)
+    }
+
+    /// Whether the cluster is marked as production. Blocking: call on the blocking pool.
+    pub fn production(&self) -> bool {
+        self.store.production(&self.identity)
+    }
+
+    /// Changes only the mark. Blocking: call on the blocking pool.
+    pub fn set_production(&self, on: bool) -> Result<(), &'static str> {
+        self.store.set_production(&self.identity, on)
     }
 }

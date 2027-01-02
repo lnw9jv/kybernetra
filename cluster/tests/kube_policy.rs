@@ -167,6 +167,8 @@ async fn a_mock_identity_refused_sends_no_dry_run_apply_or_exec() {
         .unwrap();
     let refused = Access::Restricted(Restriction::Unclear(REFUSED_TEXT));
 
+    assert!(!backend.production().await);
+    assert_eq!(backend.set_production(true).await, Err(REFUSED_TEXT));
     assert_eq!(
         backend
             .dry_run(config_map(), draft_base(), String::new())
@@ -761,5 +763,27 @@ async fn an_apply_already_sent_is_reported_as_usual() {
 
     let stored = apply.await.unwrap().expect("applied");
     assert!(stored.text.contains("a: two"), "{}", stored.text);
+    no_request(&mut handle).await;
+}
+
+#[tokio::test]
+async fn the_mark_is_read_and_set_without_a_request() {
+    let (client, mut handle) = client_and_handle();
+    let store = Store::temp();
+    let identity = Identity::Known {
+        cluster: ClusterId::new("uid-synthetic"),
+        endpoint: EndpointId::new("sha256:synthetic"),
+    };
+    store.access(None, &identity);
+    let Ok(Access::Writable(revision)) = store.turn_read_only_off(None, None, &identity) else {
+        panic!()
+    };
+    let backend = backend_over(client, store.clone(), None);
+    assert!(!backend.production().await);
+    assert_eq!(backend.set_production(true).await, Ok(()));
+    assert!(backend.production().await);
+    assert_eq!(backend.access().await, Access::Writable(revision));
+    assert_eq!(backend.set_production(false).await, Ok(()));
+    assert!(!backend.production().await);
     no_request(&mut handle).await;
 }

@@ -1100,6 +1100,28 @@ impl Backend for MockCluster {
         .boxed()
     }
 
+    fn production(&self) -> BoxFuture<'static, bool> {
+        let cluster = self.clone();
+        async move {
+            match &cluster.policy {
+                Some(policy) => policy.production(),
+                None => false,
+            }
+        }
+        .boxed()
+    }
+
+    fn set_production(&self, on: bool) -> BoxFuture<'static, Result<(), &'static str>> {
+        let cluster = self.clone();
+        async move {
+            match &cluster.policy {
+                Some(policy) => policy.set_production(on),
+                None => Err(crate::UNKNOWN_TEXT),
+            }
+        }
+        .boxed()
+    }
+
     fn hold_read_only(&self) -> bool {
         match &self.policy {
             Some(policy) => policy.hold_read_only(),

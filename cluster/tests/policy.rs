@@ -195,3 +195,12 @@ fn only_the_read_only_build_restricts_every_store() {
     let restricted = access == Access::Restricted(Restriction::Build);
     assert_eq!(restricted, cfg!(feature = "read-only"));
 }
+
+#[test]
+fn a_production_remedy_names_the_mark() {
+    assert_eq!(Remedy::SetProduction(true).label(), "Mark as production");
+    assert_eq!(
+        Remedy::SetProduction(false).label(),
+        "Remove production mark"
+    );
+}
