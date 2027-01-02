@@ -163,28 +163,28 @@ async fn the_key_bar_lists_only_keys_that_work(cx: &mut TestAppContext) {
         assert_eq!(bar(&shell, &mut cx), expected, "after {press:?}");
     };
     after("", "↑↓ ↵ ⌘Q");
-    after("enter", "↑↓ / f s r : n ⌘L ⌘K ⌘R"); // nothing highlighted yet
-    after("down", "↑↓ ↵ y / f s c r : n ⌘L ⌘K ⌘R");
-    after("enter", "↑↓ y r esc ⌘W ⇥ : n ⌘L ⌘K ⌘R"); // no logs of a Deployment
-    after("down", "↑↓ ↵ y r esc ⌘W ⇥ : n ⌘L ⌘K ⌘R");
-    after("escape", "↑↓ ↵ y / f s c r : n ⌘L ⌘K ⌘R");
+    after("enter", "↑↓ / f s r : n ⌘L ⌘P ⌘K ⌘R"); // nothing highlighted yet
+    after("down", "↑↓ ↵ y / f s c r : n ⌘L ⌘P ⌘K ⌘R");
+    after("enter", "↑↓ y r esc ⌘W ⇥ : n ⌘L ⌘P ⌘K ⌘R"); // no logs of a Deployment
+    after("down", "↑↓ ↵ y r esc ⌘W ⇥ : n ⌘L ⌘P ⌘K ⌘R");
+    after("escape", "↑↓ ↵ y / f s c r : n ⌘L ⌘P ⌘K ⌘R");
     after("/", "↵ esc ⌘K ⌘R");
-    after("x enter", "/ esc f s r : n ⌘L ⌘K ⌘R"); // no match
+    after("x enter", "/ esc f s r : n ⌘L ⌘P ⌘K ⌘R"); // no match
     after("escape s", "↑↓ ↵ esc");
-    after("escape", "↑↓ ↵ y / f s c r : n ⌘L ⌘K ⌘R");
+    after("escape", "↑↓ ↵ y / f s c r : n ⌘L ⌘P ⌘K ⌘R");
     after(":", "↑↓ ↵ esc");
-    after("n o enter", "↑↓ / f s r : ⌘L ⌘K ⌘R");
-    after("down", "↑↓ y / f s c r : ⌘L ⌘K ⌘R"); // Nodes do not open, and have no namespace
-    after(": p o enter", "↑↓ / f s r : n ⌘L ⌘K ⌘R");
-    after("down enter", "↑↓ ⇞⇟ l t y r esc ⌘W ⇥ : n ⌘L ⌘K ⌘R");
-    after("tab", "↑↓ ↵ y / f s c r ⇥ ⌘W : n ⌘L ⌘K ⌘R");
+    after("n o enter", "↑↓ / f s r : ⌘L ⌘P ⌘K ⌘R");
+    after("down", "↑↓ y / f s c r : ⌘L ⌘P ⌘K ⌘R"); // Nodes do not open, and have no namespace
+    after(": p o enter", "↑↓ / f s r : n ⌘L ⌘P ⌘K ⌘R");
+    after("down enter", "↑↓ ⇞⇟ l t y r esc ⌘W ⇥ : n ⌘L ⌘P ⌘K ⌘R");
+    after("tab", "↑↓ ↵ y / f s c r ⇥ ⌘W : n ⌘L ⌘P ⌘K ⌘R");
     after("tab l", "↑↓ ↵ esc"); // which container
     after("enter", "↑↓ ⇞⇟ ←→ End f p c r esc ⌘K ⌘R");
     after("escape y", "e r esc ⌘L ⌘K ⌘R");
     after("e", "⌘↵ esc ⌘L ⌘K ⌘R");
     after("escape escape t", "↑↓ ↵ esc");
     after("enter", "⌘C ⌘V ⌘↑↓ ⌘W ⌘1");
-    after("cmd-1", "↑↓ ⇞⇟ l t y r esc ⌘W ⇥ : n ⌘L ⌘K ⌘R ⌘2–9");
+    after("cmd-1", "↑↓ ⇞⇟ l t y r esc ⌘W ⇥ : n ⌘L ⌘P ⌘K ⌘R ⌘2–9");
     after("t enter", "⌘C ⌘V ⌘↑↓ ⌘W ⌘1 ⌘⇧[ ]");
 }
 
@@ -332,7 +332,7 @@ async fn without_a_list_the_key_bar_does_not_offer_one(cx: &mut TestAppContext) 
     keys(&mut cx, "enter");
     assert_eq!(bar(&shell, &mut cx), "⌘K ⌘R");
     keys(&mut cx, "cmd-r");
-    assert_eq!(bar(&shell, &mut cx), "↑↓ / f s r : n ⌘L ⌘K ⌘R");
+    assert_eq!(bar(&shell, &mut cx), "↑↓ / f s r : n ⌘L ⌘P ⌘K ⌘R");
 }
 
 #[gpui_kit::test]

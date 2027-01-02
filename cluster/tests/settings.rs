@@ -31,6 +31,19 @@ const VERSION_1: &str = r#"{
   "contexts": { "/synthetic/dev.yaml": { "default": "uid-a" } }
 }"#;
 
+const VERSION_2: &str = r#"{
+  "version": 2,
+  "clusters": {
+    "uid-a": {
+      "read_only": false,
+      "revision": "00112233445566778899aabbccddeeff",
+      "endpoints": ["sha256:one"],
+      "production": true
+    }
+  },
+  "contexts": { "/synthetic/dev.yaml": { "default": "uid-a" } }
+}"#;
+
 fn known(cluster: &str, endpoint: &str) -> Identity {
     Identity::Known {
         cluster: ClusterId::new(cluster),
@@ -304,6 +317,12 @@ fn a_damaged_file_opens_nothing_and_is_kept() {
             "\"/synthetic/dev.yaml\": { \"default\": \"uid-a\" }, \"/synthetic/dev.yaml\": { \"default\": \"uid-b\" }",
         ),
         VERSION_1.replace("/synthetic/dev.yaml", "dev.yaml"),
+        VERSION_2.replace("\"production\": true", "\"production\": 1"),
+        VERSION_2.replace(
+            "\"production\": true",
+            "\"production\": true, \"extra\": 1",
+        ),
+        r#"{"version":2,"clusters":{},"contexts":{},"new":1}"#.into(),
     ];
     let a = known("uid-a", "sha256:one");
     let cluster = ClusterId::new("uid-a");
@@ -327,6 +346,7 @@ fn a_damaged_file_opens_nothing_and_is_kept() {
             Err(DAMAGED_TEXT),
             "{text}"
         );
+        assert_eq!(store.set_production(&a, true), Err(DAMAGED_TEXT), "{text}");
         assert_eq!(fs::read(file(&dir)).unwrap(), bytes, "{text}");
     }
 }
@@ -334,7 +354,7 @@ fn a_damaged_file_opens_nothing_and_is_kept() {
 #[test]
 fn a_newer_file_is_kept() {
     let (dir, store) = store();
-    let text = r#"{"version":2,"clusters":{},"contexts":{},"new":1}"#;
+    let text = r#"{"version":3,"clusters":{},"contexts":{},"new":1}"#;
     fs::write(file(&dir), text).unwrap();
     let bytes = fs::read(file(&dir)).unwrap();
     let a = known("uid-a", "sha256:one");
@@ -348,6 +368,7 @@ fn a_newer_file_is_kept() {
         Err(NEWER_TEXT)
     );
     assert_eq!(store.turn_read_only_off(None, None, &a), Err(NEWER_TEXT));
+    assert_eq!(store.set_production(&a, true), Err(NEWER_TEXT));
     assert_eq!(fs::read(file(&dir)).unwrap(), bytes);
 }
 
@@ -1063,4 +1084,177 @@ fn a_merged_context_keeps_the_history_of_the_file_that_defines_it() {
     assert_eq!(store.access(Some(&merged), &a), Access::ReadOnly(None));
     assert_eq!(store.access(Some(&prod), &b), Access::ReadOnly(None));
     assert_eq!(store.access(Some(&dev), &b), moved("uid-a"));
+}
+
+#[test]
+fn a_production_mark_is_for_the_cluster_and_its_contexts() {
+    let (_dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    let b = known("uid-b", "sha256:one");
+    let first = origin("first");
+    let second = origin("second");
+    store.access(Some(&first), &a);
+    store.access(Some(&second), &a);
+
+    assert!(!store.production(&a));
+    assert_eq!(store.set_production(&a, true), Ok(()));
+    assert!(store.production(&a));
+    let rev = seen(&store, &a);
+    assert_eq!(store.access(Some(&second), &a), Access::ReadOnly(Some(rev)));
+
+    assert!(!store.production(&b));
+    assert_eq!(store.set_production(&b, true), Ok(()));
+    assert!(store.production(&a));
+    assert!(store.production(&b));
+    assert_eq!(store.set_production(&a, false), Ok(()));
+    assert!(!store.production(&a));
+    assert!(store.production(&b));
+}
+
+#[test]
+fn marking_production_leaves_the_revision_alone() {
+    let (_dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    let revision = open(&store, &a);
+
+    assert_eq!(store.set_production(&a, true), Ok(()));
+    assert_eq!(store.set_production(&a, false), Ok(()));
+    assert_eq!(store.access(None, &a), Access::Writable(revision));
+}
+
+#[test]
+fn a_mark_survives_read_only_changes() {
+    let (_dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    open(&store, &a);
+    assert_eq!(store.set_production(&a, true), Ok(()));
+
+    store.turn_read_only_on(&ClusterId::new("uid-a")).unwrap();
+    assert!(matches!(store.access(None, &a), Access::ReadOnly(Some(_))));
+    assert!(store.production(&a));
+    let seen = seen(&store, &a);
+    turn_off(&store, &a, Some(&seen));
+    assert!(matches!(store.access(None, &a), Access::Writable(_)));
+    assert!(store.production(&a));
+}
+
+#[test]
+fn marking_a_new_cluster_keeps_it_read_only() {
+    let (_dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    assert_eq!(store.access(None, &a), Access::ReadOnly(None));
+
+    assert_eq!(store.set_production(&a, true), Ok(()));
+    assert!(store.production(&a));
+    let seen = seen(&store, &a);
+    assert!(matches!(
+        store.turn_read_only_off(None, Some(&seen), &a),
+        Ok(Access::Writable(_))
+    ));
+    assert!(store.production(&a));
+}
+
+#[test]
+fn marking_does_not_confirm_a_new_endpoint() {
+    let (_dir, store) = store();
+    let a = known("uid-a", "sha256:one");
+    open(&store, &a);
+    let moved = known("uid-a", "sha256:two");
+    assert_eq!(
+        store.access(None, &moved),
+        Access::Restricted(Restriction::NewEndpoint)
+    );
+
+    assert_eq!(store.set_production(&moved, true), Ok(()));
+    assert!(store.production(&moved));
+    assert_eq!(
+        store.access(None, &moved),
+        Access::Restricted(Restriction::NewEndpoint)
+    );
+    assert!(matches!(store.access(None, &a), Access::Writable(_)));
+}
+
+#[test]
+fn an_unclear_identity_has_no_mark() {
+    let (dir, store) = store();
+    let unclear = Identity::Unclear(kybernetra_cluster::UNKNOWN_TEXT);
+
+    assert!(!store.production(&unclear));
+    assert_eq!(
+        store.set_production(&unclear, true),
+        Err(kybernetra_cluster::UNKNOWN_TEXT)
+    );
+    assert!(!file(&dir).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn version_1_is_read_without_a_mark_and_written_as_version_2() {
+    let (dir, store) = store();
+    fs::write(file(&dir), VERSION_1).unwrap();
+    let a = known("uid-a", "sha256:one");
+
+    assert!(!store.production(&a));
+    assert_eq!(store.set_production(&a, true), Ok(()));
+    assert!(store.production(&a));
+    let written: serde_json::Value =
+        serde_json::from_slice(&fs::read(file(&dir)).unwrap()).unwrap();
+    assert_eq!(written["version"], 2);
+    assert_eq!(written["clusters"]["uid-a"]["production"], true);
+    assert_eq!(
+        written["clusters"]["uid-a"]["revision"],
+        "00112233445566778899aabbccddeeff"
+    );
+    assert_eq!(
+        store.access(None, &a),
+        Access::Writable(Revision::new("00112233445566778899aabbccddeeff"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn version_2_is_read() {
+    let (dir, store) = store();
+    fs::write(file(&dir), VERSION_2).unwrap();
+    let a = known("uid-a", "sha256:one");
+
+    assert!(store.production(&a));
+    assert_eq!(
+        store.access(None, &a),
+        Access::Writable(Revision::new("00112233445566778899aabbccddeeff"))
+    );
+
+    let without = VERSION_2.replace(",\n      \"production\": true", "");
+    fs::write(file(&dir), without).unwrap();
+    assert!(!store.production(&a));
+    assert_eq!(
+        store.access(None, &a),
+        Access::Writable(Revision::new("00112233445566778899aabbccddeeff"))
+    );
+}
+
+#[test]
+fn a_mark_is_not_written_when_the_settings_cannot_be_used() {
+    let a = known("uid-a", "sha256:one");
+    for (text, expected) in [
+        (
+            VERSION_2.replace("\"production\": true", "\"production\": 1"),
+            DAMAGED_TEXT,
+        ),
+        (
+            r#"{"version":3,"clusters":{},"contexts":{}}"#.into(),
+            NEWER_TEXT,
+        ),
+    ] {
+        let (dir, store) = store();
+        fs::write(file(&dir), &text).unwrap();
+        let bytes = fs::read(file(&dir)).unwrap();
+        assert_eq!(store.set_production(&a, true), Err(expected), "{text}");
+        assert!(!store.production(&a), "{text}");
+        assert_eq!(fs::read(file(&dir)).unwrap(), bytes, "{text}");
+    }
+
+    let (dir, store) = store();
+    fs::create_dir(file(&dir)).unwrap();
+    assert_eq!(store.set_production(&a, true), Err(UNREAD_SETTINGS_TEXT));
 }

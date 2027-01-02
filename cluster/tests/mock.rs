@@ -981,3 +981,36 @@ fn demo_clusters_are_known_and_distinct() {
         ]
     );
 }
+
+#[test]
+fn the_mock_marks_the_cluster_for_every_context() {
+    let (contexts, mut connector) = demo();
+    let store = writable_for(&connector, &contexts[0]);
+    let mut second = contexts[0].clone();
+    second.name = "staging-again".into();
+    let cluster = connector.cluster(&contexts[0]).unwrap();
+    connector.add(&second, cluster);
+    let revision = match store.access(
+        None,
+        &block_on(connector.cluster(&contexts[0]).unwrap().identity()),
+    ) {
+        Access::Writable(revision) => revision,
+        other => panic!("expected writable, got {other:?}"),
+    };
+
+    block_on(async {
+        let first = kybernetra_cluster::Connector::connect(&connector, &contexts[0], store.clone())
+            .await
+            .unwrap();
+        let second = kybernetra_cluster::Connector::connect(&connector, &second, store.clone())
+            .await
+            .unwrap();
+        assert!(!first.production().await);
+        assert_eq!(first.set_production(true).await, Ok(()));
+        assert!(first.production().await);
+        assert!(second.production().await);
+        assert_eq!(second.access().await, Access::Writable(revision));
+        assert_eq!(first.set_production(false).await, Ok(()));
+        assert!(!second.production().await);
+    });
+}

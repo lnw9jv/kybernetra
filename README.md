@@ -175,6 +175,14 @@ draft needs a new dry run and a new approval, and a terminal that ended stays
 ended until Enter. If the setting could not be saved it holds only in this
 window, which says so and offers `Save read-only`.
 
+Mark a cluster as production for all its contexts from the button under the
+active context in the sidebar, or with Cmd-P in the table or details. The mark
+shows as a warning symbol and the word `Production` in the sidebar and in the
+heads of YAML, logs, terminals and the container picker. Marking changes no
+access and no approval: read-only stays as it was and a review stays valid. A
+preview build made with the `read-only` feature shows the mark but does not
+change it.
+
 Nodes are cluster-wide, so their table needs a ClusterRole. The Pods column also
 needs to list Pods in all namespaces, and shows a dash without it:
 

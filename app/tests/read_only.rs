@@ -37,6 +37,7 @@ async fn a_read_only_build_blocks_every_write(cx: &mut TestAppContext) {
         "This build of Kybernetra is read-only."
     );
     assert!(cx.debug_bounds("sidebar-policy-action").is_none());
+    assert!(cx.debug_bounds("sidebar-production-action").is_none());
 
     // `e` in the YAML view makes no draft.
     keys(&mut cx, "down y");
@@ -63,6 +64,9 @@ async fn a_read_only_build_blocks_every_write(cx: &mut TestAppContext) {
         shell.read_with(&cx, |s, _| s.access().clone()),
         Access::Restricted(Restriction::Build)
     );
+    // Nor does Cmd-P mark the cluster.
+    keys(&mut cx, "cmd-p");
+    assert!(!shell.read_with(&cx, |s, _| s.production()));
     assert_eq!(cluster.dry_runs(), 0);
     assert_eq!(cluster.applies(), 0);
     assert!(cluster.exec_requests().is_empty());

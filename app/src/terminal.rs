@@ -170,7 +170,7 @@ impl ContainerPick {
         (labels, self.status())
     }
 
-    pub fn render(&self, cx: &mut Context<Shell>) -> Div {
+    pub fn render(&self, production: bool, cx: &mut Context<Shell>) -> Div {
         let close = icon_button("pick-close", IconName::X, "Cancel", Some("esc"), cx)
             .on_click(cx.listener(|this, _, window, cx| this.pick_cancel(&PickCancel, window, cx)));
         let header = format!(
@@ -188,6 +188,7 @@ impl ContainerPick {
                         target_text("pick-target", rems(9.), header),
                         cx,
                     ))
+                    .children(policy::production_badge("pick-production", production, cx))
                     .child(close),
             )
             .children(self.status().map(|status| {
@@ -226,6 +227,7 @@ pub struct TerminalSummary {
     pub level: Level,
     pub screen: Screen,
     pub access: Access,
+    pub production: bool,
 }
 
 enum State {
@@ -244,6 +246,8 @@ pub struct TerminalView {
     store: Store,
     /// What this terminal may do, as last read.
     access: Access,
+    /// Whether the cluster is marked as production, as last read.
+    production: bool,
     /// Whether the session opened in this run.
     opened: bool,
     /// The revision this connection began under; `None` before a new start.
@@ -308,6 +312,7 @@ impl TerminalView {
             backend,
             store,
             access: Access::Checking,
+            production: false,
             opened: false,
             revision: Some(revision),
             state: State::Connecting,
@@ -346,10 +351,10 @@ impl TerminalView {
         let request = self.request.clone();
         let kept = self.revision.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let access = cx
+            let (access, production) = cx
                 .background_spawn({
                     let backend = backend.clone();
-                    async move { backend.access().await }
+                    async move { (backend.access().await, backend.production().await) }
                 })
                 .await;
             let allowed = match (&access, &kept) {
@@ -360,6 +365,7 @@ impl TerminalView {
             let Some(revision) = allowed else {
                 let _ = this.update(cx, |this, cx| {
                     this.access = access.clone();
+                    this.production = production;
                     this.apply(vec![ExecEvent::Ended(ExecEnd::ReadOnly(access))], cx);
                 });
                 return;
@@ -368,6 +374,7 @@ impl TerminalView {
             let _ = this.update(cx, |this, cx| {
                 this.revision = Some(revision.clone());
                 this.access = Access::Writable(revision);
+                this.production = production;
                 cx.notify();
             });
             let mut over = false;
@@ -457,12 +464,15 @@ impl TerminalView {
     pub(crate) fn refresh_access(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         let task = cx.spawn(async move |this, cx| {
-            let access = cx
-                .background_spawn(async move { backend.access().await })
+            let (access, production) = cx
+                .background_spawn(
+                    async move { (backend.access().await, backend.production().await) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.access != access {
+                if this.access != access || this.production != production {
                     this.access = access;
+                    this.production = production;
                     cx.notify();
                 }
             });
@@ -779,6 +789,7 @@ impl TerminalView {
             level: self.level(),
             screen: self.term.snapshot(),
             access: self.access.clone(),
+            production: self.production,
         }
     }
 
@@ -1064,6 +1075,11 @@ impl Render for TerminalView {
                             .flex_1()
                             .min_w_0(),
                     )
+                    .children(policy::production_badge(
+                        "terminal-production",
+                        self.production,
+                        cx,
+                    ))
                     .child(policy::badge(
                         "terminal-policy",
                         &self.access,

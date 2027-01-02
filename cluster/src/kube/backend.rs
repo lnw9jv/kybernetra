@@ -401,6 +401,40 @@ impl Backend for KubeBackend {
         .boxed()
     }
 
+    fn production(&self) -> BoxFuture<'static, bool> {
+        let runtime = self.runtime.clone();
+        // Uses the identity `access` read: a refused one is not kept, and
+        // asking again would double the wait and the request.
+        let policy = self.identity.get().and_then(|_| self.policy_future());
+        async move {
+            on_blocking(
+                runtime,
+                policy,
+                |policy| policy.production(),
+                false,
+                false,
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn set_production(&self, on: bool) -> BoxFuture<'static, Result<(), &'static str>> {
+        let runtime = self.runtime.clone();
+        let policy = self.policy_future();
+        async move {
+            on_blocking(
+                runtime,
+                policy,
+                move |policy| policy.set_production(on),
+                Err(UNKNOWN_TEXT),
+                Err(UNSAVED_TEXT),
+            )
+            .await
+        }
+        .boxed()
+    }
+
     fn hold_read_only(&self) -> bool {
         let Some(store) = &self.store else {
             return false;
@@ -1732,6 +1766,7 @@ mod policy_tests {
         let backend = backend_over(client, Store::temp(), None);
         let refused = Access::Restricted(Restriction::Unclear(REFUSED_TEXT));
         assert_eq!(backend.access().await, refused);
+        assert!(!backend.production().await);
         assert_eq!(
             backend.dry_run(object(), draft_base(), String::new()).await,
             Err(DraftError::ReadOnly(refused.clone()))

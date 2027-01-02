@@ -99,7 +99,7 @@ fn base(id: &'static str, does: SharedString, keys: Option<&'static str>) -> Sta
         .aria_label(does)
         .flex_none()
         .gap(px(5.))
-        .h(px(26.))
+        .min_h(px(26.))
         .border_1()
         .rounded(px(6.))
         .cursor_pointer()
@@ -128,7 +128,7 @@ pub(crate) fn button(
         .border_color(theme.border)
         .hover(move |button| button.bg(hover))
         .child(icon(name).text_color(theme.muted_foreground))
-        .child(label)
+        .child(div().min_w_0().child(label))
 }
 
 /// For the main step, at most one on screen: the one that writes. `target` is
