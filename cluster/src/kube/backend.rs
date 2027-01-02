@@ -1,5 +1,6 @@
 //! The kube-backed `Backend` and `Connector`, and the runtime they run on.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::io;
@@ -25,7 +26,7 @@ use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde::de::DeserializeOwned;
 use kybernetra::catalog::Resource;
-use kybernetra::cluster::{EndpointId, Identity};
+use kybernetra::cluster::{EndpointId, Identity, Origin};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::health::has_health;
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
@@ -43,6 +44,8 @@ use super::table::watch_table;
 use super::watch::{RESTART_DELAY, forward_latest, restarting, stamped};
 use super::{CONFIG_TEXT, classify, discover, is_auth_failure};
 use super::{KUBECONFIG_TEXT, contexts, load};
+#[cfg(unix)]
+use crate::settings::state_dir;
 
 /// The least time from the opening of a watch to the next.
 const WATCH_PAUSE: Duration = Duration::from_secs(1);
@@ -593,6 +596,8 @@ pub struct KubeConnector {
     /// The files `kubeconfig` came from, read again on every connect. `None`
     /// keeps using `kubeconfig` as given.
     paths: Option<Vec<PathBuf>>,
+    /// Each listed context's defining kubeconfig file.
+    origins: BTreeMap<String, PathBuf>,
     #[cfg_attr(not(unix), allow(dead_code))]
     markers: Markers,
 }
@@ -613,6 +618,8 @@ const PROXY_TEXT: &str = "the proxy from the kubeconfig or HTTPS_PROXY is not su
 const CHANGED_TEXT: &str = "the kubeconfig now points this context at another cluster or server, \
      or changes its proxy or TLS settings, as recreating a local cluster does; restart to connect \
      to it";
+const MOVED_FILE_TEXT: &str =
+    "another kubeconfig file now defines this context; restart to connect to it";
 
 impl KubeConnector {
     pub fn new(kubeconfig: Kubeconfig, runtime: Handle) -> Self {
@@ -622,16 +629,31 @@ impl KubeConnector {
             plugin_dir: None,
             connect_timeout: CONNECT_TIMEOUT,
             paths: None,
+            origins: BTreeMap::new(),
             markers: Markers::default(),
         }
     }
 
     /// Reads `paths` again on every connect, so renewed credentials are seen,
     /// and lets `io` stop running plugins when it shuts down.
-    pub(super) fn reloading(mut self, paths: Vec<PathBuf>, io: &Io) -> Self {
+    pub(super) fn reloading(
+        mut self,
+        paths: Vec<PathBuf>,
+        origins: BTreeMap<String, PathBuf>,
+        io: &Io,
+    ) -> Self {
         self.paths = Some(paths);
+        self.origins = origins;
         self.markers = io.markers.clone();
         self
+    }
+
+    /// The kubeconfig file that defined `context` when the contexts were listed.
+    pub fn origin(&self, context: &str) -> Option<Origin> {
+        self.origins.get(context).map(|file| Origin {
+            file: file.clone(),
+            context: context.into(),
+        })
     }
 
     /// Replaces [`CONNECT_TIMEOUT`].
@@ -660,6 +682,7 @@ impl Connector for KubeConnector {
         }
         let listed = self.kubeconfig.clone();
         let paths = self.paths.clone();
+        let origin = self.origins.get(&entry.name).cloned();
         let entry = entry.clone();
         let runtime = self.runtime.clone();
         let plugin_dir = self.plugin_dir.clone();
@@ -667,7 +690,7 @@ impl Connector for KubeConnector {
         let limit = self.connect_timeout;
         let task = AbortOnDrop::spawn(&self.runtime, async move {
             let kubeconfig = match paths {
-                Some(paths) => reload(&paths, &entry, &listed)?,
+                Some(paths) => reload(&paths, &entry, &listed, origin.as_ref())?,
                 None => listed,
             };
             build(kubeconfig, entry.name, runtime, plugin_dir, markers, limit).await
@@ -684,13 +707,17 @@ fn reload(
     paths: &[PathBuf],
     entry: &ContextEntry,
     listed: &Kubeconfig,
+    origin: Option<&PathBuf>,
 ) -> Result<Kubeconfig, Failure> {
-    let fresh = load(paths)?.ok_or_else(|| Failure::Config(KUBECONFIG_TEXT.into()))?;
+    let (fresh, origins) = load(paths)?.ok_or_else(|| Failure::Config(KUBECONFIG_TEXT.into()))?;
     let same = contexts(&fresh)
         .iter()
         .any(|now| now.name == entry.name && now.cluster == entry.cluster);
     if !same || endpoint(&fresh, &entry.cluster) != endpoint(listed, &entry.cluster) {
         return Err(Failure::Config(CHANGED_TEXT.into()));
+    }
+    if origins.get(&entry.name) != origin {
+        return Err(Failure::Config(MOVED_FILE_TEXT.into()));
     }
     Ok(fresh)
 }
@@ -786,15 +813,7 @@ struct PluginLifetime {
 
 #[cfg(unix)]
 fn default_plugin_dir() -> std::io::Result<std::path::PathBuf> {
-    let home = std::env::home_dir().ok_or_else(|| std::io::Error::other("missing home"))?;
-    #[cfg(target_os = "macos")]
-    let base = home.join("Library/Application Support");
-    #[cfg(not(target_os = "macos"))]
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".local/state"));
-    Ok(base.join("kybernetra/plugins"))
+    Ok(state_dir()?.join("plugins"))
 }
 
 #[cfg(unix)]
@@ -1087,17 +1106,29 @@ SkAIcTNEUSJ5KQ59qfmm7cFQ83Z4btz4DyV8yejumvVhCdHbKnwGGrNspka69hUd
             ca.display()
         );
         std::fs::write(&path, yaml).expect("write kubeconfig");
-        let listed = load(std::slice::from_ref(&path)).unwrap().unwrap();
+        let (listed, origins) = load(std::slice::from_ref(&path)).unwrap().unwrap();
         let entry = contexts(&listed)
             .into_iter()
             .find(|entry| entry.name == "ctx")
             .expect("context listed");
         let runtime = Handle::current();
 
-        let first = reload(std::slice::from_ref(&path), &entry, &listed).expect("first reload");
+        let first = reload(
+            std::slice::from_ref(&path),
+            &entry,
+            &listed,
+            origins.get("ctx"),
+        )
+        .expect("first reload");
         let before = backend_of(first, &entry.name, &runtime).await;
         std::fs::write(&ca, CA_TWO).expect("rewrite CA in place");
-        let second = reload(std::slice::from_ref(&path), &entry, &listed).expect("second reload");
+        let second = reload(
+            std::slice::from_ref(&path),
+            &entry,
+            &listed,
+            origins.get("ctx"),
+        )
+        .expect("second reload");
         let after = backend_of(second, &entry.name, &runtime).await;
 
         let before = before.endpoint.expect("first endpoint");
@@ -1203,6 +1234,16 @@ mod wrapper_tests {
 
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_plugin_folder_stays_where_it_was() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(
+            default_plugin_dir().unwrap(),
+            home.join("Library/Application Support/kybernetra/plugins")
+        );
     }
 
     fn wrapped(path: &std::path::Path, script: &str) -> std::process::Child {

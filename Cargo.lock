@@ -4423,6 +4423,7 @@ dependencies = [
  "kube",
  "kybernetra",
  "ring",
+ "serde",
  "serde-saphyr 3.2.0",
  "serde_json",
  "tempfile",

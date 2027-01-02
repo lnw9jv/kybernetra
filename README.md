@@ -38,8 +38,8 @@ The app lists contexts and connects when you choose one. It never loads
 to switch to another one. Nothing changes until you choose it, and open terminals
 stay connected. Press Cmd-R to retry, or `r` in the table to read only that list
 again on the same connection. Cmd-R reads the kubeconfig again, but if
-the context now points at another server or CA, as a recreated local cluster does, or its proxy or TLS
-settings changed, restart the app. Tab and Shift-Tab move between the list and
+another kubeconfig file now defines the context, or the context now points at another server or CA,
+as a recreated local cluster does, or its proxy or TLS settings changed, restart the app. Tab and Shift-Tab move between the list and
 the details panel; only the side that has the keys shows an accented
 highlight. Escape in the panel goes back one step and Cmd-W closes it. Cmd-Q quits.
 Press `?` (Shift-/) to see the keys that work where you are; they fade after five

@@ -76,6 +76,8 @@ until the cause is fixed.
 
 ## Contract for #31: storage and context history
 
+Adopted in [cluster-settings.md](cluster-settings.md).
+
 - Settings are keyed by `ClusterId` alone. Also stored: the endpoints
   confirmed for each cluster, and for each context the `ClusterId` first seen
   or last confirmed for it, never merely the last one reached.
@@ -84,7 +86,7 @@ until the cause is fixed.
   name) is not enough: `default` in `dev.yaml` and in `prod.yaml` would
   overwrite each other and look moved at every switch. In a merged
   `$KUBECONFIG` the first file that defines the name counts, as in the merge
-  itself; `kube::load` drops that origin today, so #31 must keep it. Links
+  itself; `kube::load` keeps that origin. Links
   in the path are not resolved, so a link turned to another file is noticed
   as a move. A context without history has not moved: the rules for its
   cluster and endpoint apply. Required tests:
@@ -104,7 +106,7 @@ until the cause is fixed.
 - Read-only always follows the `ClusterId`, through any endpoint. Write
   access extends to a context on a confirmed endpoint, but a new endpoint
   needs confirmation, because of clones. This narrows "a new context of a
-  known cluster takes that cluster's setting": agree on it in #31.
+  known cluster takes that cluster's setting": agreed in #31.
 - An unknown `ClusterId` should start read-only.
 - Policy revision: stored with each cluster's setting, it changes with every
   change of the setting and never returns to an earlier value, also when
