@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+# A preview build that never writes, whatever the settings say.
+read-only = []
+
 [dependencies]
 
 [workspace]

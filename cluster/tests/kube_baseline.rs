@@ -16,6 +16,7 @@ use kybernetra::catalog::Resource;
 use kybernetra::session::{Row, WatchUpdate};
 use kybernetra::table_view::{SortBy, TableView};
 use kybernetra_cluster::kube::{self, Io};
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{Backend, Connector as _, Discovery};
 
 struct Client {
@@ -31,7 +32,10 @@ impl Client {
             .expect("a readable kubeconfig")
             .expect("a context");
         assert_eq!(entries.len(), 1);
-        let backend = connector.connect(&entries[0]).await.expect("connected");
+        let backend = connector
+            .connect(&entries[0], Store::temp())
+            .await
+            .expect("connected");
         let found = backend.discover().await.expect("discovered");
         Self { backend, found, io }
     }

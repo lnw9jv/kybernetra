@@ -48,3 +48,9 @@ jobs:
           unset KUBECONFIG
           cargo clippy --locked --workspace --all-targets --features baseline -- -D warnings
           cargo test --locked --workspace --features baseline
+      # A preview build that never writes, whatever the settings say.
+      - name: Check the read-only build
+        run: |
+          unset KUBECONFIG
+          cargo clippy --locked --workspace --all-targets --features read-only -- -D warnings
+          cargo test --locked -p kybernetra-app --features read-only --test read_only

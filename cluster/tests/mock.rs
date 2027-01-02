@@ -9,12 +9,14 @@ use futures::executor::block_on;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use kybernetra::catalog::Resource;
+use kybernetra::cluster::Access;
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::health::Level;
 use kybernetra::logs::{LogEnd, LogEvent, LogRequest};
 use kybernetra::session::{Failure, Row, WatchUpdate};
 use kybernetra::topology::{ContainerKind, ObjectRef};
 use kybernetra_cluster::mock::{MockCluster, MockConnector, demo};
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{Backend, Connector as _, ContextEntry, Source};
 
 fn kind(group: &str, plural: &str) -> Resource {
@@ -55,7 +57,12 @@ fn connected() -> (MockCluster, Arc<dyn Backend>) {
     let mut connector = MockConnector::new();
     let e = entry("a", Source::Demo);
     connector.add(&e, cluster.clone());
-    let backend = block_on(kybernetra_cluster::Connector::connect(&connector, &e)).unwrap();
+    let backend = block_on(kybernetra_cluster::Connector::connect(
+        &connector,
+        &e,
+        Store::temp(),
+    ))
+    .unwrap();
     (cluster, backend)
 }
 
@@ -203,7 +210,13 @@ fn rejected_auth_then_success() {
     let mut connector = MockConnector::new();
     let e = entry("a", Source::Demo);
     connector.add(&e, cluster.clone());
-    let connect = || block_on(kybernetra_cluster::Connector::connect(&connector, &e));
+    let connect = || {
+        block_on(kybernetra_cluster::Connector::connect(
+            &connector,
+            &e,
+            Store::temp(),
+        ))
+    };
 
     assert!(matches!(connect(), Err(Failure::Unauthorized(_))));
     assert!(connect().is_ok());
@@ -216,6 +229,7 @@ fn unknown_context_is_a_config_failure() {
     let result = block_on(kybernetra_cluster::Connector::connect(
         &connector,
         &entry("nope", Source::Demo),
+        Store::temp(),
     ));
     assert!(matches!(result, Err(Failure::Config(_))));
 }
@@ -266,6 +280,7 @@ fn connector_routes_by_id_for_lookalike_names() {
     let a = block_on(kybernetra_cluster::Connector::connect(
         &connector,
         &demo_staging,
+        Store::temp(),
     ))
     .unwrap();
     assert_eq!((first.connects(), second.connects()), (1, 0));
@@ -275,7 +290,9 @@ fn connector_routes_by_id_for_lookalike_names() {
     );
 
     let b = block_on(kybernetra_cluster::Connector::connect(
-        &connector, &lookalike,
+        &connector,
+        &lookalike,
+        Store::temp(),
     ))
     .unwrap();
     assert_eq!((first.connects(), second.connects()), (1, 1));
@@ -285,12 +302,29 @@ fn connector_routes_by_id_for_lookalike_names() {
     );
 }
 
+fn writable_for(connector: &MockConnector, entry: &ContextEntry) -> Store {
+    let store = Store::temp();
+    let identity = block_on(connector.cluster(entry).unwrap().identity());
+    let seen = match store.access(None, &identity) {
+        Access::ReadOnly(seen) => seen,
+        other => panic!("expected read-only before opening, got {other:?}"),
+    };
+    match store.turn_read_only_off(None, seen.as_ref(), &identity) {
+        Ok(Access::Writable(_)) => store,
+        other => panic!("expected writable, got {other:?}"),
+    }
+}
+
 fn demo_backend(index: usize) -> (ContextEntry, Arc<dyn Backend>) {
     let (contexts, connector) = demo();
     let entry = contexts[index].clone();
     // mock-slow waits 3 s on a timer; tests do not.
     connector.cluster(&entry).unwrap().delay(Duration::ZERO);
-    let backend = block_on(kybernetra_cluster::Connector::connect(&connector, &entry)).unwrap();
+    let store = writable_for(&connector, &entry);
+    let backend = block_on(kybernetra_cluster::Connector::connect(
+        &connector, &entry, store,
+    ))
+    .unwrap();
     (entry, backend)
 }
 
@@ -433,6 +467,7 @@ fn demo_uids_are_unique_and_have_no_empty_group_part() {
     let backend = block_on(kybernetra_cluster::Connector::connect(
         &connector,
         &contexts[0],
+        Store::temp(),
     ))
     .unwrap();
 
@@ -624,7 +659,7 @@ const CHECKOUT: &str = "checkout-7d9f-abcde";
 fn a_log_stream_delivers_history_then_new_lines() {
     let (contexts, connector) = demo();
     let cluster = connector.cluster(&contexts[0]).unwrap();
-    let backend = block_on(connector.connect(&contexts[0])).unwrap();
+    let backend = block_on(connector.connect(&contexts[0], Store::temp())).unwrap();
     let mut log = backend.logs(log_of(pod_ref(&backend, CHECKOUT), "app", false));
     let Some(LogEvent::Lines(first)) = block_on(log.next()) else {
         panic!("expected the history first");
@@ -690,7 +725,14 @@ fn shell(
 ) -> (mpsc::Sender<ExecInput>, BoxStream<'static, ExecEvent>) {
     let (tx, rx) = mpsc::channel(16);
     let container = "app".into();
-    (tx, backend.exec(ExecRequest { pod, container }, rx))
+    let revision = match block_on(backend.access()) {
+        Access::Writable(revision) => revision,
+        other => panic!("expected writable, got {other:?}"),
+    };
+    (
+        tx,
+        backend.exec(ExecRequest { pod, container }, revision, rx),
+    )
 }
 
 /// All it prints until it waits, and how it ended.
@@ -747,7 +789,8 @@ fn a_shell_opens_only_in_the_pod_asked_for() {
 fn typed_text_is_kept_only_when_a_test_asks() {
     let (contexts, connector) = demo();
     let cluster = connector.cluster(&contexts[0]).unwrap();
-    let backend = block_on(connector.connect(&contexts[0])).unwrap();
+    let store = writable_for(&connector, &contexts[0]);
+    let backend = block_on(connector.connect(&contexts[0], store)).unwrap();
     for (index, recorded) in [(0, false), (1, true)] {
         if recorded {
             cluster.record_exec_input();
@@ -824,8 +867,18 @@ fn contexts_on_one_mock_cluster_share_its_identity() {
     let b = entry("b", Source::Demo);
     connector.add(&a, cluster.clone());
     connector.add(&b, cluster.clone());
-    let first = block_on(kybernetra_cluster::Connector::connect(&connector, &a)).unwrap();
-    let second = block_on(kybernetra_cluster::Connector::connect(&connector, &b)).unwrap();
+    let first = block_on(kybernetra_cluster::Connector::connect(
+        &connector,
+        &a,
+        Store::temp(),
+    ))
+    .unwrap();
+    let second = block_on(kybernetra_cluster::Connector::connect(
+        &connector,
+        &b,
+        Store::temp(),
+    ))
+    .unwrap();
     assert_eq!(block_on(first.identity()), identity);
     assert_eq!(block_on(second.identity()), identity);
 
@@ -838,7 +891,12 @@ fn contexts_on_one_mock_cluster_share_its_identity() {
     let mut other_connector = MockConnector::new();
     let c = entry("c", Source::Demo);
     other_connector.add(&c, other);
-    let third = block_on(kybernetra_cluster::Connector::connect(&other_connector, &c)).unwrap();
+    let third = block_on(kybernetra_cluster::Connector::connect(
+        &other_connector,
+        &c,
+        Store::temp(),
+    ))
+    .unwrap();
     assert_eq!(block_on(third.identity()), other_identity);
     assert_ne!(identity, other_identity);
 }
@@ -875,8 +933,18 @@ fn a_context_can_move_to_a_known_cluster() {
     let mut after = MockConnector::new();
     after.add(&context, second);
 
-    let a = block_on(kybernetra_cluster::Connector::connect(&before, &context)).unwrap();
-    let b = block_on(kybernetra_cluster::Connector::connect(&after, &context)).unwrap();
+    let a = block_on(kybernetra_cluster::Connector::connect(
+        &before,
+        &context,
+        Store::temp(),
+    ))
+    .unwrap();
+    let b = block_on(kybernetra_cluster::Connector::connect(
+        &after,
+        &context,
+        Store::temp(),
+    ))
+    .unwrap();
     assert_eq!(block_on(a.identity()), first_identity);
     assert_eq!(block_on(b.identity()), second_identity);
 }
@@ -888,8 +956,12 @@ fn demo_clusters_are_known_and_distinct() {
     let (contexts, connector) = demo();
     let mut clusters = Vec::new();
     for context in &contexts {
-        let backend =
-            block_on(kybernetra_cluster::Connector::connect(&connector, context)).unwrap();
+        let backend = block_on(kybernetra_cluster::Connector::connect(
+            &connector,
+            context,
+            Store::temp(),
+        ))
+        .unwrap();
         let Identity::Known { cluster, endpoint } = block_on(backend.identity()) else {
             panic!("demo cluster {} must be known", context.name);
         };

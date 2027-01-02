@@ -10,14 +10,18 @@ use gpui_kit::component::diff::{Diff, DiffFile, DiffParseError, DiffState};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, IntoElement as _, ParentElement as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, relative,
     rems,
 };
+use kybernetra::cluster::{Access, Revision};
 use kybernetra::health::Level;
-use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review, Reviewed};
 use kybernetra::topology::{ObjectRef, TopologyError};
+use kybernetra_cluster::policy::refusal;
+use kybernetra_cluster::settings::Store;
 
+use crate::policy;
 use crate::shell::{Shell, YamlApply, YamlBack, YamlClose, YamlEdit, YamlReview, target_text};
 use crate::topology::error_text;
 use crate::ui::{button, icon_button, main_button, note, once, subject, view_head};
@@ -77,6 +81,8 @@ struct Shown {
 struct Draft {
     /// Why the last review failed, until the text changes.
     problem: Option<(Level, String)>,
+    /// Why a privileged step was refused, until the policy changes or the next review.
+    policy: Option<String>,
     /// Asked to leave this way, and warned. Only until the next step.
     leaving: Option<Leave>,
     /// The key that asked was released since.
@@ -99,6 +105,7 @@ enum Reviewing {
         after: Manifest,
         diff: Option<Difference>,
         notes: Vec<String>,
+        revision: Revision,
     },
     /// Approved and sent. It cannot be called back.
     Applying { after: Manifest, diff: Difference },
@@ -126,6 +133,8 @@ pub(crate) struct YamlPane {
     result: Option<Result<Shown, TopologyError>>,
     /// Why `e` did nothing, or how an apply ended.
     notice: Option<(Level, String)>,
+    /// Why a privileged step was refused, until the policy changes.
+    policy: Option<String>,
     /// Dropping it cancels the read or the dry run, but perhaps not an apply.
     pub task: Option<Task<()>>,
 }
@@ -138,12 +147,14 @@ impl YamlPane {
             from_details,
             result: None,
             notice: None,
+            policy: None,
             task: None,
         }
     }
 
     pub fn loading(&mut self) {
         self.notice = None;
+        self.policy = None;
         self.result = None;
     }
 
@@ -172,6 +183,7 @@ impl YamlPane {
     /// Shows or hides a Secret's values. Does nothing for anything else.
     pub fn reveal(&mut self, window: &mut Window, cx: &mut App) {
         self.notice = None;
+        self.policy = None;
         let Some(Ok(shown)) = &mut self.result else {
             return;
         };
@@ -204,7 +216,12 @@ impl YamlPane {
     }
 
     /// Makes the text editable.
-    pub fn edit(&mut self, cx: &mut Context<Shell>) {
+    pub fn edit(&mut self, access: &Access, store: &Store, cx: &mut Context<Shell>) {
+        if !matches!(access, Access::Writable(_)) {
+            self.policy = Some(policy::words(access, store));
+            return;
+        }
+        self.policy = None;
         let Some(shown) = self.shown() else {
             return;
         };
@@ -224,12 +241,27 @@ impl YamlPane {
         });
         shown.draft = Some(Draft {
             problem: None,
+            policy: None,
             leaving: None,
             let_go: false,
             held: false,
             review: None,
             _changes: changes,
         });
+    }
+
+    /// A policy change clears what was said about the policy, and says the new
+    /// notice where the sidebar is hidden.
+    pub fn policy_changed(&mut self, notice: Option<String>) {
+        self.policy = None;
+        let Some(Ok(shown)) = &mut self.result else {
+            self.policy = notice;
+            return;
+        };
+        match &mut shown.draft {
+            Some(draft) => draft.policy = notice,
+            None => self.policy = notice,
+        }
     }
 
     /// The text moved on from whatever was said about it.
@@ -308,8 +340,8 @@ impl YamlPane {
             .as_mut()
             .filter(|draft| draft.review.is_none())
             // A key still down from before must not wipe out why that failed.
-            .filter(|draft| draft.problem.is_none() || !draft.held)?;
-        draft.problem = None;
+            .filter(|draft| !draft.held || (draft.policy.is_none() && draft.problem.is_none()))?;
+        draft.policy = None;
         draft.leaving = None;
         draft.held = true;
         let text = shown.editor.read(cx).value().to_string();
@@ -317,14 +349,23 @@ impl YamlPane {
         Some((shown.manifest.clone(), text))
     }
 
-    pub fn reviewed(&mut self, result: Result<Review, DraftError>, cx: &mut App) {
+    pub fn reviewed(&mut self, result: Result<Reviewed, DraftError>, cx: &mut App) {
         let Some(shown) = self.shown() else { return };
         let Some(draft) = shown.draft.as_mut() else {
             return;
         };
+        if let Err(DraftError::ReadOnly(access)) = &result {
+            draft.review = None;
+            draft.leaving = None;
+            draft.policy = Some(refusal(access));
+            return;
+        }
         let before = &shown.manifest.text;
         let review = match result {
-            Ok(Review { after, notes }) => {
+            Ok(Reviewed {
+                review: Review { after, notes },
+                revision,
+            }) => {
                 let Some(Reviewing::Asking(draft)) = draft.review.take() else {
                     return;
                 };
@@ -334,6 +375,7 @@ impl YamlPane {
                         after,
                         diff,
                         notes,
+                        revision,
                     })
                     .map_err(|_| None)
             }
@@ -347,8 +389,12 @@ impl YamlPane {
             Err(error) => Err(Some(error)),
         };
         draft.leaving = None;
+        draft.policy = None;
         draft.review = match review {
-            Ok(review) => Some(review),
+            Ok(review) => {
+                draft.problem = None;
+                Some(review)
+            }
             Err(error) => {
                 let text = match error {
                     // Never a review that shows nothing: it is what gets approved.
@@ -361,9 +407,9 @@ impl YamlPane {
         };
     }
 
-    /// The base and the approved draft to apply, once. Nothing unless a review
-    /// is on screen that shows a change.
-    pub fn approve(&mut self) -> Option<(Manifest, String)> {
+    /// The base, the approved draft and the revision it began under, to apply,
+    /// once. Nothing unless a review is on screen that shows a change.
+    pub fn approve(&mut self) -> Option<(Manifest, String, Revision)> {
         let shown = self.shown()?;
         let draft = shown.draft.as_mut()?;
         if let Some(Reviewing::Asking(_)) = draft.review {
@@ -377,12 +423,13 @@ impl YamlPane {
                 draft: text,
                 after,
                 diff: Some(diff),
+                revision,
                 ..
             }) => {
                 draft.leaving = None;
                 draft.held = true;
                 draft.review = Some(Reviewing::Applying { after, diff });
-                Some((shown.manifest.clone(), text))
+                Some((shown.manifest.clone(), text, revision))
             }
             other => {
                 draft.review = other;
@@ -484,6 +531,7 @@ impl YamlPane {
     /// as it was read.
     pub fn back(&mut self, window: &mut Window, cx: &mut App) {
         self.notice = None;
+        self.policy = None;
         if let Some(Reviewing::Applying { .. }) = self.draft().and_then(|d| d.review.as_ref()) {
             return; // there is no way back from it
         }
@@ -529,6 +577,9 @@ impl YamlPane {
             Some(Ok(shown)) => shown,
         };
         let Some(draft) = &shown.draft else {
+            if let Some(policy) = &self.policy {
+                return Some(policy.clone());
+            }
             return self.notice.as_ref().map(|(_, text)| text.clone());
         };
         if let Some(how) = draft.leaving {
@@ -549,8 +600,13 @@ impl YamlPane {
                 "This draft has changes. {key} again discards them."
             ));
         }
-        if let Some(problem) = &draft.problem {
-            return Some(problem.1.clone());
+        if draft.review.is_none() {
+            if let Some(policy) = &draft.policy {
+                return Some(policy.clone());
+            }
+            if let Some(problem) = &draft.problem {
+                return Some(problem.1.clone());
+            }
         }
         Some(match &draft.review {
             None if shown.manifest.masked.is_some() => {
@@ -603,6 +659,9 @@ impl YamlPane {
             Some(Ok(shown)) => shown,
         };
         let Some(draft) = &shown.draft else {
+            if self.policy.is_some() {
+                return Level::Warning;
+            }
             return self
                 .notice
                 .as_ref()
@@ -611,8 +670,13 @@ impl YamlPane {
         if draft.leaving.is_some() {
             return Level::Warning;
         }
-        if let Some((level, _)) = draft.problem {
-            return level;
+        if draft.review.is_none() {
+            if draft.policy.is_some() {
+                return Level::Warning;
+            }
+            if let Some((level, _)) = draft.problem {
+                return level;
+            }
         }
         match &draft.review {
             Some(Reviewing::Changed { .. }) => Level::Warning,
@@ -627,7 +691,7 @@ impl YamlPane {
     }
 
     /// The keys that do something now.
-    pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+    pub fn keys(&self, access: &Access) -> Vec<(&'static str, &'static str)> {
         const ENTER: &str = "\u{2318}\u{21b5}";
         match self.stage() {
             Stage::View => {
@@ -635,7 +699,8 @@ impl YamlPane {
                 let hidden =
                     shown.and_then(|shown| shown.manifest.masked.as_ref().map(|_| !shown.revealed));
                 let mut keys = Vec::new();
-                if shown.is_some() && hidden != Some(true) {
+                if shown.is_some() && hidden != Some(true) && matches!(access, Access::Writable(_))
+                {
                     keys.push(("e", "Edit"));
                 }
                 match hidden {
@@ -680,7 +745,7 @@ impl YamlPane {
         }
     }
 
-    pub fn render(&self, cx: &mut Context<Shell>) -> Div {
+    pub fn render(&self, cx: &mut Context<Shell>, policy: Option<AnyElement>) -> Div {
         let key = |stage: Stage, key| (self.stage() == stage).then_some(key);
         let close = icon_button(
             "yaml-close",
@@ -783,6 +848,7 @@ impl YamlPane {
                         target_text("yaml-target", rems(9.), self.header()),
                         cx,
                     ))
+                    .children(policy)
                     .children(apply),
             )
             // A row of its own: `Apply` must not come up where `Review` was
@@ -848,6 +914,7 @@ fn draft_error_text(error: &DraftError) -> String {
         DraftError::Rejected(reason) => format!("The server refused it: {reason}"),
         DraftError::Read(error) => error_text(error),
         DraftError::Changed(_) => "Someone changed this object".into(),
+        DraftError::ReadOnly(access) => refusal(access),
     }
 }
 

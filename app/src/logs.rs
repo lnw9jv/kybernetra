@@ -7,10 +7,11 @@ use std::ops::Range;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    Context, Div, InteractiveElement as _, IntoElement as _, ListHorizontalSizingBehavior,
-    ParentElement as _, Pixels, ScrollEvent, ScrollHandle, ScrollStrategy, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle, Window, div,
-    point, prelude::FluentBuilder as _, px, rems, uniform_list,
+    AnyElement, Context, Div, InteractiveElement as _, IntoElement as _,
+    ListHorizontalSizingBehavior, ParentElement as _, Pixels, ScrollEvent, ScrollHandle,
+    ScrollStrategy, Stateful, StatefulInteractiveElement as _, Styled as _, Task,
+    UniformListScrollHandle, Window, div, point, prelude::FluentBuilder as _, px, rems,
+    uniform_list,
 };
 use kybernetra::health::Level;
 use kybernetra::logs::{Container, LogBuffer, LogEnd, LogEvent};
@@ -278,7 +279,12 @@ impl LogPane {
             .collect()
     }
 
-    pub fn render(&self, window: &Window, cx: &mut Context<Shell>) -> Div {
+    pub fn render(
+        &self,
+        window: &Window,
+        cx: &mut Context<Shell>,
+        policy: Option<AnyElement>,
+    ) -> Div {
         let close = icon_button("logs-close", IconName::X, "Close", Some("esc"), cx)
             .on_click(cx.listener(|this, _, window, cx| this.logs_close(&LogsClose, window, cx)));
         let reading = self.reading.as_ref().filter(|_| self.choosing.is_none());
@@ -368,6 +374,7 @@ impl LogPane {
                         target_text("log-header", rems(9.), self.header()),
                         cx,
                     ))
+                    .children(policy)
                     .children(actions.into_iter().flatten())
                     .child(close),
             )

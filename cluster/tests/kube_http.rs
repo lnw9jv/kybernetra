@@ -24,6 +24,7 @@ use kybernetra::logs::{LogEnd, LogEvent, LogRequest};
 use kybernetra::session::{Failure, ListState, Row, Session, WatchUpdate};
 use kybernetra::topology::{Branch, IssueKind, ObjectRef, Relation, TopologyError, resolve};
 use kybernetra_cluster::kube::{self, Io, NO_TLS_TEXT, REQUEST_TIMEOUT};
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{Backend, Connector, ContextEntry, Router, mock};
 
 const CHILD_ENV: &str = "KYB_HTTP_CHILD";
@@ -239,7 +240,7 @@ fn discovery_lists_watches_and_cluster_scope() {
         with_fixture(async |fixture, io| {
             let (entries, router) = load_router(fixture.kubeconfig_path(), &io);
             let backend_a = router
-                .connect(entry(&entries, CTX_A))
+                .connect(entry(&entries, CTX_A), Store::temp())
                 .await
                 .expect("connect A");
             let catalog_a = backend_a.discover().await.expect("discover A").resources;
@@ -296,7 +297,7 @@ fn offline_503_stale_state_and_recovery() {
         with_fixture(async |fixture, io| {
             let (entries, router) = load_router(fixture.kubeconfig_path(), &io);
             let backend_a = router
-                .connect(entry(&entries, CTX_A))
+                .connect(entry(&entries, CTX_A), Store::temp())
                 .await
                 .expect("connect A");
             let catalog_a = backend_a.discover().await.expect("discover A").resources;
@@ -405,7 +406,7 @@ fn empty_lists_unauthorized_retry_and_forbidden() {
 
             // B: empty ConfigMaps, orders-api pod, no slowwidgets.
             let backend_b = router
-                .connect(entry(&entries, CTX_B))
+                .connect(entry(&entries, CTX_B), Store::temp())
                 .await
                 .expect("connect B");
             let catalog_b = backend_b.discover().await.expect("discover B").resources;
@@ -423,7 +424,7 @@ fn empty_lists_unauthorized_retry_and_forbidden() {
 
             // Unauthorized: 401 on discovery, then succeeds after auth-ok.
             let backend_u = router
-                .connect(entry(&entries, CTX_UNAUTHORIZED))
+                .connect(entry(&entries, CTX_UNAUTHORIZED), Store::temp())
                 .await
                 .expect("connect unauthorized");
             assert!(matches!(
@@ -442,7 +443,7 @@ fn empty_lists_unauthorized_retry_and_forbidden() {
 
             // Forbidden: discovery succeeds, Pods LIST returns 403.
             let backend_f = router
-                .connect(entry(&entries, CTX_FORBIDDEN))
+                .connect(entry(&entries, CTX_FORBIDDEN), Store::temp())
                 .await
                 .expect("connect forbidden");
             let catalog_f = backend_f
@@ -473,11 +474,11 @@ fn hold_cancellation_and_b_isolation() {
         with_fixture(async |fixture, io| {
             let (entries, router) = load_router(fixture.kubeconfig_path(), &io);
             let backend_a = router
-                .connect(entry(&entries, CTX_A))
+                .connect(entry(&entries, CTX_A), Store::temp())
                 .await
                 .expect("connect A");
             let backend_b = router
-                .connect(entry(&entries, CTX_B))
+                .connect(entry(&entries, CTX_B), Store::temp())
                 .await
                 .expect("connect B");
 
@@ -635,7 +636,7 @@ const POD_UID: &str = "uid-t-pod-abcde";
 async fn connect_topology(fixture: &Fixture, io: &Io) -> Topo {
     let (entries, router) = load_router(fixture.kubeconfig_path(), io);
     let backend = router
-        .connect(entry(&entries, CTX_TOPO))
+        .connect(entry(&entries, CTX_TOPO), Store::temp())
         .await
         .expect("connect topology");
     let catalog = backend
@@ -1004,7 +1005,7 @@ fn an_unverified_server_is_not_asked_who_it_is() {
         with_fixture(async |fixture, io| {
             let (entries, router) = load_router(fixture.kubeconfig_path(), &io);
             let backend = router
-                .connect(entry(&entries, CTX_A))
+                .connect(entry(&entries, CTX_A), Store::temp())
                 .await
                 .expect("connect A");
             assert_eq!(

@@ -67,6 +67,8 @@ impl Revision {
 /// What one connection may do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Access {
+    /// The identity is being read. Not writable; everything else keeps working.
+    Checking,
     Writable(Revision),
     /// The setting of the cluster, or, without a revision, the default of one
     /// that has no setting yet.
@@ -82,4 +84,11 @@ pub enum Restriction {
     /// The context reached this other cluster before.
     Moved(ClusterId),
     NewEndpoint,
+    /// This build never writes.
+    Build,
+}
+
+/// Whether this build never writes, whatever the settings say.
+pub const fn read_only_build() -> bool {
+    cfg!(feature = "read-only")
 }

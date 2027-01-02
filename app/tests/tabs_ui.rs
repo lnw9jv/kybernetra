@@ -35,7 +35,8 @@ async fn open(cx: &mut TestAppContext) -> Opened {
     let clusters = [0, 1].map(|ix| connector.cluster(&contexts[ix]).unwrap());
     clusters.iter().for_each(MockCluster::record_exec_input);
     clusters[1].delay(Default::default());
-    let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+    let store = common::writable_demo_store();
+    let (shell, mut cx) = common::open_with_store(cx, contexts, Arc::new(connector), store).await;
     keys(&mut cx, "enter");
     (shell, cx, clusters)
 }

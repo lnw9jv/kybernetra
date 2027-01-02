@@ -19,6 +19,7 @@ use kybernetra::session::{Row, WatchUpdate};
 use kybernetra_cluster::Connector as _;
 use kybernetra_cluster::kube::baseline::{Point, RECORDER};
 use kybernetra_cluster::kube::{self, Io};
+use kybernetra_cluster::settings::Store;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -55,7 +56,7 @@ async fn measure() -> Result<(), String> {
     let io = Io::new().map_err(|error| error.to_string())?;
     let contexts = kube::from_paths(vec![path.into()], &io);
     let (entries, connector) = contexts.ok().flatten().ok_or("no kubeconfig")?;
-    let backend = connector.connect(&entries[0]).await;
+    let backend = connector.connect(&entries[0], Store::temp()).await;
     let backend = backend.map_err(|failure| format!("{failure:?}"))?;
     let found = backend.discover().await;
     let found = found.map_err(|failure| format!("{failure:?}"))?.resources;

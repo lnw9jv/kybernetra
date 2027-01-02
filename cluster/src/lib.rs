@@ -9,10 +9,12 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt as _, channel::mpsc};
 use kybernetra::catalog::Resource;
-use kybernetra::cluster::Identity;
+use kybernetra::cluster::{Access, ClusterId, Identity, Revision};
 use kybernetra::exec::{ExecEvent, ExecInput, ExecRequest};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest, clean};
-use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Reviewed};
+
+use crate::settings::Store;
 use kybernetra::session::{Failure, Received, Skipped, WatchUpdate};
 use kybernetra::topology::{
     Endpoint, EndpointLink, EndpointTarget, Facts, Input, Issue, IssueKind, Kind, ObjectRef,
@@ -23,6 +25,7 @@ pub mod kube;
 mod manifest;
 mod merged;
 pub mod mock;
+pub mod policy;
 mod router;
 pub mod settings;
 
@@ -409,8 +412,23 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Which cluster this connection reaches, and the endpoint it was reached
-    /// through. Asks anew on each call.
+    /// through. Read once per connection: the first `Known` answer is kept; an
+    /// `Unclear` answer is asked again on the next call.
     fn identity(&self) -> BoxFuture<'static, Identity>;
+
+    /// What this connection may do now. Blocking file I/O: never on the UI thread.
+    fn access(&self) -> BoxFuture<'static, Access>;
+
+    fn turn_read_only_on(&self) -> BoxFuture<'static, Result<(), &'static str>>;
+
+    fn turn_read_only_off(
+        &self,
+        seen: Option<Revision>,
+    ) -> BoxFuture<'static, Result<Access, &'static str>>;
+
+    fn confirm_cluster(&self, from: ClusterId) -> BoxFuture<'static, Result<Access, &'static str>>;
+
+    fn confirm_endpoint(&self) -> BoxFuture<'static, Result<Access, &'static str>>;
 
     /// The cluster's kinds, and the groups that had to be left out.
     fn discover(&self) -> BoxFuture<'static, Result<Discovery, Failure>>;
@@ -454,13 +472,13 @@ pub trait Backend: Send + Sync + 'static {
     fn manifest(&self, object: ObjectRef) -> BoxFuture<'static, Result<Manifest, TopologyError>>;
 
     /// What the server would store if `draft`, an edit of `base`, were sent.
-    /// Nothing is stored.
+    /// Nothing is stored. Returns the revision the dry run began under.
     fn dry_run(
         &self,
         object: ObjectRef,
         base: Manifest,
         draft: String,
-    ) -> BoxFuture<'static, Result<Review, DraftError>>;
+    ) -> BoxFuture<'static, Result<Reviewed, DraftError>>;
 
     /// Stores `draft`, an edit of `base`, and returns the object as stored. Never
     /// sent twice, unless the server refused it for its version alone. Dropping
@@ -470,6 +488,7 @@ pub trait Backend: Send + Sync + 'static {
         object: ObjectRef,
         base: Manifest,
         draft: String,
+        revision: Revision,
     ) -> BoxFuture<'static, Result<Manifest, ApplyError>>;
 
     /// A shell in one container of a running Pod. Nothing of `input` is sent,
@@ -479,6 +498,7 @@ pub trait Backend: Send + Sync + 'static {
     fn exec(
         &self,
         request: ExecRequest,
+        revision: Revision,
         input: mpsc::Receiver<ExecInput>,
     ) -> BoxStream<'static, ExecEvent>;
 
@@ -491,5 +511,6 @@ pub trait Connector: Send + Sync + 'static {
     fn connect(
         &self,
         entry: &ContextEntry,
+        store: Store,
     ) -> BoxFuture<'static, Result<Arc<dyn Backend>, Failure>>;
 }

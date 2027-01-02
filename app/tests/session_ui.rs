@@ -13,6 +13,7 @@ use kybernetra::topology::{Kind, ObjectRef, Relation};
 use kybernetra_app::chrome::place;
 use kybernetra_app::shell::{Shell, catalog_note, failure_message, list_message, stale_banner};
 use kybernetra_cluster::mock::{MockCluster, MockConnector, demo};
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{ContextEntry, Source};
 
 fn kind(group: &str, plural: &str, namespaced: bool) -> Resource {
@@ -1417,7 +1418,15 @@ async fn a_new_window_takes_the_system_appearance(cx: &mut TestAppContext) {
     });
     let task = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| Shell::new(window, cx, vec![], Arc::new(MockConnector::new())))
+            cx.new(|cx| {
+                Shell::new(
+                    window,
+                    cx,
+                    vec![],
+                    Arc::new(MockConnector::new()),
+                    Store::temp(),
+                )
+            })
         })
     });
     task.await.expect("window opens");

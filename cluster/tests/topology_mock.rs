@@ -13,6 +13,7 @@ use kybernetra::topology::{
     resolve,
 };
 use kybernetra_cluster::mock::{MockCluster, demo};
+use kybernetra_cluster::settings::Store;
 use kybernetra_cluster::{Backend, Connector};
 
 struct Fixture {
@@ -30,7 +31,7 @@ fn fixture(context: usize) -> Fixture {
     let cluster = connector.cluster(&contexts[context]).unwrap();
     // Discovery of `mock-slow` takes 3 s; this test does not need the wait.
     cluster.delay(std::time::Duration::from_millis(1));
-    let backend = block_on(connector.connect(&contexts[context])).unwrap();
+    let backend = block_on(connector.connect(&contexts[context], Store::temp())).unwrap();
     let catalog = block_on(backend.discover()).unwrap().resources;
     Fixture {
         cluster,

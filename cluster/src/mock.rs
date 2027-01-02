@@ -8,20 +8,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::channel::{mpsc, oneshot};
 use futures::future::{self, BoxFuture};
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt};
 use k8s_openapi::jiff::Timestamp;
 use k8s_openapi::serde_json::{Value, json};
 use kybernetra::catalog::Resource;
-use kybernetra::cluster::{ClusterId, EndpointId, Identity};
+use kybernetra::cluster::{Access, ClusterId, EndpointId, Identity, Restriction, Revision};
 use kybernetra::columns::{Column, Extra};
 use kybernetra::events::{Events, ObjectEvent};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput, ExecRequest};
 use kybernetra::health::{Health, Level, PodLife, PodReport, age, summarize};
 use kybernetra::logs::{Container, LogEnd, LogEvent, LogRequest};
-use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review};
+use kybernetra::manifest::{ApplyError, DraftError, Manifest, Review, Reviewed};
 use kybernetra::session::{Failure, Row, Skipped, WatchUpdate};
 use std::collections::BTreeMap;
+
+use crate::policy::Policy;
+use crate::settings::Store;
 
 use kybernetra::pod::{Condition, ContainerState, Ended, Now, PodState, Quoted, Resources};
 use kybernetra::topology::{
@@ -104,6 +107,7 @@ struct State {
     execs: Vec<Exec>,
     record_exec_input: bool,
     exec_hold: Option<oneshot::Receiver<()>>,
+    access_hold: Option<oneshot::Receiver<()>>,
     watches: Vec<(String, Option<String>)>,
     delay: Option<Duration>,
     connects: usize,
@@ -149,6 +153,8 @@ impl Gate {
 pub struct MockCluster {
     state: Arc<Mutex<State>>,
     pending: Arc<AtomicUsize>,
+    /// Set on a connection made by `connect`; `None` is a bare cluster.
+    policy: Option<Policy>,
 }
 
 impl State {
@@ -173,6 +179,7 @@ impl MockCluster {
                 ..State::default()
             })),
             pending: Arc::default(),
+            policy: None,
         }
     }
 
@@ -383,6 +390,13 @@ impl MockCluster {
         self.state().reads.iter().filter(|k| **k == kind).count()
     }
 
+    /// The next `access` request waits until the gate is released or dropped.
+    pub fn hold_access(&self) -> Gate {
+        let (tx, rx) = oneshot::channel();
+        self.state().access_hold = Some(rx);
+        Gate { tx }
+    }
+
     /// The kind and namespace of every watch started so far, in order.
     pub fn watches(&self) -> Vec<(String, Option<String>)> {
         self.state().watches.clone()
@@ -556,14 +570,22 @@ impl MockCluster {
         state.watchers.len() + state.log_streams.len() + self.pending.load(Ordering::SeqCst)
     }
 
-    fn connect(&self) -> Result<Arc<dyn Backend>, Failure> {
+    fn connect(&self, store: Store) -> Result<Arc<dyn Backend>, Failure> {
         let mut state = self.state();
         state.connects += 1;
         if state.reject_auth > 0 {
             state.reject_auth -= 1;
             return Err(Failure::Unauthorized("token rejected".into()));
         }
-        Ok(Arc::new(self.clone()))
+        let identity = state
+            .identity
+            .clone()
+            .unwrap_or(Identity::Unclear(crate::UNKNOWN_TEXT));
+        drop(state);
+        Ok(Arc::new(MockCluster {
+            policy: Some(Policy::new(store, None, identity)),
+            ..self.clone()
+        }))
     }
 }
 
@@ -1051,6 +1073,76 @@ impl Backend for MockCluster {
         future::ready(identity).boxed()
     }
 
+    fn access(&self) -> BoxFuture<'static, Access> {
+        let cluster = self.clone();
+        let hold = self.state().access_hold.take();
+        let pending = Pending::new(&self.pending);
+        async move {
+            let _pending = pending;
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
+            match &cluster.policy {
+                Some(policy) => policy.access(),
+                None => Access::Restricted(Restriction::Unclear(crate::UNKNOWN_TEXT)),
+            }
+        }
+        .boxed()
+    }
+
+    fn turn_read_only_on(&self) -> BoxFuture<'static, Result<(), &'static str>> {
+        let cluster = self.clone();
+        async move {
+            match &cluster.policy {
+                Some(policy) => policy.turn_read_only_on(),
+                None => Ok(()),
+            }
+        }
+        .boxed()
+    }
+
+    fn turn_read_only_off(
+        &self,
+        seen: Option<Revision>,
+    ) -> BoxFuture<'static, Result<Access, &'static str>> {
+        let cluster = self.clone();
+        async move {
+            match &cluster.policy {
+                Some(policy) => policy.turn_read_only_off(seen),
+                None => Ok(Access::Restricted(Restriction::Unclear(
+                    crate::UNKNOWN_TEXT,
+                ))),
+            }
+        }
+        .boxed()
+    }
+
+    fn confirm_cluster(&self, from: ClusterId) -> BoxFuture<'static, Result<Access, &'static str>> {
+        let cluster = self.clone();
+        async move {
+            match &cluster.policy {
+                Some(policy) => policy.confirm_cluster(from),
+                None => Ok(Access::Restricted(Restriction::Unclear(
+                    crate::UNKNOWN_TEXT,
+                ))),
+            }
+        }
+        .boxed()
+    }
+
+    fn confirm_endpoint(&self) -> BoxFuture<'static, Result<Access, &'static str>> {
+        let cluster = self.clone();
+        async move {
+            match &cluster.policy {
+                Some(policy) => policy.confirm_endpoint(),
+                None => Ok(Access::Restricted(Restriction::Unclear(
+                    crate::UNKNOWN_TEXT,
+                ))),
+            }
+        }
+        .boxed()
+    }
+
     fn watch_timed(
         &self,
         resource: &Resource,
@@ -1161,19 +1253,35 @@ impl Backend for MockCluster {
         object: ObjectRef,
         base: Manifest,
         draft: String,
-    ) -> BoxFuture<'static, Result<Review, DraftError>> {
-        let mut state = self.state();
-        let result = match state.dry_run_answer.take() {
-            Some(result) => result,
-            None => edited(&state, &object, &base, &draft).and_then(|(after, live)| {
-                Ok(Review {
-                    after: render(after)?,
-                    notes: notes(&live),
-                })
-            }),
-        };
-        state.dry_runs += 1;
-        self.answer(state, result)
+    ) -> BoxFuture<'static, Result<Reviewed, DraftError>> {
+        let cluster = self.clone();
+        async move {
+            let Some(policy) = &cluster.policy else {
+                let access = Access::Restricted(Restriction::Unclear(crate::UNKNOWN_TEXT));
+                return Err(DraftError::ReadOnly(access));
+            };
+            let revision = match policy.writable() {
+                Ok(revision) => revision,
+                Err(access) => return Err(DraftError::ReadOnly(access)),
+            };
+            let answer = {
+                let mut state = cluster.state();
+                let result = match state.dry_run_answer.take() {
+                    Some(result) => result,
+                    None => edited(&state, &object, &base, &draft).and_then(|(after, live)| {
+                        Ok(Review {
+                            after: render(after)?,
+                            notes: notes(&live),
+                        })
+                    }),
+                };
+                state.dry_runs += 1;
+                cluster.answer(state, result)
+            };
+            let review = answer.await?;
+            Ok(Reviewed { review, revision })
+        }
+        .boxed()
     }
 
     fn apply(
@@ -1181,21 +1289,36 @@ impl Backend for MockCluster {
         object: ObjectRef,
         base: Manifest,
         draft: String,
+        revision: Revision,
     ) -> BoxFuture<'static, Result<Manifest, ApplyError>> {
-        let mut state = self.state();
-        state.applies += 1;
-        let result = match state.apply_answer.take() {
-            Some(result) => result,
-            None => edited(&state, &object, &base, &draft)
-                .map_err(ApplyError::from)
-                .and_then(|(after, _)| {
-                    let key = key(&object.resource.group, &object.resource.plural);
-                    let at = (key, object.namespace.clone(), object.name.clone());
-                    state.manifests.insert(at, after.clone());
-                    Ok(render(after)?)
-                }),
-        };
-        self.answer(state, result)
+        let cluster = self.clone();
+        async move {
+            let Some(policy) = &cluster.policy else {
+                let access = Access::Restricted(Restriction::Unclear(crate::UNKNOWN_TEXT));
+                return Err(ApplyError::Draft(DraftError::ReadOnly(access)));
+            };
+            if let Err(access) = policy.still(&revision) {
+                return Err(ApplyError::Draft(DraftError::ReadOnly(access)));
+            }
+            let answer = {
+                let mut state = cluster.state();
+                state.applies += 1;
+                let result = match state.apply_answer.take() {
+                    Some(result) => result,
+                    None => edited(&state, &object, &base, &draft)
+                        .map_err(ApplyError::from)
+                        .and_then(|(after, _)| {
+                            let key = key(&object.resource.group, &object.resource.plural);
+                            let at = (key, object.namespace.clone(), object.name.clone());
+                            state.manifests.insert(at, after.clone());
+                            Ok(render(after)?)
+                        }),
+                };
+                cluster.answer(state, result)
+            };
+            answer.await
+        }
+        .boxed()
     }
 
     fn logs(&self, request: LogRequest) -> BoxStream<'static, LogEvent> {
@@ -1226,34 +1349,48 @@ impl Backend for MockCluster {
     fn exec(
         &self,
         request: ExecRequest,
+        revision: Revision,
         input: mpsc::Receiver<ExecInput>,
     ) -> BoxStream<'static, ExecEvent> {
-        let mut state = self.state();
-        let out = match check_pod(&state, &request.pod) {
-            Ok(()) => shell::Shell::greeting(),
-            Err(LogEnd::Replaced) => [ExecEvent::Ended(ExecEnd::Replaced)].into(),
-            Err(_) => [ExecEvent::Ended(ExecEnd::Gone)].into(),
+        let cluster = self.clone();
+        let future = async move {
+            let refusal = match &cluster.policy {
+                Some(policy) => policy.still(&revision).err(),
+                None => Some(Access::Restricted(Restriction::Unclear(
+                    crate::UNKNOWN_TEXT,
+                ))),
+            };
+            if let Some(access) = refusal {
+                return stream::iter([ExecEvent::Ended(ExecEnd::ReadOnly(access))]).boxed();
+            }
+            let mut state = cluster.state();
+            let out = match check_pod(&state, &request.pod) {
+                Ok(()) => shell::Shell::greeting(),
+                Err(LogEnd::Replaced) => [ExecEvent::Ended(ExecEnd::Replaced)].into(),
+                Err(_) => [ExecEvent::Ended(ExecEnd::Gone)].into(),
+            };
+            let (script, said) = mpsc::unbounded();
+            let received = state.record_exec_input.then(Arc::default);
+            state.execs.push(Exec {
+                request,
+                script,
+                received: received.clone(),
+            });
+            shell::Shell {
+                hold: state.exec_hold.take(),
+                out,
+                script: said,
+                input,
+                received,
+                line: Vec::new(),
+                size: (0, 0),
+                flood: 0,
+                ended: false,
+                _pending: Pending::new(&cluster.pending),
+            }
+            .boxed()
         };
-        let (script, said) = mpsc::unbounded();
-        let received = state.record_exec_input.then(Arc::default);
-        state.execs.push(Exec {
-            request,
-            script,
-            received: received.clone(),
-        });
-        shell::Shell {
-            hold: state.exec_hold.take(),
-            out,
-            script: said,
-            input,
-            received,
-            line: Vec::new(),
-            size: (0, 0),
-            flood: 0,
-            ended: false,
-            _pending: Pending::new(&self.pending),
-        }
-        .boxed()
+        stream::once(future).flatten().boxed()
     }
 
     fn active_requests(&self) -> usize {
@@ -1286,9 +1423,10 @@ impl Connector for MockConnector {
     fn connect(
         &self,
         entry: &ContextEntry,
+        store: Store,
     ) -> BoxFuture<'static, Result<Arc<dyn Backend>, Failure>> {
         let result = match self.clusters.get(&entry.id()) {
-            Some(cluster) => cluster.connect(),
+            Some(cluster) => cluster.connect(store),
             None => Err(Failure::Config("unknown context".into())),
         };
         future::ready(result).boxed()
@@ -1695,7 +1833,7 @@ fn demo_context(name: &str) -> ContextEntry {
 }
 
 /// A real UID never holds a colon, so a demo cluster cannot collide with one.
-fn demo_identity(name: &str) -> Identity {
+pub fn demo_identity(name: &str) -> Identity {
     let id = format!("demo:{name}");
     Identity::Known {
         cluster: ClusterId::new(id.clone()),

@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 pub const UNREAD_SETTINGS_TEXT: &str = "the saved cluster settings could not be read";
 pub const DAMAGED_TEXT: &str = "the saved cluster settings are damaged";
 pub const NEWER_TEXT: &str = "the saved cluster settings are from a newer version of Kybernetra";
+pub const UNRECORDED_TEXT: &str = "kybernetra has not recorded which cluster this context reached";
 /// Nothing was changed.
 pub const UNSAVED_TEXT: &str = "the cluster settings could not be saved";
 /// Saved as writable, but read-only could not be turned on.
@@ -55,16 +57,71 @@ pub fn state_dir() -> io::Result<PathBuf> {
 /// itself.
 #[derive(Clone, Debug)]
 pub struct Store {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
+    /// Owns the temporary folder of [`Store::temp`] while any clone lives.
+    #[allow(dead_code)]
+    keep: Option<Arc<tempfile::TempDir>>,
+    read_only_build: bool,
 }
 
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: Some(dir.into()),
+            keep: None,
+            read_only_build: kybernetra::cluster::read_only_build(),
+        }
+    }
+
+    /// A fresh temporary folder, removed when the last clone is dropped. For tests.
+    pub fn temp() -> Self {
+        let dir = tempfile::tempdir().expect("scratch settings dir");
+        Self {
+            dir: Some(dir.path().to_path_buf()),
+            keep: Some(Arc::new(dir)),
+            read_only_build: kybernetra::cluster::read_only_build(),
+        }
+    }
+
+    /// A store whose folder cannot be reached: every read is
+    /// `Restricted(Settings(UNREAD_SETTINGS_TEXT))`, every change fails.
+    pub fn unavailable() -> Self {
+        Self {
+            dir: None,
+            keep: None,
+            read_only_build: kybernetra::cluster::read_only_build(),
+        }
+    }
+
+    /// The settings file's path, for the hint the app shows. `None` when unavailable.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| dir.join(FILE_NAME))
     }
 
     /// Reads the file anew on each call.
     pub fn access(&self, origin: Option<&Origin>, identity: &Identity) -> Access {
+        if self.read_only_build {
+            return Access::Restricted(Restriction::Build);
+        }
+        if let (Some(origin), Identity::Known { cluster, .. }) = (origin, identity)
+            && self
+                .read()
+                .is_ok_and(|stored| stored_history(&stored, origin).is_none())
+            && let Err(text) = self.first_visit(origin, cluster)
+        {
+            return Access::Restricted(Restriction::Settings(text));
+        }
+        self.check(origin, identity)
+    }
+
+    /// What `access` answers, without recording a context seen for the first
+    /// time and without waiting for `clusters.lock`. A context with no history
+    /// yet is refused (`UNRECORDED_TEXT`): only `access` records it. For checks
+    /// made while a privileged step is in flight.
+    pub fn check(&self, origin: Option<&Origin>, identity: &Identity) -> Access {
+        if self.read_only_build {
+            return Access::Restricted(Restriction::Build);
+        }
         let (cluster, endpoint) = match identity {
             Identity::Known { cluster, endpoint } => (cluster, endpoint),
             Identity::Unclear(text) => return Access::Restricted(Restriction::Unclear(text)),
@@ -73,16 +130,10 @@ impl Store {
             Ok(stored) => stored,
             Err(text) => return Access::Restricted(Restriction::Settings(text)),
         };
-        let access = if let Some(origin) = origin
-            && stored_history(&stored, origin).is_none()
-        {
-            match self.first_visit(origin, cluster, endpoint) {
-                Ok(access) => access,
-                Err(text) => return Access::Restricted(Restriction::Settings(text)),
-            }
-        } else {
-            decide(&stored, origin, cluster, endpoint)
-        };
+        if origin.is_some_and(|origin| stored_history(&stored, origin).is_none()) {
+            return Access::Restricted(Restriction::Settings(UNRECORDED_TEXT));
+        }
+        let access = decide(&stored, origin, cluster, endpoint);
         if matches!(access, Access::Writable(_)) && !self.can_share_lock() {
             return Access::Restricted(Restriction::Settings(UNLOCKABLE_TEXT));
         }
@@ -91,6 +142,9 @@ impl Store {
 
     /// For every context of the cluster. Nothing to do for an unknown one.
     pub fn turn_read_only_on(&self, cluster: &ClusterId) -> Result<(), &'static str> {
+        if self.read_only_build {
+            return Ok(());
+        }
         self.update(|stored| {
             let Some(entry) = stored.clusters.0.get_mut(cluster.as_str()) else {
                 return Ok((false, ()));
@@ -114,6 +168,9 @@ impl Store {
         seen: Option<&Revision>,
         identity: &Identity,
     ) -> Result<Access, &'static str> {
+        if self.read_only_build {
+            return Ok(Access::Restricted(Restriction::Build));
+        }
         let (cluster, endpoint) = match identity {
             Identity::Known { cluster, endpoint } => (cluster, endpoint),
             Identity::Unclear(text) => {
@@ -158,6 +215,9 @@ impl Store {
         from: &ClusterId,
         identity: &Identity,
     ) -> Result<Access, &'static str> {
+        if self.read_only_build {
+            return Ok(Access::Restricted(Restriction::Build));
+        }
         let (cluster, endpoint) = match identity {
             Identity::Known { cluster, endpoint } => (cluster, endpoint),
             Identity::Unclear(text) => {
@@ -185,6 +245,9 @@ impl Store {
         origin: Option<&Origin>,
         identity: &Identity,
     ) -> Result<Access, &'static str> {
+        if self.read_only_build {
+            return Ok(Access::Restricted(Restriction::Build));
+        }
         let (cluster, endpoint) = match identity {
             Identity::Known { cluster, endpoint } => (cluster, endpoint),
             Identity::Unclear(text) => {
@@ -201,23 +264,19 @@ impl Store {
         })
     }
 
-    fn first_visit(
-        &self,
-        origin: &Origin,
-        cluster: &ClusterId,
-        endpoint: &EndpointId,
-    ) -> Result<Access, &'static str> {
+    fn first_visit(&self, origin: &Origin, cluster: &ClusterId) -> Result<(), &'static str> {
         self.update(|stored| {
             let missing = stored_history(stored, origin).is_none();
             if missing {
                 record_history(stored, origin, cluster);
             }
-            Ok((missing, decide(stored, Some(origin), cluster, endpoint)))
+            Ok((missing, ()))
         })
     }
 
     fn read(&self) -> Result<Stored, &'static str> {
-        match fs::read(self.dir.join(FILE_NAME)) {
+        let dir = self.dir.as_ref().ok_or(UNREAD_SETTINGS_TEXT)?;
+        match fs::read(dir.join(FILE_NAME)) {
             Ok(bytes) => parse(&bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Stored::empty()),
             Err(_) => Err(UNREAD_SETTINGS_TEXT),
@@ -225,12 +284,16 @@ impl Store {
     }
 
     fn open_lock(&self) -> io::Result<fs::File> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no settings folder"))?;
         OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.dir.join(LOCK_NAME))
+            .open(dir.join(LOCK_NAME))
     }
 
     fn can_share_lock(&self) -> bool {
@@ -247,7 +310,8 @@ impl Store {
         &self,
         change: impl FnOnce(&mut Stored) -> Result<(bool, T), &'static str>,
     ) -> Result<T, &'static str> {
-        fs::create_dir_all(&self.dir).map_err(|_| UNSAVED_TEXT)?;
+        let dir = self.dir.as_ref().ok_or(UNSAVED_TEXT)?;
+        fs::create_dir_all(dir).map_err(|_| UNSAVED_TEXT)?;
         let lock = self.open_lock().map_err(|_| UNSAVED_TEXT)?;
         let start = Instant::now();
         loop {
@@ -265,7 +329,7 @@ impl Store {
         if changed {
             let bytes = serde_json::to_vec(&stored).map_err(|_| UNSAVED_TEXT)?;
             parse(&bytes).map_err(|_| UNSAVED_TEXT)?;
-            write_atomic(&self.dir, &bytes)?;
+            write_atomic(dir, &bytes)?;
         }
         Ok(result)
     }
@@ -451,5 +515,190 @@ where
         }
 
         deserializer.deserialize_map(UniqueVisitor(PhantomData))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn known(cluster: &str, endpoint: &str) -> Identity {
+        Identity::Known {
+            cluster: ClusterId::new(cluster),
+            endpoint: EndpointId::new(endpoint),
+        }
+    }
+
+    fn origin(name: &str) -> Origin {
+        Origin {
+            file: std::env::temp_dir().join(format!("kybernetra-settings-unit-{name}.yaml")),
+            context: name.into(),
+        }
+    }
+
+    fn dir_of(store: &Store) -> PathBuf {
+        store.path().unwrap().parent().unwrap().to_path_buf()
+    }
+
+    #[test]
+    fn a_read_only_build_opens_nothing_writable() {
+        let store = Store::temp();
+        let a = known("uid-a", "sha256:one");
+        assert!(matches!(
+            store.turn_read_only_off(None, None, &a),
+            Ok(Access::Writable(_))
+        ));
+        let path = store.path().unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        let build = Store {
+            read_only_build: true,
+            ..store.clone()
+        };
+        assert_eq!(
+            build.access(None, &a),
+            Access::Restricted(Restriction::Build)
+        );
+        assert_eq!(
+            build.check(None, &a),
+            Access::Restricted(Restriction::Build)
+        );
+        assert_eq!(
+            build.turn_read_only_off(None, None, &a),
+            Ok(Access::Restricted(Restriction::Build))
+        );
+        assert_eq!(
+            build.confirm_endpoint(None, &a),
+            Ok(Access::Restricted(Restriction::Build))
+        );
+        assert_eq!(
+            build.confirm_cluster(&origin("dev"), &ClusterId::new("uid-a"), &a),
+            Ok(Access::Restricted(Restriction::Build))
+        );
+        assert_eq!(build.turn_read_only_on(&ClusterId::new("uid-a")), Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_temporary_store_removes_its_folder() {
+        let store = Store::temp();
+        let path = store.path().unwrap();
+        fs::write(&path, b"x").unwrap();
+        let clone = store.clone();
+        drop(store);
+        assert!(path.exists());
+        drop(clone);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_store_without_a_folder_opens_nothing() {
+        let store = Store::unavailable();
+        let a = known("uid-a", "sha256:one");
+        assert!(store.path().is_none());
+        assert_eq!(
+            store.access(None, &a),
+            Access::Restricted(Restriction::Settings(UNREAD_SETTINGS_TEXT))
+        );
+        assert_eq!(
+            store.check(None, &a),
+            Access::Restricted(Restriction::Settings(UNREAD_SETTINGS_TEXT))
+        );
+        assert_eq!(store.turn_read_only_off(None, None, &a), Err(UNSAVED_TEXT));
+        assert_eq!(
+            store.turn_read_only_on(&ClusterId::new("uid-a")),
+            Err(UNSAVED_TEXT)
+        );
+        assert_eq!(store.confirm_endpoint(None, &a), Err(UNSAVED_TEXT));
+    }
+
+    #[test]
+    fn a_check_never_creates_history_or_waits_for_the_lock() {
+        let store = Store::temp();
+        let dir = dir_of(&store);
+        let a = known("uid-a", "sha256:one");
+        let b = known("uid-b", "sha256:two");
+        let dev = origin("dev");
+        assert_eq!(store.access(Some(&dev), &a), Access::ReadOnly(None));
+        let revision = match store.turn_read_only_off(Some(&dev), None, &a) {
+            Ok(Access::Writable(revision)) => revision,
+            other => panic!("expected writable, got {other:?}"),
+        };
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK_NAME))
+            .unwrap();
+        held.lock().expect("hold lock");
+
+        assert_eq!(store.check(Some(&dev), &a), Access::Writable(revision));
+        fs::remove_file(dir.join(FILE_NAME)).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            store.check(Some(&dev), &a),
+            Access::Restricted(Restriction::Settings(UNRECORDED_TEXT))
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!dir.join(FILE_NAME).exists());
+
+        drop(held);
+        assert_eq!(store.access(Some(&dev), &a), Access::ReadOnly(None));
+        assert_eq!(
+            store.check(Some(&dev), &b),
+            Access::Restricted(Restriction::Moved(ClusterId::new("uid-a")))
+        );
+    }
+
+    #[test]
+    fn a_writable_cluster_without_history_is_not_writable_to_check() {
+        let store = Store::temp();
+        let a = known("uid-a", "sha256:one");
+        let dev = origin("dev");
+        assert!(matches!(
+            store.turn_read_only_off(None, None, &a),
+            Ok(Access::Writable(_))
+        ));
+        assert_eq!(
+            store.check(Some(&dev), &a),
+            Access::Restricted(Restriction::Settings(UNRECORDED_TEXT))
+        );
+        assert!(matches!(store.access(Some(&dev), &a), Access::Writable(_)));
+        assert!(matches!(store.check(Some(&dev), &a), Access::Writable(_)));
+    }
+
+    #[test]
+    fn a_check_is_as_strict_as_access() {
+        let store = Store::temp();
+        let dir = dir_of(&store);
+        let a = known("uid-a", "sha256:one");
+        let revision = match store.turn_read_only_off(None, None, &a) {
+            Ok(Access::Writable(revision)) => revision,
+            other => panic!("expected writable, got {other:?}"),
+        };
+
+        fs::remove_file(dir.join(LOCK_NAME)).unwrap();
+        fs::create_dir(dir.join(LOCK_NAME)).unwrap();
+        assert_eq!(
+            store.check(None, &a),
+            Access::Restricted(Restriction::Settings(UNLOCKABLE_TEXT))
+        );
+        assert_eq!(
+            store.access(None, &a),
+            Access::Restricted(Restriction::Settings(UNLOCKABLE_TEXT))
+        );
+
+        fs::remove_dir(dir.join(LOCK_NAME)).unwrap();
+        let dev = origin("dev");
+        assert_eq!(
+            store.check(Some(&dev), &a),
+            Access::Restricted(Restriction::Settings(UNRECORDED_TEXT))
+        );
+        let bytes = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!bytes.contains("kybernetra-settings-unit-dev"));
+        assert_eq!(store.access(Some(&dev), &a), Access::Writable(revision));
+        assert!(matches!(store.check(Some(&dev), &a), Access::Writable(_)));
     }
 }

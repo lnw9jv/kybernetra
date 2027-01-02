@@ -54,7 +54,8 @@ async fn open(cx: &mut TestAppContext) -> Opened {
     let (contexts, connector) = mock::demo();
     let [staging, other] = [0, 1].map(|ix| connector.cluster(&contexts[ix]).unwrap());
     other.delay(std::time::Duration::ZERO);
-    let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+    let store = common::writable_demo_store();
+    let (shell, mut cx) = common::open_with_store(cx, contexts, Arc::new(connector), store).await;
     keys(&mut cx, "enter");
     Opened {
         shell,
@@ -261,7 +262,8 @@ async fn it_replaces_an_open_picker(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn it_stays_away_from_a_terminal_and_the_start_screen(cx: &mut TestAppContext) {
     let (contexts, connector) = mock::demo();
-    let (shell, mut cx) = common::open_with(cx, contexts, Arc::new(connector)).await;
+    let store = common::writable_demo_store();
+    let (shell, mut cx) = common::open_with_store(cx, contexts, Arc::new(connector), store).await;
     keys(&mut cx, "cmd-k");
     assert_eq!(highlight(&shell, &cx), None);
     keys(&mut cx, "enter : p o enter down down enter t cmd-k");

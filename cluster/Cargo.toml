@@ -9,6 +9,10 @@ rust-version = "1.100"
 [features]
 # Timing marks for the performance baseline. Never in an ordinary build.
 baseline = []
+# A preview build that never writes, whatever the settings say.
+read-only = ["kybernetra/read-only"]
+# `KubeBackend::with_identity`, for tests only.
+test-support = []
 
 [dependencies]
 kybernetra = { path = ".." }
@@ -31,6 +35,8 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]
+# Turns on `test-support` for this crate's own tests only.
+kybernetra-cluster = { path = ".", features = ["test-support"] }
 tower-test = "0.4.0"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

@@ -13,6 +13,7 @@ use kybernetra::session::WatchUpdate;
 use kybernetra_cluster::Connector as _;
 use kybernetra_cluster::kube::baseline::{Point::*, RECORDER};
 use kybernetra_cluster::kube::{self, Io};
+use kybernetra_cluster::settings::Store;
 
 async fn becomes(what: &str, check: impl Fn() -> bool) {
     for _ in 0..3_000 {
@@ -33,7 +34,7 @@ async fn baseline_marks_follow_the_pages() {
     let io = Io::new().unwrap();
     let contexts = kube::from_paths(vec![fixture.kubeconfig_path()], &io);
     let (entries, connector) = contexts.unwrap().unwrap();
-    let backend = connector.connect(&entries[0]).await.unwrap();
+    let backend = connector.connect(&entries[0], Store::temp()).await.unwrap();
     let found = backend.discover().await.unwrap().resources;
     let pods = found.iter().find(|kind| kind.plural == "pods").unwrap();
 
