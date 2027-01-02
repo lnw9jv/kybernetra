@@ -84,6 +84,15 @@ fn terminal(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> (String, Strin
     (shown.header, shown.status, rows.join("\n"))
 }
 
+/// The access the terminal shown reads for its badge.
+fn terminal_access(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+) -> kybernetra::cluster::Access {
+    let view = shell.read_with(cx, |shell, _| shell.terminal()).unwrap();
+    view.update(cx, |view, _| view.summary().access)
+}
+
 /// All a shell was sent, as text.
 fn typed(cluster: &MockCluster, index: usize) -> String {
     let bytes = cluster.exec_input(index).unwrap().into_iter();
@@ -651,6 +660,10 @@ async fn turning_on_ends_every_terminal_of_the_cluster_and_no_other(cx: &mut Tes
     assert_eq!(clusters[1].exec_requests().len(), 1);
     keys(&mut cx, "cmd-2");
     assert!(terminal(&shell, &mut cx).1.contains("ended"));
+    assert!(matches!(
+        terminal_access(&shell, &mut cx),
+        kybernetra::cluster::Access::Writable(_)
+    ));
 
     // Enter opens one again.
     keys(&mut cx, "enter");
@@ -675,6 +688,24 @@ async fn another_cluster_keeps_its_terminals(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(typed(&staging, 0), "a");
     assert!(!terminal(&shell, &mut cx).1.contains("ended"));
+    keys(&mut cx, "cmd-3");
+    assert!(
+        terminal(&shell, &mut cx)
+            .1
+            .contains("Read-only was turned on.")
+    );
+    assert_eq!(typed(&slow, 0), "");
+
+    // Turning it off here lets the other cluster's terminal go on.
+    keys(&mut cx, "cmd-1 cmd-l");
+    assert!(matches!(
+        shell.read_with(&cx, |s, _| s.access().clone()),
+        kybernetra::cluster::Access::Writable(_)
+    ));
+    keys(&mut cx, "cmd-2");
+    cx.simulate_input("b");
+    cx.run_until_parked();
+    assert_eq!(typed(&staging, 0), "ab");
     keys(&mut cx, "cmd-3");
     assert!(
         terminal(&shell, &mut cx)

@@ -83,10 +83,9 @@ fn turn_on(store: &Store) {
     store.turn_read_only_on(&staging_cluster()).unwrap();
 }
 
-/// Turns read-only on and then off, giving a new revision.
-fn new_revision(store: &Store) -> Revision {
+/// Turns read-only off for the staging cluster, from another window.
+fn turn_off(store: &Store) -> Revision {
     let identity = staging_identity();
-    turn_on(store);
     let seen = match store.access(None, &identity) {
         Access::ReadOnly(seen) => seen,
         other => panic!("expected read-only, got {other:?}"),
@@ -96,6 +95,14 @@ fn new_revision(store: &Store) -> Revision {
         other => panic!("expected writable, got {other:?}"),
     }
 }
+
+/// Turns read-only on and then off, giving a new revision.
+fn new_revision(store: &Store) -> Revision {
+    turn_on(store);
+    turn_off(store)
+}
+
+const DRAFT_TEXT: &str = "Draft. Review asks the server what it would store; nothing is saved. Comments and formatting are not kept.";
 
 fn set_config_map(cluster: &MockCluster, data: serde_json::Value) {
     cluster.set_manifest(
@@ -1204,6 +1211,108 @@ async fn a_draft_can_be_reviewed_after_another_window_turned_on_and_off(cx: &mut
 }
 
 #[gpui_kit::test]
+async fn a_review_withdrawn_by_read_only_is_cleared_when_it_is_turned_off(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    let before = view(&shell, &cx).text;
+    turn_on(&store);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(
+        view(&shell, &cx).status.as_deref(),
+        Some(
+            "Read-only for all contexts of this cluster. The review was withdrawn; your draft \
+             is kept."
+        )
+    );
+    turn_off(&store);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(view(&shell, &cx).text, before);
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(DRAFT_TEXT));
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.dry_runs(), 2);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_draft_refused_while_read_only_is_ready_again_when_it_is_turned_off(
+    cx: &mut TestAppContext,
+) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    turn_on(&store);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(
+        view(&shell, &cx).status.as_deref(),
+        Some("Read-only for all contexts of this cluster.")
+    );
+    assert_eq!(cluster.dry_runs(), 0);
+    turn_off(&store);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(DRAFT_TEXT));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.dry_runs(), 1);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_dry_run_from_before_on_and_off_shows_no_review(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.dry_runs(), 1);
+    new_revision(&store);
+    gate.release();
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(
+        view(&shell, &cx).status.as_deref(),
+        Some("This cluster's read-only setting changed in the meantime. Nothing was sent.")
+    );
+    assert_eq!(cluster.dry_runs(), 1);
+    assert_eq!(cluster.applies(), 0);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.dry_runs(), 2);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_stale_turn_off_notice_is_cleared_when_read_only_is_turned_off(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = common::open_staging_with_store(cx).await;
+    keys(&mut cx, "cmd-l");
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+    new_revision(&store);
+    turn_on(&store);
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+    assert_eq!(
+        notice(&shell, &cx).as_deref(),
+        Some("Another window changed this cluster's setting. Read-only is still on; press again.")
+    );
+    turn_off(&store);
+    set_config_map(&cluster, json!({"a": "one"}));
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    keys(&mut cx, "enter down y");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx), None);
+}
+
+#[gpui_kit::test]
 async fn a_sent_apply_is_still_reported(cx: &mut TestAppContext) {
     let (shell, mut cx, cluster, store) = draft(cx).await;
     keys(&mut cx, "cmd-enter");
@@ -1342,4 +1451,66 @@ async fn a_terminal_still_connecting_ends_when_another_window_turns_read_only_on
         .join("\n");
     assert!(!screen.contains("Synthetic shell"), "{screen}");
     assert!(cluster.exec_input(0).expect("recorded").is_empty());
+}
+
+#[gpui_kit::test]
+async fn a_terminal_ended_by_read_only_is_writable_again_after_it_is_turned_off(
+    cx: &mut TestAppContext,
+) {
+    let (shell, mut cx, cluster, _store) = pod_panel(cx).await;
+    cluster.record_exec_input();
+    keys(&mut cx, "t enter cmd-1");
+    keys(&mut cx, "cmd-l");
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+
+    let ended = "Read-only was turned on. This terminal ended; what ran may still be running. Enter tries again.";
+    keys(&mut cx, "cmd-2");
+    let summary = terminal_summary(&shell, &mut cx);
+    assert_eq!(summary.status, ended);
+    assert!(matches!(summary.access, Access::ReadOnly(Some(_))));
+    assert_eq!(cluster.exec_requests().len(), 1);
+
+    keys(&mut cx, "cmd-1 cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-2");
+    let summary = terminal_summary(&shell, &mut cx);
+    assert_eq!(summary.status, ended);
+    assert!(matches!(summary.access, Access::Writable(_)));
+    assert_eq!(cluster.exec_requests().len(), 1);
+    let sent = cluster.exec_input(0).expect("recorded");
+    assert!(
+        !sent
+            .iter()
+            .any(|input| matches!(input, ExecInput::Bytes(_))),
+        "{sent:?}"
+    );
+    keys(&mut cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(cluster.exec_requests().len(), 2);
+}
+
+#[gpui_kit::test]
+async fn a_refused_terminal_is_writable_again_after_read_only_is_turned_off(
+    cx: &mut TestAppContext,
+) {
+    let (shell, mut cx, cluster, store) = pod_panel(cx).await;
+    keys(&mut cx, "t");
+    turn_on(&store);
+    keys(&mut cx, "enter");
+    let refused = "Read-only for all contexts of this cluster. Enter tries again.";
+    let summary = terminal_summary(&shell, &mut cx);
+    assert_eq!(summary.status, refused);
+    assert!(matches!(summary.access, Access::ReadOnly(Some(_))));
+    assert!(cluster.exec_requests().is_empty());
+
+    turn_off(&store);
+    keys(&mut cx, "cmd-1 cmd-2");
+    let summary = terminal_summary(&shell, &mut cx);
+    assert_eq!(summary.status, refused);
+    assert!(matches!(summary.access, Access::Writable(_)));
+    assert!(cluster.exec_requests().is_empty());
+    keys(&mut cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(cluster.exec_requests().len(), 1);
 }

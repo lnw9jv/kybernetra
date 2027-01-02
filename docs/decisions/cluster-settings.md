@@ -144,7 +144,9 @@ whenever this process turns read-only on and once a second, and `exec::run`
 ends its session when it returns; `relay` checks `still` before each input
 frame and `dry_run` after the answer. The app asks twice before turning
 read-only on, holds synchronously on the second press, withdraws a review when
-the revision changes, and keeps only the draft in `Asking`.
+the revision changes, and keeps only the draft in `Asking`. When the access
+changes, `Shell::set_access` clears the stale read-only messages and the
+sidebar notice; the draft keeps its text and needs a new review.
 
 ## Known limits
 
