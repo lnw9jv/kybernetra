@@ -1,15 +1,18 @@
 //! A synthetic shell: it echoes, knows a few commands and touches nothing.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use futures::channel::{mpsc, oneshot};
 use futures::{FutureExt as _, Stream, StreamExt as _};
+use kybernetra::cluster::{Access, Revision};
 use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput};
 
 use super::Pending;
+use crate::policy::Policy;
 
 const PROMPT: &str = "\x1b[32mdemo\x1b[0m:/$ ";
 /// How much `flood` prints, and how much of it at a time.
@@ -44,6 +47,12 @@ pub(super) struct Shell {
     /// Bytes `flood` still has to print.
     pub flood: usize,
     pub ended: bool,
+    pub policy: Option<Policy>,
+    pub revision: Revision,
+    /// Resolves when this cluster is no longer writable under `revision`.
+    /// The mock has no one-second look: it ends on the in-process signal or
+    /// before the next input.
+    pub revoked: Option<Pin<Box<dyn Future<Output = Access> + Send>>>,
     pub _pending: Pending,
 }
 
@@ -141,6 +150,13 @@ impl Stream for Shell {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<ExecEvent>> {
         let shell = &mut *self;
+        if let Some(revoked) = &mut shell.revoked
+            && let Poll::Ready(access) = revoked.as_mut().poll(cx)
+        {
+            shell.revoked = None;
+            shell.ended = true;
+            return Poll::Ready(Some(ExecEvent::Ended(ExecEnd::ReadOnly(access))));
+        }
         if let Some(hold) = &mut shell.hold {
             // Released, or the gate was dropped.
             if hold.poll_unpin(cx).is_pending() {
@@ -148,6 +164,12 @@ impl Stream for Shell {
                 return shell.script.poll_next_unpin(cx);
             }
             shell.hold = None;
+            if let Some(policy) = &shell.policy
+                && let Err(access) = policy.still(&shell.revision)
+            {
+                shell.ended = true;
+                return Poll::Ready(Some(ExecEvent::Ended(ExecEnd::ReadOnly(access))));
+            }
         }
         loop {
             if shell.ended {
@@ -166,7 +188,15 @@ impl Stream for Shell {
                 Poll::Pending => {}
             }
             match shell.input.poll_next_unpin(cx) {
-                Poll::Ready(Some(input)) => shell.receive(input),
+                Poll::Ready(Some(input)) => {
+                    if let Some(policy) = &shell.policy
+                        && let Err(access) = policy.still(&shell.revision)
+                    {
+                        shell.ended = true;
+                        return Poll::Ready(Some(ExecEvent::Ended(ExecEnd::ReadOnly(access))));
+                    }
+                    shell.receive(input);
+                }
                 // Nobody types any more.
                 Poll::Ready(None) => shell.ended = true,
                 Poll::Pending if shell.flood > 0 => {

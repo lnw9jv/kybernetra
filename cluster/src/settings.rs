@@ -15,6 +15,7 @@ use kybernetra::cluster::{Access, ClusterId, EndpointId, Identity, Origin, Restr
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 pub const UNREAD_SETTINGS_TEXT: &str = "the saved cluster settings could not be read";
 pub const DAMAGED_TEXT: &str = "the saved cluster settings are damaged";
@@ -62,6 +63,8 @@ pub struct Store {
     #[allow(dead_code)]
     keep: Option<Arc<tempfile::TempDir>>,
     read_only_build: bool,
+    /// Clusters this process holds read-only, saved or not.
+    held: Arc<watch::Sender<BTreeSet<String>>>,
 }
 
 impl Store {
@@ -70,6 +73,7 @@ impl Store {
             dir: Some(dir.into()),
             keep: None,
             read_only_build: kybernetra::cluster::read_only_build(),
+            held: Arc::default(),
         }
     }
 
@@ -80,6 +84,7 @@ impl Store {
             dir: Some(dir.path().to_path_buf()),
             keep: Some(Arc::new(dir)),
             read_only_build: kybernetra::cluster::read_only_build(),
+            held: Arc::default(),
         }
     }
 
@@ -90,6 +95,7 @@ impl Store {
             dir: None,
             keep: None,
             read_only_build: kybernetra::cluster::read_only_build(),
+            held: Arc::default(),
         }
     }
 
@@ -119,6 +125,15 @@ impl Store {
     /// yet is refused (`UNRECORDED_TEXT`): only `access` records it. For checks
     /// made while a privileged step is in flight.
     pub fn check(&self, origin: Option<&Origin>, identity: &Identity) -> Access {
+        self.check_with(origin, identity, |_| {})
+    }
+
+    fn check_with(
+        &self,
+        origin: Option<&Origin>,
+        identity: &Identity,
+        after_read: impl FnOnce(&Self),
+    ) -> Access {
         if self.read_only_build {
             return Access::Restricted(Restriction::Build);
         }
@@ -126,6 +141,7 @@ impl Store {
             Identity::Known { cluster, endpoint } => (cluster, endpoint),
             Identity::Unclear(text) => return Access::Restricted(Restriction::Unclear(text)),
         };
+        let held = self.is_held(cluster);
         let stored = match self.read() {
             Ok(stored) => stored,
             Err(text) => return Access::Restricted(Restriction::Settings(text)),
@@ -133,19 +149,54 @@ impl Store {
         if origin.is_some_and(|origin| stored_history(&stored, origin).is_none()) {
             return Access::Restricted(Restriction::Settings(UNRECORDED_TEXT));
         }
-        let access = decide(&stored, origin, cluster, endpoint);
-        if matches!(access, Access::Writable(_)) && !self.can_share_lock() {
-            return Access::Restricted(Restriction::Settings(UNLOCKABLE_TEXT));
+        let access = while_held(
+            held || self.is_held(cluster),
+            decide(&stored, origin, cluster, endpoint),
+        );
+        if matches!(access, Access::Writable(_)) {
+            if !self.can_share_lock() {
+                return Access::Restricted(Restriction::Settings(UNLOCKABLE_TEXT));
+            }
+            after_read(self);
+            return while_held(self.is_held(cluster), access);
         }
         access
     }
 
-    /// For every context of the cluster. Nothing to do for an unknown one.
-    pub fn turn_read_only_on(&self, cluster: &ClusterId) -> Result<(), &'static str> {
+    /// A receiver that wakes whenever this process holds or releases a cluster.
+    pub(crate) fn changes(&self) -> watch::Receiver<BTreeSet<String>> {
+        self.held.subscribe()
+    }
+
+    fn is_held(&self, cluster: &ClusterId) -> bool {
+        self.held.borrow().contains(cluster.as_str())
+    }
+
+    fn release(&self, cluster: &ClusterId) {
+        self.held.send_modify(|held| {
+            held.remove(cluster.as_str());
+        });
+    }
+
+    /// Holds `cluster` read-only in this process at once: memory only, no file
+    /// I/O, safe on the UI thread.
+    pub fn hold_read_only(&self, cluster: &ClusterId) {
+        if self.read_only_build {
+            return;
+        }
+        self.held.send_modify(|held| {
+            held.insert(cluster.as_str().to_owned());
+        });
+    }
+
+    /// Writes the setting to the file. Blocking: never on the UI thread. On
+    /// `Ok(())` or `Err(UNSURE_TEXT)` the hold is released; any other error
+    /// leaves it.
+    pub fn save_read_only(&self, cluster: &ClusterId) -> Result<(), &'static str> {
         if self.read_only_build {
             return Ok(());
         }
-        self.update(|stored| {
+        let result = self.update(|stored| {
             let Some(entry) = stored.clusters.0.get_mut(cluster.as_str()) else {
                 return Ok((false, ()));
             };
@@ -156,7 +207,17 @@ impl Store {
             entry.read_only = true;
             entry.revision = revision;
             Ok((true, ()))
-        })
+        });
+        if result.is_ok() || result == Err(UNSURE_TEXT) {
+            self.release(cluster);
+        }
+        result
+    }
+
+    /// For every context of the cluster. Nothing to do for an unknown one.
+    pub fn turn_read_only_on(&self, cluster: &ClusterId) -> Result<(), &'static str> {
+        self.hold_read_only(cluster);
+        self.save_read_only(cluster)
     }
 
     /// Only while `access` is still `ReadOnly(seen)`, with the revision the user
@@ -178,10 +239,17 @@ impl Store {
             }
         };
         let expected = Access::ReadOnly(seen.cloned());
-        self.update(|stored| {
+        let held = self.is_held(cluster);
+        if held && let Ok(stored) = self.read() {
+            let access = while_held(held, decide(&stored, origin, cluster, endpoint));
+            if matches!(access, Access::Restricted(Restriction::Unsaved)) {
+                return Ok(access);
+            }
+        }
+        let result = self.update(|stored| {
             let current = decide(stored, origin, cluster, endpoint);
             if current != expected {
-                return Ok((false, current));
+                return Ok((false, while_held(held, current)));
             }
             let revision = new_revision()?;
             if let Some(origin) = origin
@@ -203,7 +271,11 @@ impl Store {
                 );
             }
             Ok((true, Access::Writable(Revision::new(revision))))
-        })
+        });
+        if matches!(result, Ok(Access::Writable(_))) || result == Err(UNSURE_TEXT) {
+            self.release(cluster);
+        }
+        result
     }
 
     /// The user accepts that `origin`, which reached `from` before, now reaches this
@@ -224,18 +296,20 @@ impl Store {
                 return Ok(Access::Restricted(Restriction::Unclear(text)));
             }
         };
+        let held = self.is_held(cluster);
         self.update(|stored| {
             if let Some(seen) = stored_history(stored, origin)
                 && seen != from.as_str()
             {
-                let access = decide(stored, Some(origin), cluster, endpoint);
+                let access = while_held(held, decide(stored, Some(origin), cluster, endpoint));
                 return Ok((false, access));
             }
             let changed = stored_history(stored, origin) != Some(cluster.as_str());
             if changed {
                 record_history(stored, origin, cluster);
             }
-            Ok((changed, decide(stored, Some(origin), cluster, endpoint)))
+            let access = while_held(held, decide(stored, Some(origin), cluster, endpoint));
+            Ok((changed, access))
         })
     }
 
@@ -254,12 +328,13 @@ impl Store {
                 return Ok(Access::Restricted(Restriction::Unclear(text)));
             }
         };
+        let held = self.is_held(cluster);
         self.update(|stored| {
             let mut changed = false;
             if let Some(entry) = stored.clusters.0.get_mut(cluster.as_str()) {
                 changed = entry.endpoints.insert(endpoint.as_str().to_owned());
             }
-            let access = decide(stored, origin, cluster, endpoint);
+            let access = while_held(held, decide(stored, origin, cluster, endpoint));
             Ok((changed, access))
         })
     }
@@ -387,6 +462,15 @@ fn decide(
         return Access::Restricted(Restriction::Moved(ClusterId::new(seen.to_owned())));
     }
     stored_access(stored, cluster, endpoint)
+}
+
+/// Held read-only in this process while the file still says `Writable`.
+fn while_held(held: bool, access: Access) -> Access {
+    if held && matches!(access, Access::Writable(_)) {
+        Access::Restricted(Restriction::Unsaved)
+    } else {
+        access
+    }
 }
 
 fn stored_history<'a>(stored: &'a Stored, origin: &Origin) -> Option<&'a str> {
@@ -578,6 +662,20 @@ mod tests {
         );
         assert_eq!(build.turn_read_only_on(&ClusterId::new("uid-a")), Ok(()));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_hold_during_the_read_still_refuses_write() {
+        let store = Store::temp();
+        let a = known("uid-a", "sha256:one");
+        assert!(matches!(
+            store.turn_read_only_off(None, None, &a),
+            Ok(Access::Writable(_))
+        ));
+        let access = store.check_with(None, &a, |store| {
+            store.hold_read_only(&ClusterId::new("uid-a"));
+        });
+        assert_eq!(access, Access::Restricted(Restriction::Unsaved));
     }
 
     #[test]

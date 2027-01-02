@@ -114,7 +114,8 @@ Adopted in [cluster-settings.md](cluster-settings.md).
   it, its apply and a connecting terminal keep the revision they began with;
   if the revision changed, nothing is sent, the draft stays, and it needs a
   new dry run and approval. #31 stores the revision with the setting, #29
-  checks it, and #32 makes other processes see it at once.
+  checks it, and #32 makes other processes see it at once; all three are
+  done.
 - An identity that could not be read, for instance after a timeout, never
   changes a stored setting.
 

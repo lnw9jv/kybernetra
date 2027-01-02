@@ -632,3 +632,134 @@ async fn a_moved_context_shows_the_cluster_it_left_and_confirming_starts_read_on
     );
     assert_eq!(backend.access().await, Access::ReadOnly(None));
 }
+
+#[tokio::test]
+async fn read_only_on_then_off_before_conflict_never_retries_apply() {
+    let (store, cluster, endpoint, _revision) = support::writable();
+    let identity = Identity::Known {
+        cluster: cluster.clone(),
+        endpoint,
+    };
+    let (client, mut handle) = client_and_handle();
+    let backend = backend_over(client, store.clone(), None);
+    let object = config_map();
+
+    let manifest = manifest_of(
+        &backend,
+        &mut handle,
+        object.clone(),
+        &live("1", json!({"a": "one"})),
+    )
+    .await;
+    let draft = manifest.text.replace("a: one", "a: two");
+    let revision = match backend.access().await {
+        Access::Writable(revision) => revision,
+        other => panic!("expected writable, got {other:?}"),
+    };
+    let apply = tokio::spawn(backend.apply(object, manifest, draft, revision.clone()));
+    let send = next(&mut handle, "GET", "/api/v1/namespaces/ns/configmaps/one").await;
+    send.send_response(json_response(200, &live("1", json!({"a": "one"}))));
+    let (request, send) = handle.next_request().await.unwrap();
+    assert_eq!(request.method(), "PUT");
+    store.turn_read_only_on(&cluster).unwrap();
+    let seen = match store.access(None, &identity) {
+        Access::ReadOnly(seen) => seen,
+        other => panic!("expected read-only, got {other:?}"),
+    };
+    let new = match store.turn_read_only_off(None, seen.as_ref(), &identity) {
+        Ok(Access::Writable(new)) => new,
+        other => panic!("expected writable, got {other:?}"),
+    };
+    assert_ne!(new, revision);
+    let (code, body) = conflict();
+    send.send_response(json_response(code, &body));
+    let send = next(&mut handle, "GET", "/api/v1/namespaces/ns/configmaps/one").await;
+    send.send_response(json_response(200, &live("2", json!({"a": "one"}))));
+
+    let result = apply.await.unwrap();
+    assert_eq!(
+        result,
+        Err(ApplyError::Draft(DraftError::ReadOnly(Access::Writable(
+            new
+        ))))
+    );
+    no_request(&mut handle).await;
+}
+
+#[tokio::test]
+async fn a_late_dry_run_answer_approves_nothing() {
+    let (store, cluster, endpoint, _revision) = support::writable();
+    let identity = Identity::Known {
+        cluster: cluster.clone(),
+        endpoint,
+    };
+    let (client, mut handle) = client_and_handle();
+    let backend = backend_over(client, store.clone(), None);
+    let object = config_map();
+
+    let manifest = manifest_of(
+        &backend,
+        &mut handle,
+        object.clone(),
+        &live("1", json!({"a": "one"})),
+    )
+    .await;
+    let draft = manifest.text.replace("a: one", "a: two");
+    let dry_run = tokio::spawn(backend.dry_run(object, manifest, draft));
+    let send = next(&mut handle, "GET", "/api/v1/namespaces/ns/configmaps/one").await;
+    send.send_response(json_response(200, &live("1", json!({"a": "one"}))));
+    let (request, send) = handle.next_request().await.unwrap();
+    assert_eq!(request.method(), "PUT");
+    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    store.turn_read_only_on(&cluster).unwrap();
+    let seen = match store.access(None, &identity) {
+        Access::ReadOnly(seen) => seen,
+        other => panic!("expected read-only, got {other:?}"),
+    };
+    store
+        .turn_read_only_off(None, seen.as_ref(), &identity)
+        .unwrap();
+    send.send_response(json_response(200, &body));
+
+    let result = dry_run.await.unwrap();
+    assert!(
+        matches!(result, Err(DraftError::ReadOnly(Access::Writable(_)))),
+        "{result:?}"
+    );
+    no_request(&mut handle).await;
+}
+
+#[tokio::test]
+async fn an_apply_already_sent_is_reported_as_usual() {
+    let (store, cluster, _endpoint, _identity) = support::writable();
+    let (client, mut handle) = client_and_handle();
+    let backend = backend_over(client, store.clone(), None);
+    let object = config_map();
+
+    let manifest = manifest_of(
+        &backend,
+        &mut handle,
+        object.clone(),
+        &live("1", json!({"a": "one"})),
+    )
+    .await;
+    let draft = manifest.text.replace("a: one", "a: two");
+    let revision = match backend.access().await {
+        Access::Writable(revision) => revision,
+        other => panic!("expected writable, got {other:?}"),
+    };
+    let apply = tokio::spawn(backend.apply(object, manifest, draft, revision));
+    let send = next(&mut handle, "GET", "/api/v1/namespaces/ns/configmaps/one").await;
+    send.send_response(json_response(200, &live("1", json!({"a": "one"}))));
+    let (request, send) = handle.next_request().await.unwrap();
+    assert_eq!(request.method(), "PUT");
+    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    store.turn_read_only_on(&cluster).unwrap();
+    send.send_response(json_response(200, &body));
+
+    let stored = apply.await.unwrap().expect("applied");
+    assert!(stored.text.contains("a: two"), "{}", stored.text);
+    no_request(&mut handle).await;
+}

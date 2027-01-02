@@ -18,6 +18,10 @@ use kybernetra_cluster::settings::{DAMAGED_TEXT, NEWER_TEXT, Store, UNREAD_SETTI
 use crate::theme::palette;
 use crate::ui::{button, symbol};
 
+/// What the first press of turning read-only on says.
+pub(crate) const TURN_ON_WARNING: &str = "Not turned on yet: this ends every open terminal of \
+    this cluster, also in other windows. What runs in them may go on. Press again to turn it on.";
+
 pub(crate) fn level(access: &Access) -> Level {
     match access {
         Access::Writable(_) => Level::Good,
@@ -49,7 +53,7 @@ pub(crate) fn action(id: &'static str, access: &Access, cx: &App) -> Option<Stat
         Remedy::Retry => IconName::RefreshCw,
         Remedy::ConfirmCluster { .. } | Remedy::ConfirmEndpoint => IconName::Check,
         Remedy::TurnReadOnlyOff { .. } => IconName::LockOpen,
-        Remedy::TurnReadOnlyOn => IconName::Lock,
+        Remedy::TurnReadOnlyOn | Remedy::SaveReadOnly => IconName::Lock,
     };
     Some(button(id, icon, remedy.label(), Some("\u{2318}L"), cx))
 }
@@ -131,7 +135,7 @@ pub(crate) async fn act(backend: Arc<dyn Backend>, remedy: Remedy) -> (Option<St
             Ok(_) => None,
             Err(text) => Some(sentence(text)),
         },
-        Remedy::TurnReadOnlyOn => match backend.turn_read_only_on().await {
+        Remedy::TurnReadOnlyOn | Remedy::SaveReadOnly => match backend.save_read_only().await {
             Ok(()) => None,
             Err(text) => Some(sentence(text)),
         },

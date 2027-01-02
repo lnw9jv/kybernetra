@@ -4,10 +4,12 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::{ClipboardItem, Entity, Modifiers, TestAppContext, VisualTestContext};
 use kybernetra::cluster::{Access, ClusterId, Identity, Restriction, Revision};
-use kybernetra::exec::{ExecEnd, ExecEvent};
+use kybernetra::exec::{ExecEnd, ExecEvent, ExecInput};
+use kybernetra::health::Level;
 use kybernetra::manifest::{ApplyError, DraftError};
 use kybernetra_app::shell::Shell;
 use kybernetra_app::terminal::TerminalSummary;
@@ -249,10 +251,12 @@ async fn cmd_l_changes_the_setting_once_and_letters_never_do(cx: &mut TestAppCon
     cx.simulate_modifiers_change(Modifiers::none());
     cx.run_until_parked();
 
-    // And from the details panel.
+    // And from the details panel. Turning read-only on asks first.
     cx.simulate_keystrokes(":");
     cx.simulate_input("po");
     keys(&mut cx, "enter down enter");
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
     keys(&mut cx, "cmd-l");
     assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
 }
@@ -457,7 +461,14 @@ async fn an_apply_refused_after_the_policy_changed_keeps_typing_in_the_draft(
     keys(&mut cx, "enter");
     assert!(matches!(access(&shell, &cx), Access::ReadOnly(_)));
     keys(&mut cx, "cmd-1");
-    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(
+        view(&shell, &cx).status.as_deref(),
+        Some(
+            "Read-only for all contexts of this cluster. The review was withdrawn; your draft \
+             is kept."
+        )
+    );
 
     keys(&mut cx, "cmd-enter");
     assert_eq!(view(&shell, &cx).stage, Stage::Edit);
@@ -823,6 +834,8 @@ async fn a_policy_change_keeps_the_apply_warning_in_the_view(cx: &mut TestAppCon
     );
     turn_on(&store);
     keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-l");
     assert!(matches!(access(&shell, &cx), Access::ReadOnly(_)));
     let status = view(&shell, &cx).status.unwrap();
     assert!(status.contains(warning), "{status}");
@@ -860,4 +873,473 @@ async fn a_held_cmd_enter_does_not_repeat_after_a_refusal(cx: &mut TestAppContex
     cx.run_until_parked();
     keys(&mut cx, "cmd-enter");
     assert_eq!(cluster.dry_runs(), 2);
+}
+
+const TURN_ON_WARNING: &str = "Not turned on yet: this ends every open terminal of this cluster, also in other windows. What runs in them may go on. Press again to turn it on.";
+
+fn notice(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
+    shell.read_with(cx, |s, _| s.policy_notice().map(str::to_owned))
+}
+
+#[gpui_kit::test]
+async fn turning_on_holds_the_cluster_before_the_save_task_starts(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, _store) = pod_panel(cx).await;
+    cluster.record_exec_input();
+    keys(&mut cx, "t enter cmd-1");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    let gate = cluster.hold_save_read_only();
+
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+
+    keys(&mut cx, "cmd-l");
+    assert_eq!(
+        access(&shell, &cx),
+        Access::Restricted(Restriction::Unsaved),
+        "held before the save task runs"
+    );
+    keys(&mut cx, "cmd-2");
+    cx.simulate_input("z");
+    cx.run_until_parked();
+    assert_eq!(
+        terminal_summary(&shell, &mut cx).status,
+        "Read-only was turned on. This terminal ended; what ran may still be running. Enter tries again."
+    );
+    let sent = cluster.exec_input(0).expect("recorded");
+    assert!(
+        !sent
+            .iter()
+            .any(|input| matches!(input, ExecInput::Bytes(bytes) if bytes.contains(&b'z'))),
+        "{sent:?}"
+    );
+    assert_eq!(
+        access(&shell, &cx),
+        Access::Restricted(Restriction::Unsaved),
+        "still held while the save waits"
+    );
+
+    gate.release();
+    cx.run_until_parked();
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn turning_on_always_asks_first_with_or_without_a_terminal(cx: &mut TestAppContext) {
+    // Without a terminal, through Cmd-L.
+    let (shell, mut cx, _cluster, _store) = yaml(cx).await;
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI records element bounds only in debug builds"
+)]
+async fn the_button_asks_first_even_with_a_terminal_open(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster, _store) = pod_panel(cx).await;
+    keys(&mut cx, "t enter cmd-1");
+    let at = cx
+        .debug_bounds("sidebar-policy-action")
+        .expect("drawn")
+        .center();
+    common::click_at(&mut cx, at, 1);
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+    common::click_at(&mut cx, at, 1);
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn turning_on_with_an_open_terminal_says_what_may_go_on_first(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster, _store) = pod_panel(cx).await;
+    keys(&mut cx, "t enter cmd-1");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+
+    cx.simulate_modifiers_change(Modifiers::command());
+    for _ in 0..2 {
+        cx.simulate_keystrokes("cmd-l");
+        cx.run_until_parked();
+    }
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+    let (labels, _) = shell.read_with(&cx, |s, cx| s.tabs(cx));
+    assert!(!labels[1].starts_with("ended"), "{:?}", labels);
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.run_until_parked();
+
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+    assert_eq!(notice(&shell, &cx), None);
+    keys(&mut cx, "cmd-2");
+    assert_eq!(
+        terminal_summary(&shell, &mut cx).status,
+        "Read-only was turned on. This terminal ended; what ran may still be running. Enter tries again."
+    );
+}
+
+#[gpui_kit::test]
+async fn a_pending_turn_on_is_cleared_by_escape_and_context(cx: &mut TestAppContext) {
+    // Escape clears the pending confirmation and its warning, in the sidebar and YAML.
+    let (shell, mut cx, _cluster, _store) = yaml(cx).await;
+    keys(&mut cx, "e");
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "escape");
+    assert_eq!(notice(&shell, &cx), None);
+    assert_ne!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+
+    // A context change clears it.
+    keys(&mut cx, "escape");
+    keys(&mut cx, "cmd-k down enter");
+    assert_eq!(notice(&shell, &cx), None);
+    keys(&mut cx, "cmd-k up enter");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+}
+
+#[gpui_kit::test]
+async fn a_warning_hidden_by_yaml_does_not_count(cx: &mut TestAppContext) {
+    // Warned in the table, then YAML opened: the sidebar is hidden, so the
+    // warning is not seen and the next press asks again.
+    let (shell, mut cx, cluster, _store) = common::open_staging_with_store(cx).await;
+    set_config_map(&cluster, json!({"a": "one"}));
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    keys(&mut cx, "enter down cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "y");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_ne!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn a_warning_cleared_by_reload_does_not_count(cx: &mut TestAppContext) {
+    // Warned in YAML, then reloaded: the warning is gone, so the next press asks again.
+    let (shell, mut cx, _cluster, _store) = yaml(cx).await;
+    keys(&mut cx, "cmd-l");
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "r");
+    assert_ne!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+}
+
+#[gpui_kit::test]
+async fn a_warning_shows_over_a_failed_yaml_read(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, _store) = yaml(cx).await;
+    cluster.fail_next_manifest(kybernetra::topology::TopologyError::Replaced);
+    keys(&mut cx, "r");
+    assert_eq!(view(&shell, &cx).level, Level::Bad);
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    assert_eq!(view(&shell, &cx).level, Level::Warning);
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn a_warning_shows_while_yaml_loads(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, _store) = yaml(cx).await;
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "r");
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some("Loading\u{2026}"));
+    assert_eq!(view(&shell, &cx).level, Level::Neutral);
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    assert_eq!(view(&shell, &cx).level, Level::Warning);
+    gate.release();
+    cx.run_until_parked();
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn a_warning_shows_over_the_leaving_draft_warning(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster, _store) = draft(cx).await;
+    keys(&mut cx, "cmd-r");
+    assert!(
+        view(&shell, &cx)
+            .status
+            .as_deref()
+            .is_some_and(|s| s.starts_with("This draft has changes."))
+    );
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    assert_eq!(view(&shell, &cx).level, Level::Warning);
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn a_pending_turn_on_stays_warned_in_a_draft(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster, _store) = yaml(cx).await;
+    keys(&mut cx, "cmd-l");
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "e");
+    assert_eq!(view(&shell, &cx).status.as_deref(), Some(TURN_ON_WARNING));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn a_pending_turn_on_is_cleared_by_a_new_revision(cx: &mut TestAppContext) {
+    let (shell, mut cx, _cluster, store) = common::open_staging_with_store(cx).await;
+    keys(&mut cx, "cmd-l");
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+    new_revision(&store);
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    keys(&mut cx, "enter down y");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx), None);
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    assert_eq!(notice(&shell, &cx).as_deref(), Some(TURN_ON_WARNING));
+}
+
+#[gpui_kit::test]
+async fn a_review_is_withdrawn_when_another_window_turns_read_only_on(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    let before = view(&shell, &cx).text;
+    turn_on(&store);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(view(&shell, &cx).text, before);
+    assert_eq!(
+        view(&shell, &cx).status.as_deref(),
+        Some(
+            "Read-only for all contexts of this cluster. The review was withdrawn; your draft \
+             is kept."
+        )
+    );
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    assert!(view(&shell, &cx).text.contains('x'));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.dry_runs(), 1);
+    assert_eq!(cluster.applies(), 0);
+}
+
+#[gpui_kit::test]
+async fn a_review_from_before_on_and_off_is_withdrawn(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    let before = view(&shell, &cx).text;
+    new_revision(&store);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(view(&shell, &cx).text, before);
+    assert_eq!(
+        view(&shell, &cx).status.as_deref(),
+        Some(
+            "This cluster's read-only setting changed in the meantime. Nothing was sent. The \
+             review was withdrawn; your draft is kept."
+        )
+    );
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.dry_runs(), 2);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_running_dry_run_is_dropped(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.dry_runs(), 1);
+    turn_on(&store);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    gate.release();
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Edit);
+    assert_eq!(cluster.dry_runs(), 1);
+    assert_eq!(cluster.applies(), 0);
+}
+
+#[gpui_kit::test]
+async fn a_draft_can_be_reviewed_after_another_window_turned_on_and_off(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    new_revision(&store);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    assert_eq!(cluster.dry_runs(), 1);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_sent_apply_is_still_reported(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, store) = draft(cx).await;
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    let gate = cluster.hold_manifest();
+    keys(&mut cx, "cmd-enter");
+    assert_eq!(cluster.applies(), 1);
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    turn_on(&store);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(view(&shell, &cx).stage, Stage::Review);
+    gate.release();
+    cx.run_until_parked();
+    let summary = view(&shell, &cx);
+    assert_eq!(summary.stage, Stage::View);
+    assert!(
+        summary
+            .status
+            .as_deref()
+            .is_some_and(|s| s.contains("Applied.")),
+        "{:?}",
+        summary.status
+    );
+    assert_eq!(cluster.applies(), 1);
+}
+
+#[gpui_kit::test]
+async fn a_failed_save_stays_read_only_here_and_can_be_saved(cx: &mut TestAppContext) {
+    let store = Store::temp();
+    common::seed_writable(&store, &staging_identity());
+    let (shell, mut cx, cluster) = staging_with(store.clone(), cx).await;
+    let lock = store
+        .path()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("clusters.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-l");
+    assert_eq!(
+        access(&shell, &cx),
+        Access::Restricted(Restriction::Unsaved)
+    );
+    assert_eq!(
+        policy_text(&shell, &cx),
+        "Read-only in this window. Until that is saved, other windows and the next start do not \
+         know."
+    );
+    assert_eq!(
+        notice(&shell, &cx).as_deref(),
+        Some("The cluster settings could not be saved.")
+    );
+
+    keys(&mut cx, "down y e");
+    assert_eq!(view(&shell, &cx).stage, Stage::View);
+    keys(&mut cx, "escape");
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("po");
+    keys(&mut cx, "enter down enter t");
+    let (containers, status) = shell.read_with(&cx, |s, _| s.picking()).expect("refusal");
+    assert!(containers.is_empty());
+    assert!(status.unwrap().contains("Read-only"));
+    assert!(cluster.exec_requests().is_empty());
+    keys(&mut cx, "escape");
+
+    // Another context and back: still read-only here, and still blocked.
+    keys(&mut cx, "cmd-k down enter");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(_)));
+    keys(&mut cx, "cmd-k up enter");
+    assert_eq!(
+        access(&shell, &cx),
+        Access::Restricted(Restriction::Unsaved)
+    );
+    keys(&mut cx, "down y e");
+    assert_eq!(view(&shell, &cx).stage, Stage::View);
+    keys(&mut cx, "escape");
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("po");
+    keys(&mut cx, "enter down enter t");
+    let (containers, _) = shell.read_with(&cx, |s, _| s.picking()).expect("refusal");
+    assert!(containers.is_empty());
+    assert!(cluster.exec_requests().is_empty());
+    keys(&mut cx, "escape");
+
+    std::fs::remove_dir(&lock).unwrap();
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn an_old_access_answer_does_not_overwrite_a_newer_policy(cx: &mut TestAppContext) {
+    let (shell, mut cx, cluster, _store) = common::open_staging_with_store(cx).await;
+    set_config_map(&cluster, json!({"a": "one"}));
+    cx.simulate_keystrokes(":");
+    cx.simulate_input("cm");
+    keys(&mut cx, "enter down");
+    let gate = cluster.hold_access();
+    keys(&mut cx, "y");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::Writable(_)));
+    keys(&mut cx, "cmd-l");
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+    gate.release();
+    cx.run_until_parked();
+    assert!(matches!(access(&shell, &cx), Access::ReadOnly(Some(_))));
+}
+
+#[gpui_kit::test]
+async fn a_terminal_still_connecting_ends_when_another_window_turns_read_only_on(
+    cx: &mut TestAppContext,
+) {
+    let (shell, mut cx, cluster, store) = pod_panel(cx).await;
+    cluster.record_exec_input();
+    let gate = cluster.hold_exec();
+    keys(&mut cx, "t enter");
+    turn_on(&store);
+    gate.release();
+    cx.run_until_parked();
+    let summary = terminal_summary(&shell, &mut cx);
+    assert_eq!(
+        summary.status,
+        "Read-only for all contexts of this cluster. Enter tries again."
+    );
+    let screen: String = summary
+        .screen
+        .rows
+        .iter()
+        .map(|row| row.text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!screen.contains("Synthetic shell"), "{screen}");
+    assert!(cluster.exec_input(0).expect("recorded").is_empty());
 }

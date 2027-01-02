@@ -84,6 +84,8 @@ pub enum Restriction {
     /// The context reached this other cluster before.
     Moved(ClusterId),
     NewEndpoint,
+    /// Turned on in this process, and the file does not say so.
+    Unsaved,
     /// This build never writes.
     Build,
 }

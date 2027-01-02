@@ -3,8 +3,8 @@ use kybernetra_cluster::UNKNOWN_TEXT;
 use kybernetra_cluster::kube::{
     NO_TLS_TEXT, NO_UID_TEXT, OTHER_TEXT, REFUSED_TEXT, UNREAD_TEXT, UNVERIFIED_TEXT,
 };
-use kybernetra_cluster::policy::{Remedy, describe, refusal, sentence, short};
-use kybernetra_cluster::settings::{Store, UNSURE_TEXT};
+use kybernetra_cluster::policy::{Remedy, describe, ended, refusal, sentence, short};
+use kybernetra_cluster::settings::{DAMAGED_TEXT, Store, UNSURE_TEXT};
 
 fn known(cluster: &str, endpoint: &str) -> Identity {
     Identity::Known {
@@ -132,11 +132,45 @@ fn describe_every_access() {
         "Read-only",
     );
     check(
+        &Access::Restricted(Restriction::Unsaved),
+        "Read-only in this window. Until that is saved, other windows and the next start do \
+         not know.",
+        Some(Remedy::SaveReadOnly),
+        Some("Save read-only"),
+        "Read-only",
+    );
+    check(
         &Access::Restricted(Restriction::Build),
         "This build of Kybernetra is read-only.",
         None,
         None,
         "Read-only build",
+    );
+}
+
+#[test]
+fn the_end_of_a_terminal_names_its_cause() {
+    let ending = " This terminal ended; what ran may still be running.";
+    assert_eq!(
+        ended(&Access::ReadOnly(Some(Revision::new("rev1")))),
+        format!("Read-only was turned on.{ending}")
+    );
+    assert_eq!(
+        ended(&Access::Restricted(Restriction::Unsaved)),
+        format!("Read-only was turned on.{ending}")
+    );
+    assert_eq!(
+        ended(&Access::Writable(Revision::new("rev1"))),
+        format!("This cluster's read-only setting changed.{ending}")
+    );
+    let damaged = Access::Restricted(Restriction::Settings(DAMAGED_TEXT));
+    assert_eq!(
+        ended(&damaged),
+        format!("{}{ending}", describe(&damaged).text)
+    );
+    assert_eq!(
+        describe(&Access::Restricted(Restriction::Unsaved)).remedy,
+        Some(Remedy::SaveReadOnly)
     );
 }
 

@@ -419,7 +419,13 @@ pub trait Backend: Send + Sync + 'static {
     /// What this connection may do now. Blocking file I/O: never on the UI thread.
     fn access(&self) -> BoxFuture<'static, Access>;
 
-    fn turn_read_only_on(&self) -> BoxFuture<'static, Result<(), &'static str>>;
+    /// Holds this cluster read-only in this process at once: memory only, no
+    /// file I/O, safe on the UI thread. `false` when this connection cannot
+    /// say which cluster it reaches.
+    fn hold_read_only(&self) -> bool;
+
+    /// Writes read-only to the settings file. Blocking: never on the UI thread.
+    fn save_read_only(&self) -> BoxFuture<'static, Result<(), &'static str>>;
 
     fn turn_read_only_off(
         &self,

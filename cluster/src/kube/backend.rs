@@ -401,15 +401,26 @@ impl Backend for KubeBackend {
         .boxed()
     }
 
-    fn turn_read_only_on(&self) -> BoxFuture<'static, Result<(), &'static str>> {
+    fn hold_read_only(&self) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let Some(Identity::Known { cluster, .. }) = self.identity.get() else {
+            return false;
+        };
+        store.hold_read_only(cluster);
+        true
+    }
+
+    fn save_read_only(&self) -> BoxFuture<'static, Result<(), &'static str>> {
         let runtime = self.runtime.clone();
         let policy = self.policy_future();
         async move {
             on_blocking(
                 runtime,
                 policy,
-                |policy| policy.turn_read_only_on(),
-                Ok(()),
+                |policy| policy.save_read_only(),
+                Err(UNSAVED_TEXT),
                 Err(UNSAVED_TEXT),
             )
             .await
@@ -582,6 +593,9 @@ impl Backend for KubeBackend {
                     super::manifest::dry_run(&client, &object, &base, &draft, &policy, &revision)
                         .await
                         .map_err(|error| expired_draft(error, expires))?;
+                if let Err(access) = policy.still(&revision) {
+                    return Err(DraftError::ReadOnly(access));
+                }
                 Ok(Reviewed { review, revision })
             });
             match task.await {
