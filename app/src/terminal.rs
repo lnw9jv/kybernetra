@@ -253,6 +253,8 @@ pub struct TerminalView {
     input: Option<mpsc::Sender<ExecInput>>,
     /// Dropping it ends the session.
     task: Option<Task<()>>,
+    /// The last read of what this terminal may do, for its badge.
+    access_task: Option<Task<()>>,
     /// The last byte of the user's that was sent in this session, and when.
     last_sent: Option<(u8, Instant)>,
     /// The size the container was last told.
@@ -312,6 +314,7 @@ impl TerminalView {
             term: new_terminal(80, 24),
             input: None,
             task: None,
+            access_task: None,
             last_sent: None,
             told: None,
             notice: None,
@@ -332,6 +335,7 @@ impl TerminalView {
     /// Opens a session in the same container of the same Pod.
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.state = State::Connecting;
+        self.access_task = None;
         self.opened = false;
         self.last_sent = None;
         (self.told, self.notice) = (None, None);
@@ -446,6 +450,24 @@ impl TerminalView {
             }
         }
         cx.notify();
+    }
+
+    /// Reads what this terminal may do again, for its badge after the setting
+    /// changed in this or another window.
+    pub(crate) fn refresh_access(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let access = cx
+                .background_spawn(async move { backend.access().await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.access != access {
+                    this.access = access;
+                    cx.notify();
+                }
+            });
+        });
+        self.access_task = Some(task);
     }
 
     // The shell may already be running while we check the Pod UID again.
@@ -717,11 +739,11 @@ impl TerminalView {
         let back = self.term.scrolled_back();
         match &self.state {
             State::Connecting => "Connecting\u{2026}".into(),
-            State::Ended(ExecEnd::ReadOnly(_)) => {
+            State::Ended(ExecEnd::ReadOnly(access)) => {
                 let why = if self.opened {
-                    ended(&self.access)
+                    ended(access)
                 } else {
-                    refusal(&self.access)
+                    refusal(access)
                 };
                 format!("{why} Enter tries again.")
             }

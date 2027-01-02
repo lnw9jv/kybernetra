@@ -1568,14 +1568,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// The one place for an access that was read or set. Returns whether a
-    /// review was withdrawn.
+    /// The one place for an access that was read or set.
     pub(crate) fn set_access(
         &mut self,
         access: Access,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let same = matches!(
             (&self.access, &access),
             (Access::Writable(was), Access::Writable(now)) if was == now
@@ -1589,13 +1588,18 @@ impl Shell {
         if !same {
             self.clear_policy_asked(cx);
         }
+        if changed {
+            self.policy_notice = None;
+            if !withdrawn && let Some(pane) = &mut self.yaml {
+                pane.policy_changed(None);
+            }
+        }
         if withdrawn {
             self.focus_yaml(window, cx);
         }
         if changed || withdrawn {
             cx.notify();
         }
-        withdrawn
     }
 
     /// Clears a pending confirmation to turn read-only on and its warning.
@@ -1716,9 +1720,9 @@ impl Shell {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &backend))
                 {
-                    let withdrawn = this.set_access(access, window, cx);
+                    this.set_access(access, window, cx);
                     this.policy_notice = notice.clone();
-                    if (notice.is_some() || !withdrawn)
+                    if notice.is_some()
                         && let Some(pane) = &mut this.yaml
                     {
                         pane.policy_changed(notice);
@@ -2579,6 +2583,9 @@ impl Shell {
         if !self.tabs.show(tab) {
             return;
         }
+        if let Some(view) = self.tabs.shown().cloned() {
+            view.update(cx, |view, cx| view.refresh_access(cx));
+        }
         self.quitting = None;
         if from_resources {
             if self.picker.take().is_some() {
@@ -3120,15 +3127,11 @@ impl Shell {
         pane.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = review.await;
             this.update_in(cx, |this, window, cx| {
-                let refused = match &result {
-                    Err(DraftError::ReadOnly(access)) => Some(access.clone()),
-                    _ => None,
-                };
+                if let Err(DraftError::ReadOnly(access)) = &result {
+                    this.set_access(access.clone(), window, cx);
+                }
                 if let Some(pane) = &mut this.yaml {
                     pane.reviewed(result, cx);
-                }
-                if let Some(access) = refused {
-                    this.set_access(access, window, cx);
                 }
                 this.focus_yaml(window, cx);
             })
@@ -3163,15 +3166,11 @@ impl Shell {
         pane.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = apply.await;
             this.update_in(cx, |this, window, cx| {
-                let refused = match &result {
-                    Err(ApplyError::Draft(DraftError::ReadOnly(access))) => Some(access.clone()),
-                    _ => None,
-                };
+                if let Err(ApplyError::Draft(DraftError::ReadOnly(access))) = &result {
+                    this.set_access(access.clone(), window, cx);
+                }
                 if let Some(pane) = &mut this.yaml {
                     pane.applied(result, window, cx);
-                }
-                if let Some(access) = refused {
-                    this.set_access(access, window, cx);
                 }
                 this.focus_yaml(window, cx);
             })

@@ -169,9 +169,11 @@ read-only` for a change already held. The first press says that it ends every
 open terminal of that cluster, in every window, and that what runs in them may
 go on. After the second press it ends every open terminal of that cluster, in
 every window, at once or within a second; the screen stays. An edit keeps its
-draft but needs a new review; a change already sent cannot be taken back. If
-the setting could not be saved it holds only in this window, which says so and
-offers `Save read-only`.
+draft but needs a new review; a change already sent cannot be taken back.
+Turning read-only off brings no approval back, however briefly it was on: a
+draft needs a new dry run and a new approval, and a terminal that ended stays
+ended until Enter. If the setting could not be saved it holds only in this
+window, which says so and offers `Save read-only`.
 
 Nodes are cluster-wide, so their table needs a ClusterRole. The Pods column also
 needs to list Pods in all namespaces, and shows a dash without it:
